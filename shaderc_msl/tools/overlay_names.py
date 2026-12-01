@@ -10,8 +10,8 @@
   overlay_names.py restrict WORK NAMES_FILE                 keep only those names' rows and jobs in WORK/plan.json
   overlay_names.py merge OUT IN...                          one overlay of the INs, the first listed winning a name;
                                                             library paths rewritten for OUT's place
-  overlay_names.py check [MANIFEST]                         every path the defaults manifest names: exists or MISSING
-                                                            (exit 1 when an overlay or tier is missing)
+  overlay_names.py check [MANIFEST] [--allow-missing PATH]   exit 1 when a required overlay or tier is missing
+                                                            (repeat --allow-missing for optional outputs)
 """
 import argparse
 import json
@@ -111,17 +111,19 @@ def merge(out, inputs):
     print("merge: %d rows -> %s" % (len(lines), out))
 
 
-def check(manifest):
-    """Every overlay and the first tier are needed; a later tier only adds pipelines of newer overlays to a workspace
-    whose first tier predates them (tools/setup.sh builds the first tier with every overlay); fmix32-* are optional
-    (without them the table hashes with fnv1a), but the overlay and its tier go together."""
+def check(manifest, allow_missing=()):
+    """Require ordinary overlays and the first tier unless the caller allows them to be missing.
+
+    Later tiers are optional. An existing fmix32 overlay still requires its tier.
+    """
     d = RW.read_defaults(manifest)
+    allowed = {os.path.abspath(os.path.join(PORT, p)) for p in allow_missing}
     bad = 0
     for kw in ("overlay", "tier", "fmix32-overlay", "fmix32-tier"):
         for i, p in enumerate(d[kw]):
-            full = p if os.path.isabs(p) else os.path.join(PORT, p)
+            full = os.path.abspath(os.path.join(PORT, p))
             ok = os.path.isdir(full) if kw.endswith("tier") else os.path.isfile(full)
-            need = kw == "overlay" or (kw == "tier" and i == 0)
+            need = (kw == "overlay" or (kw == "tier" and i == 0)) and full not in allowed
             print("  %-8s %-14s %s" % ("ok" if ok else "MISSING" if need else "absent", kw, p))
             bad += int(need and not ok)
     fo = [os.path.isfile(p if os.path.isabs(p) else os.path.join(PORT, p)) for p in d["fmix32-overlay"]]
@@ -137,6 +139,8 @@ def main():
     ap.add_argument("cmd", choices=["resolve", "stack", "restrict", "merge", "check"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--stages", default="")
+    ap.add_argument("--allow-missing", action="append", default=[], metavar="PATH",
+                    help="allow this optional output to be missing when checking the defaults manifest")
     a = ap.parse_args()
     if a.cmd == "resolve":
         return resolve(a.args[0], a.args[1], a.stages)
@@ -146,7 +150,7 @@ def main():
         return restrict(a.args[0], a.args[1])
     if a.cmd == "merge":
         return merge(a.args[0], a.args[1:])
-    return check(a.args[0] if a.args else RW.DEFAULTS)
+    return check(a.args[0] if a.args else RW.DEFAULTS, a.allow_missing)
 
 
 if __name__ == "__main__":
