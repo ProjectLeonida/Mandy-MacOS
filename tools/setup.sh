@@ -89,9 +89,16 @@ if [ -f "$state/config.sh" ] && { [ -z "$package" ] || [ -z "$exe" ]; }; then
     [ -z "$exe" ] && exe="$(sed -n 's/^SETUP_EXE=//p' "$state/config.sh" | tr -d "'")"
 fi
 if [ -z "$data" ]; then
-    [ -f "$state/data" ] && data="$(cat "$state/data")" || data="$port/build"
+    if [ -f "$state/data" ]; then
+        data="$(cat "$state/data")"
+    elif [ -L "$port/build" ]; then
+        # The build link exists even if setup stopped before writing its config.
+        build_target="$(readlink "$port/build")"
+        case "$build_target" in /*/build) data="${build_target%/build}" ;; esac
+    fi
+    data="${data:-$port/build}"
 fi
-[ "$dry" = 1 ] || mkdir -p "$data" 2>/dev/null
+[ "$dry" = 1 ] || [ -L "$port/build" ] || mkdir -p "$data" 2>/dev/null
 data="$(cd "$data" 2>/dev/null && pwd || echo "$data")"
 
 corpus="$data/corpus"
@@ -141,6 +148,9 @@ free_gib() { df -k "$1" | awk 'NR == 2 {print int($4 / 1048576)}'; }
 link_out() { :; }
 
 place_build() {
+    if [ -L "$port/build" ] && [ ! -d "$port/build" ]; then
+        die "build/ points to an unavailable directory ($(readlink "$port/build")). Reconnect the data volume and retry."
+    fi
     [ "$data" = "$port/build" ] && return 0
     local real="$data/build"
     if [ -L "$port/build" ]; then
