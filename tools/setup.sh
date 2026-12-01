@@ -8,8 +8,7 @@
 #   --data DIR      put the large outputs (about 32 GiB) on DIR: build/ moves to DIR/build and becomes a link
 #   --lists DIR     recipe lists (tools/setup/export_lists.sh): the shaders each overlay rebuilds and the world
 #                   pipeline list. Without them the overlays that need names and the pipeline tier are skipped.
-#                   The overlays, tiers and the fmix32 rebuild are the ones d3d12_metal/tools/default_overlays.txt
-#                   names (the list the game reads at start); the last stage checks that each one exists.
+#                   Setup checks the outputs in d3d12_metal/tools/default_overlays.txt that its inputs call for.
 #   --tier-from DIR build the pipeline tier from a run's archive directory (its pcache-manifest.txt) instead
 #   --jobs N        compile jobs, 1-3 (default 3)
 #   --only A,B      run only these stages, even if done; --from A: A and every later stage
@@ -479,7 +478,7 @@ st_ov_uintps() {
     local u="$port/build/uintps-x86_64" tierlist=()
     run mkdir -p "$u"
     [ -n "$(list world-tier.txt)" ] && tierlist=(--lists "$lists/world-tier.txt")
-    run "$py" -I "$S/output_variants.py" scan --spirv-dir "$spirv" --base "$store/runs/main/manifest.tsv" --out "$u" "${tierlist[@]}"
+    run "$py" -I "$S/output_variants.py" scan --spirv-dir "$spirv" --base "$store/runs/main/manifest.tsv" --out "$u" ${tierlist[@]+"${tierlist[@]}"}
     if [ -n "$a" ]; then
         run "$py" -I "$S/output_variants.py" build --spirv-dir "$spirv" --base "$store/runs/main/manifest.tsv" --out "$u" \
             --names "$f" --also "$a" --jobs 2
@@ -607,7 +606,7 @@ st_catalog() {
     local args=() o
     while read -r o; do [ -n "$o" ] && args+=(--overlay "$o"); done < <(overlay_files)
     run mkdir -p "$port/build/pc7"
-    run "$py" -I "$port/d3d12_metal/cache/tools/catalog_merge.py" --base "$store/runs/main/manifest.tsv" "${args[@]}" \
+    run "$py" -I "$port/d3d12_metal/cache/tools/catalog_merge.py" --base "$store/runs/main/manifest.tsv" ${args[@]+"${args[@]}"} \
         --out "$port/build/pc7/catalog-setup.tsv"
 }
 
@@ -653,7 +652,26 @@ st_rehash() {
 }
 
 st_defaults_check() {
-    run "$py" -I "$S/overlay_names.py" check "$defaults"
+    local optional=() output recipes recipe
+    # Each row names an overlay and the recipe files that can request it.
+    while read -r output recipes; do
+        for recipe in $recipes; do
+            list "$recipe" >/dev/null && continue 2
+        done
+        optional+=(--allow-missing "$output")
+    done <<'EOF'
+build/wired2-x86_64/psni/overlay.tsv psni.names
+build/wired2-x86_64/csov/overlay.tsv csov-int.names
+build/mspeed-x86_64/overlay.tsv mspeed.names
+build/expo-x86_64/rectvs/manifest.tsv rectvs.names
+build/gpass-x86_64/mop/overlay.tsv mop.names
+build/tmem-x86_64/overlay.tsv tmem-merge.names tmem-loopcap.names
+build/uintps-x86_64/overlay.tsv uintps.names
+EOF
+    if [ -z "$tier_from" ] && ! list world-tier.txt >/dev/null; then
+        optional+=(--allow-missing build/pc7/arch-world)
+    fi
+    run "$py" -I "$S/overlay_names.py" check "$defaults" ${optional[@]+"${optional[@]}"}
 }
 
 st_config() {
