@@ -91,7 +91,8 @@ the Metal shader store (about 5 h, 5.4 GiB), the overlays (about 1 h, 1 GiB), th
 3.1 GiB, specific to your Mac and macOS build), and a small config file for the launcher. Expect 10-12 hours and
 about 32 GiB on an M4 Pro; the times are partly measured, partly estimated (the dry run says which). It can be
 stopped and started again: finished stages are skipped and the long ones resume. `--data DIR` puts the large outputs
-on another disk. Your game files are only read, never copied.
+on another disk. Once setup links `build/` to that disk, it can reuse the location on later runs. Your game files are
+only read, never copied.
 
 Some overlays and the pipeline cache are built from lists of shader names and pipelines recorded while the game ran
 (`--lists DIR`). Those lists come from the game and are not in this repository. Without them setup builds the base
