@@ -103,6 +103,15 @@ OVERLAYS="mspeed-x86_64 expo-x86_64 gpass-x86_64 tmem-x86_64 mcc-x86_64 d3d12_me
 LINKED="shaderc_msl $OVERLAYS wired2-x86_64 sstruct-x86_64 speckle-x86_64 stencil-x86_64 edni-x86_64 rehash-fmix32 pc7 setup-tgpack"
 defaults="$port/d3d12_metal/tools/default_overlays.txt"
 
+# Setup stage, output, and the recipe files that can request it.
+RECIPE_OVERLAYS='ov-psni build/wired2-x86_64/psni/overlay.tsv psni.names
+ov-csov build/wired2-x86_64/csov/overlay.tsv csov-int.names
+ov-mspeed build/mspeed-x86_64/overlay.tsv mspeed.names
+ov-rectvs build/expo-x86_64/rectvs/manifest.tsv rectvs.names
+ov-mop build/gpass-x86_64/mop/overlay.tsv mop.names
+ov-tmem build/tmem-x86_64/overlay.tsv tmem-merge.names tmem-loopcap.names
+ov-uintps build/uintps-x86_64/overlay.tsv uintps.names'
+
 find_py() {
     for c in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
         for d in /opt/homebrew/bin /usr/local/bin ""; do
@@ -134,6 +143,14 @@ run() {
 }
 note() { [ "$dry" = 1 ] && echo "    # $*" || echo "  $*"; }
 list() { [ -n "$lists" ] && [ -s "$lists/$1" ] && echo "$lists/$1"; }
+recipe_requested() {
+    local recipe
+    for recipe in "$@"; do
+        list "$recipe" >/dev/null && return 0
+    done
+    return 1
+}
+tier_requested() { [ -n "$tier_from" ] || list world-tier.txt >/dev/null; }
 cost() { echo "$COSTS" | awk -F'|' -v s="$1" '$1 == s {print "time " $2 "; disk " $3 " (" $4 ")"}'; }
 free_gib() { df -k "$1" | awk 'NR == 2 {print int($4 / 1048576)}'; }
 
@@ -652,23 +669,11 @@ st_rehash() {
 }
 
 st_defaults_check() {
-    local optional=() output recipes recipe
-    # Each row names an overlay and the recipe files that can request it.
-    while read -r output recipes; do
-        for recipe in $recipes; do
-            list "$recipe" >/dev/null && continue 2
-        done
-        optional+=(--allow-missing "$output")
-    done <<'EOF'
-build/wired2-x86_64/psni/overlay.tsv psni.names
-build/wired2-x86_64/csov/overlay.tsv csov-int.names
-build/mspeed-x86_64/overlay.tsv mspeed.names
-build/expo-x86_64/rectvs/manifest.tsv rectvs.names
-build/gpass-x86_64/mop/overlay.tsv mop.names
-build/tmem-x86_64/overlay.tsv tmem-merge.names tmem-loopcap.names
-build/uintps-x86_64/overlay.tsv uintps.names
-EOF
-    if [ -z "$tier_from" ] && ! list world-tier.txt >/dev/null; then
+    local optional=() stage output recipes
+    while read -r stage output recipes; do
+        recipe_requested $recipes || optional+=(--allow-missing "$output")
+    done <<<"$RECIPE_OVERLAYS"
+    if ! tier_requested; then
         optional+=(--allow-missing build/pc7/arch-world)
     fi
     run "$py" -I "$S/overlay_names.py" check "$defaults" ${optional[@]+"${optional[@]}"}
@@ -700,6 +705,20 @@ outputs_kib() {
     du -sk "$data/" 2>/dev/null | awk '{print $1 + 0}'
 }
 
+requested_output() {
+    local stage output recipes
+    case "$1" in
+        tier) tier_requested && printf '%s\n' "$port/build/pc7/arch-world/pcache-tier.txt" ;;
+        ov-*)
+            while read -r stage output recipes; do
+                [ "$stage" = "$1" ] || continue
+                recipe_requested $recipes && printf '%s\n' "$port/$output"
+                break
+            done <<<"$RECIPE_OVERLAYS"
+            ;;
+    esac
+}
+
 selected() {
     local s="$1"
     if [ -n "$only" ]; then case ",$only," in *",$s,"*) return 0 ;; *) return 1 ;; esac; fi
@@ -727,17 +746,29 @@ fi
 for s in $STAGES; do
     selected "$s" || continue
     fn="st_${s//-/_}"
+    stamp="$state/done/$s"
+    expected="$(requested_output "$s")"
+    complete=0
+    if [ -f "$stamp" ] && { [ -z "$expected" ] || [ -f "$expected" ]; }; then complete=1; fi
     if [ "$dry" = 1 ]; then
-        st="todo"; [ -f "$state/done/$s" ] && st="done $(cat "$state/done/$s")"
+        st="todo"; [ "$complete" = 1 ] && st="done $(cat "$stamp")"
         say ""
         say "[$s] $st; $(cost "$s")"
         "$fn"
         continue
     fi
-    if [ -f "$state/done/$s" ] && [ "$redo" = 0 ] && [ -z "$only" ]; then
-        say "[$s] done $(cat "$state/done/$s"); skipped"
+    if [ "$complete" = 1 ] && [ "$redo" = 0 ] && [ -z "$only" ]; then
+        say "[$s] done $(cat "$stamp"); skipped"
         continue
     fi
+    # A rebuilt overlay changes the catalog and its pipeline archives.
+    stale=("$stamp")
+    if [ "$s" = catalog ] || [ -n "$expected" ]; then
+        stale+=("$state/done/rehash" "$state/done/defaults-check")
+        [ "$s" = tier ] || stale+=("$state/done/tier")
+        [[ "$s" == ov-* ]] && stale+=("$state/done/catalog")
+    fi
+    rm -f "${stale[@]}" || die "could not update stage state for $s"
     say "[$s] $(date '+%T') started; $(cost "$s")"
     echo "[$s] $(date '+%F %T') started" >>"$state/setup.log"
     t0=$(date +%s)
@@ -748,7 +779,7 @@ for s in $STAGES; do
     fi
     t1=$(date +%s)
     k1=$(outputs_kib)
-    echo "$(date '+%F %T') $((t1 - t0)) s, $(((k1 - k0) / 1024)) MiB" >"$state/done/$s"
+    echo "$(date '+%F %T') $((t1 - t0)) s, $(((k1 - k0) / 1024)) MiB" >"$stamp"
     say "[$s] done in $((t1 - t0)) s, disk $(((k1 - k0) / 1024)) MiB"
     echo "[$s] $(date '+%F %T') done $((t1 - t0)) s $(((k1 - k0) / 1024)) MiB" >>"$state/setup.log"
 done

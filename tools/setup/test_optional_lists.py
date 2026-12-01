@@ -49,9 +49,9 @@ class OptionalListsTest(unittest.TestCase):
         self.shader_manifest("build/mcc-x86_64/overlay.tsv")
         self.shader_manifest("build/d3d12_metal-msl-overrides/manifest.tsv")
 
-    def run_setup(self, stages, *args):
+    def run_setup(self, *args):
         return subprocess.run(
-            ["/bin/bash", "tools/setup.sh", "--only", stages,
+            ["/bin/bash", "tools/setup.sh",
              "--package", str(self.package), "--exe", str(self.exe), *args],
             cwd=self.port,
             env={"PATH": os.defpath, "PYTHON": sys.executable, "SETUP_NICE": "0"},
@@ -63,20 +63,20 @@ class OptionalListsTest(unittest.TestCase):
 
     def test_config_is_written_without_recipe_lists(self):
         self.scanned_overlays()
-        result = self.run_setup("ov-mspeed,catalog,tier,defaults-check,config")
+        result = self.run_setup("--only", "ov-mspeed,catalog,tier,defaults-check,config")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("skipped: no mspeed.names", result.stdout)
         self.assertRegex(result.stdout, r"absent\s+tier\s+build/pc7/arch-world")
         self.assertTrue(self.config.is_file())
 
     def test_catalog_accepts_a_base_store_without_overlays(self):
-        result = self.run_setup("catalog")
+        result = self.run_setup("--only", "catalog")
         self.assertEqual(result.returncode, 0, result.stdout)
         catalog = self.port / "build/pc7/catalog-setup.tsv"
         self.assertIn("synthetic-shader\tfixture", catalog.read_text())
 
     def test_setup_still_requires_overlays_built_by_scanning(self):
-        result = self.run_setup("defaults-check,config")
+        result = self.run_setup("--only", "defaults-check,config")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertRegex(result.stdout, r"MISSING\s+overlay\s+build/mcc-x86_64/overlay\.tsv")
         self.assertRegex(result.stdout, r"absent\s+overlay\s+build/mspeed-x86_64/overlay\.tsv")
@@ -86,13 +86,13 @@ class OptionalListsTest(unittest.TestCase):
         self.scanned_overlays()
         (self.lists / "tmem-loopcap.names").write_text("synthetic-shader\n")
         path = "build/tmem-x86_64/overlay.tsv"
-        result = self.run_setup("defaults-check,config", "--lists", str(self.lists))
+        result = self.run_setup("--only", "defaults-check,config", "--lists", str(self.lists))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertRegex(result.stdout, rf"MISSING\s+overlay\s+{path}")
         self.assertFalse(self.config.exists())
 
         self.shader_manifest(path)
-        result = self.run_setup("defaults-check,config", "--lists", str(self.lists))
+        result = self.run_setup("--only", "defaults-check,config", "--lists", str(self.lists))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue(self.config.is_file())
 
@@ -101,17 +101,51 @@ class OptionalListsTest(unittest.TestCase):
         (self.lists / "world-tier.txt").write_text("synthetic-pipeline\n")
         for args in (("--lists", str(self.lists)), ("--tier-from", str(self.lists))):
             with self.subTest(option=args[0]):
-                result = self.run_setup("defaults-check,config", *args)
+                result = self.run_setup("--only", "defaults-check,config", *args)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertRegex(result.stdout, r"MISSING\s+tier\s+build/pc7/arch-world")
                 self.assertFalse(self.config.exists())
 
     def test_uintps_accepts_recipe_lists_without_world_tier(self):
         (self.lists / "uintps.names").write_text("synthetic-shader\n")
-        result = self.run_setup("ov-uintps", "--lists", str(self.lists), "--dry-run")
+        result = self.run_setup("--only", "ov-uintps", "--lists", str(self.lists), "--dry-run")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("output_variants.py scan ", result.stdout)
         self.assertIn("output_variants.py build ", result.stdout)
+
+    def test_resume_builds_newly_requested_overlay_and_world_tier(self):
+        self.scanned_overlays()
+        first = self.run_setup("--only", "ov-rectvs,catalog,tier,defaults-check,config")
+        self.assertEqual(first.returncode, 0, first.stdout)
+        done = self.port / "build/setup/done"
+        for stage in ("ov-mcc", "ov-overrides"):
+            (done / stage).touch()
+
+        (self.lists / "rectvs.names").write_text("synthetic-rect\n")
+        (self.lists / "world-tier.txt").write_text("synthetic-pipeline\n")
+        (self.port / "d3d12_metal/tools/rect_vs.py").write_text('''
+from pathlib import Path
+import sys
+out = Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "manifest.tsv").write_text("# shaderc_msl manifest v3 root=../../shaderc_msl\\nsynthetic-rect\\tfixture\\n")
+''')
+        prepare = self.port / "build/setup-cache-x86_64/prepare_shaders"
+        prepare.parent.mkdir()
+        prepare.write_text('#!/bin/sh\ngrep -q synthetic-rect "$4"\n')
+        prepare.chmod(0o755)
+
+        options = ("--from", "ov-rectvs", "--lists", str(self.lists))
+        resumed = self.run_setup(*options)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout)
+        catalog = self.port / "build/pc7/catalog-setup.tsv"
+        self.assertIn("synthetic-rect\tfixture", catalog.read_text())
+        tier = self.port / "build/pc7/arch-world/pcache-tier.txt"
+        self.assertEqual(tier.read_text(), "synthetic-pipeline\n")
+
+        repeated = self.run_setup(*options)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout)
+        self.assertRegex(repeated.stdout, r"(?m)^\[ov-rectvs\] done .*; skipped$")
 
 
 if __name__ == "__main__":
