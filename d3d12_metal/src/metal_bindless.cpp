@@ -102,11 +102,32 @@ bool desc_stamp_on(DescriptorHashKind kind) {
     return true;
 }
 
+// GTA6RT_METAL_TABLE_KIND=slots (off; unset or "hash": the hash table above): binding 2 holds a bindless::SlotTable,
+// which only libraries built with shaderc_msl's desc_slots pass read (an overlay of them first, SHADERC_TABLE_KIND for
+// the store's on-demand builds). A library without the pass finds no key in it (every lookup reads the fallback).
+bool table_kind_slots(bool stamps) {
+    const char* v = std::getenv("GTA6RT_METAL_TABLE_KIND");
+    if (!v || !*v || std::strcmp(v, "hash") == 0) return false;
+    if (std::strcmp(v, "slots") != 0) {
+        std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TABLE_KIND=%s is not a table kind (hash, slots)\n", v);
+        std::abort();
+    }
+    if (stamps) {
+        std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TABLE_KIND=slots has no stamp bytes "
+                             "(GTA6RT_METAL_DESC_STAMP needs the fnv1a_fmix32 hash table)\n");
+        std::abort();
+    }
+    setenv("SHADERC_TABLE_KIND", "slots", 0);
+    std::fprintf(stderr, "[rt] d3d12-metal: descriptor table: slots (GTA6RT_METAL_TABLE_KIND)\n");
+    return true;
+}
+
 }  // namespace
 
 MetalBindless::MetalBindless(gpu::Device& device, MetalContext& context)
     : device_(device), context_(context), table_(16, table_hash_kind()) {
     stamps_ = desc_stamp_on(table_.hash_kind());
+    if (table_kind_slots(stamps_)) slots_ = std::make_unique<bindless::SlotTable>(16);
     counts_ = kCounts;
     // GTA6RT_METAL_BINDLESS_WIDE (on; =0 off): the 1D bindings and the 2D storage bindings get the 2D sampled count. A
     // 2D index with a storage view must lie below the storage count, so 4,096 title UAV T#s filled the 2D index space
@@ -366,6 +387,12 @@ bool MetalBindless::cluster_refused(const DescriptorKey& key) {
 
 bool MetalBindless::insert_key(const DescriptorKey& key, std::uint32_t index) {
     std::lock_guard lock(mutex_);
+    if (slots_) {
+        const auto result = slots_->insert(key.data(), index);
+        slot_rebuilds_ += result == bindless::SlotTable::Insert::rebuilt;
+        table_dirty_ |= result != bindless::SlotTable::Insert::unchanged;
+        return true;
+    }
     if (cluster_refused(key)) return false;
     const auto result = table_.insert_or_update(key.data(), index);
     table_dirty_ |= result != DescriptorTable::InsertResult::unchanged;
@@ -386,6 +413,11 @@ bool tombstones_on() {
 
 bool MetalBindless::erase_key(const DescriptorKey& key) {
     std::lock_guard lock(mutex_);
+    if (slots_) {
+        if (!slots_->erase(key.data(), tombstones_on())) return false;
+        table_dirty_ = true;
+        return true;
+    }
     std::uint32_t slot = UINT32_MAX;
     if (tombstones_on()) {
         const std::uint32_t mask = table_.mask();
@@ -512,6 +544,7 @@ bool MetalBindless::flush() {
     std::unique_lock lock(mutex_);
     free_settled_generations(std::chrono::steady_clock::now());
     if (!table_dirty_ && current_ != SIZE_MAX) return true;
+    if (slots_) return flush_slots(lock);
     // GTA6RT_METAL_TABLE_IN_PLACE (default on, 0: off): while the table keeps its size, changed slots are written into
     // the generation the GPU reads when bindless::write_in_place finds every change safe for a racing reader; else
     // the generation path below takes the same changes.
@@ -697,11 +730,202 @@ bool MetalBindless::flush() {
     return true;
 }
 
+void MetalBindless::report_slots(std::chrono::steady_clock::time_point now) {
+    if (now - last_report_ < std::chrono::seconds(10)) return;
+    last_report_ = now;
+    const bindless::SlotTable::Stats st = slots_->stats();
+    std::size_t far = 0;
+    for (std::uint32_t d = 2; d < bindless::kSlotProbes; ++d) far += st.by_displacement[d];
+    std::fprintf(stderr, "[rt] d3d12-metal: descriptor table (slots): %llu flushes in place, %llu to a generation (%llu "
+                         "rekeyed, %llu refills too soon), %zu live generations (%llu MiB); %zu keys in %u slots "
+                         "(%.1f MiB), %zu tombstones, %llu rebuilds; at home %zu, next %zu, further %zu; homes flagged "
+                         "%zu / %zu\n",
+                 static_cast<unsigned long long>(in_place_flushes_), static_cast<unsigned long long>(serial_),
+                 static_cast<unsigned long long>(in_place_refused_rekey_),
+                 static_cast<unsigned long long>(in_place_refused_refill_), generations_.size(),
+                 static_cast<unsigned long long>(generation_bytes_ >> 20), slots_->size(), slots_->capacity(),
+                 double(slots_->size_bytes()) / 1048576.0, slots_->tombstones(),
+                 static_cast<unsigned long long>(slot_rebuilds_), st.by_displacement[0], st.by_displacement[1], far,
+                 st.flag1, st.flag2);
+}
+
+// flush() for the slot kind: the same in-place rules (bindless::write_slots_in_place) and generations, over the
+// SlotTable's words; tombstones are slot states of the table itself.
+bool MetalBindless::flush_slots(std::unique_lock<std::mutex>& lock) {
+    static const bool in_place = [] {
+        const char* v = std::getenv("GTA6RT_METAL_TABLE_IN_PLACE");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    const auto take = [this] {
+        DescriptorTable::Changes changes = slots_->take_changes();
+        if (carried_.all || !carried_.slots.empty()) {
+            changes.all |= carried_.all;
+            changes.slots.insert(changes.slots.begin(), carried_.slots.begin(), carried_.slots.end());
+            carried_ = {};
+        }
+        return changes;
+    };
+    if (in_place && current_ != SIZE_MAX) {
+        Generation& g = generations_[current_];
+        auto* gpu_words = static_cast<std::uint32_t*>(g.buffer->cpu_pointer());
+        if (gpu_words && g.written && g.epoch == table_epoch_ && g.synced == journal_seq_ &&
+            g.buffer->size() >= buffer_bytes()) {
+            const auto now = std::chrono::steady_clock::now();
+            const std::uint64_t first = release_empty_records(now);
+            slots_->release_tombstones(first, false);
+            DescriptorTable::Changes changes = take();
+            if (!changes.all) {
+                const bindless::InPlaceResult r =
+                    bindless::write_slots_in_place(gpu_words, *slots_, changes.slots, refills_, next_record_, first);
+                if (r.written) {
+                    if (r.emptied || slots_->undated_tombstones()) {
+                        slots_->date_tombstones(next_record_);
+                        empty_records_.push_back({next_record_++, now, context_.submitted()});
+                    }
+                    journal_.insert(journal_.end(), changes.slots.begin(), changes.slots.end());
+                    journal_seq_ += changes.slots.size();
+                    g.synced = journal_seq_;
+                    if (generations_.size() == 1) {
+                        journal_.clear();
+                        journal_base_ = journal_seq_;
+                    }
+                    slot_writes_ += changes.slots.size();
+                    ++in_place_flushes_;
+                    table_dirty_ = false;
+                    report_slots(now);
+                    return true;
+                }
+                ++(r.rekeyed ? in_place_refused_rekey_ : in_place_refused_refill_);
+            }
+            carried_ = std::move(changes);
+        }
+    }
+    std::size_t bytes = buffer_bytes();
+    auto now = std::chrono::steady_clock::now();
+    std::size_t pick = SIZE_MAX;
+    static const std::size_t cap = [] {
+        const char* v = std::getenv("GTA6RT_METAL_TABLE_GENERATIONS");
+        return std::size_t(v && *v ? std::strtoul(v, nullptr, 10) : 8);
+    }();
+    const auto wait_start = now;
+    for (;;) {
+        for (std::size_t i = 0; i < generations_.size();) {
+            Generation& g = generations_[i];
+            if (i == current_ || !generation_free(g, now)) {
+                ++i;
+                continue;
+            }
+            if (g.buffer && g.buffer->size() >= bytes && (pick == SIZE_MAX || !in_place)) {
+                if (pick == SIZE_MAX) pick = i;
+                ++i;
+                continue;
+            }
+            if (g.buffer) {
+                generation_bytes_ -= g.buffer->size();
+                metal_ledger::remove(metal_ledger::descriptor, g.buffer->size());
+            }
+            generations_.erase(generations_.begin() + std::ptrdiff_t(i));
+            ++generations_freed_;
+            if (current_ != SIZE_MAX && current_ > i) --current_;
+            if (pick != SIZE_MAX && pick > i) --pick;
+        }
+        if (pick != SIZE_MAX || !cap || generations_.size() < cap || now - wait_start > std::chrono::seconds(2)) break;
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        lock.lock();
+        if (!table_dirty_ && current_ != SIZE_MAX) return true;
+        bytes = buffer_bytes();
+        now = std::chrono::steady_clock::now();
+    }
+    if (now != wait_start) {
+        ++throttled_flushes_;
+        throttled_us_ += std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now - wait_start).count());
+    }
+    if (current_ != SIZE_MAX && pick != current_) {
+        refills_.clear();
+        empty_records_.clear();
+        slots_->release_tombstones(0, true);
+        Generation& old = generations_[current_];
+        old.retired = true;
+        old.settled = false;
+        old.retired_time = now;
+        old.retired_marks = context_.submitted();
+        old.settle_marks.clear();
+    }
+    if (pick == SIZE_MAX) {
+        Generation g;
+        gpu::BufferDesc bd;
+        bd.size = std::max<std::uint64_t>((bytes + 0xffff) & ~std::uint64_t(0xffff), 64 * 1024);
+        bd.memory = gpu::MemoryKind::shared;
+        bd.usage = gpu::usage::shader_read;
+        bd.label = "descriptor hash table";
+        g.buffer = device_.create_buffer(bd);
+        gpu::DescriptorHeapDesc hd;
+        hd.kind = gpu::DescriptorKind::buffer;
+        hd.count = 1;
+        hd.label = "set0 binding 2";
+        g.binding = device_.create_descriptor_heap(hd);
+        if (!g.buffer || !g.binding) {
+            std::fprintf(stderr, "[rt] d3d12-metal: descriptor table (slots): no buffer for %zu bytes\n", bytes);
+            return false;
+        }
+        g.binding->write_buffer(0, g.buffer.get(), 0);
+        generation_bytes_ += g.buffer->size();
+        ++generations_made_;
+        metal_ledger::add(metal_ledger::descriptor, g.buffer->size());
+        generations_.push_back(std::move(g));
+        pick = generations_.size() - 1;
+    }
+    DescriptorTable::Changes changes = take();
+    if (changes.all) {
+        ++table_epoch_;
+        journal_.clear();
+        journal_base_ = journal_seq_;
+    } else {
+        journal_.insert(journal_.end(), changes.slots.begin(), changes.slots.end());
+        journal_seq_ += changes.slots.size();
+    }
+    Generation& g = generations_[pick];
+    if (g.buffer->size() < buffer_bytes()) {
+        std::fprintf(stderr, "[rt] d3d12-metal: descriptor table (slots): generation of %llu bytes picked for a table "
+                             "of %llu bytes; not written\n",
+                     static_cast<unsigned long long>(g.buffer->size()), static_cast<unsigned long long>(buffer_bytes()));
+        return false;
+    }
+    g.retired = g.settled = false;
+    auto* words = static_cast<std::uint32_t*>(g.buffer->cpu_pointer());
+    if (g.epoch != table_epoch_ || !g.written || g.synced < journal_base_) {
+        slots_->write_to_buffer(words);
+        ++full_writes_;
+    } else {
+        for (std::uint64_t k = g.synced - journal_base_; k < journal_.size(); ++k)
+            slots_->write_slot(journal_[k], words + bindless::kSlotHeaderWords + std::size_t(journal_[k]) * bindless::kSlotWords);
+        slot_writes_ += journal_.size() - (g.synced - journal_base_);
+    }
+    g.written = true;
+    g.epoch = table_epoch_;
+    g.synced = journal_seq_;
+    std::uint64_t oldest = journal_seq_;
+    for (const Generation& other : generations_)
+        if (other.written && other.epoch == table_epoch_) oldest = std::min(oldest, other.synced);
+    if (journal_.size() > (4u << 20)) oldest = journal_seq_;
+    if (oldest > journal_base_) {
+        journal_.erase(journal_.begin(), journal_.begin() + std::ptrdiff_t(oldest - journal_base_));
+        journal_base_ = oldest;
+    }
+    g.serial = ++serial_;
+    report_slots(now);
+    current_ = pick;
+    table_dirty_ = false;
+    context_.set_table(bindless::table_binding, g.binding.get());
+    return true;
+}
+
 MetalBindless::Stats MetalBindless::stats() const {
     std::lock_guard lock(mutex_);
     Stats s;
     s.generations = serial_;
-    s.table_bytes = table_.size_bytes();
+    s.table_bytes = slots_ ? slots_->size_bytes() : table_.size_bytes();
     for (const auto& used : image_used_) s.images += std::count(used.begin(), used.end(), kInUse);
     s.samplers = std::count(sampler_used_.begin(), sampler_used_.end(), kInUse);
     s.full = full_;
@@ -714,7 +938,7 @@ MetalBindless::Stats MetalBindless::stats() const {
     s.in_place_flushes = in_place_flushes_;
     s.in_place_refused_rekey = in_place_refused_rekey_;
     s.in_place_refused_refill = in_place_refused_refill_;
-    s.tombstones_live = tombstones_.size();
+    s.tombstones_live = slots_ ? slots_->tombstones() : tombstones_.size();
     s.tombstones_made = tombstones_made_;
     return s;
 }

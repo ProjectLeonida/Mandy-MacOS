@@ -187,6 +187,326 @@ inline InPlaceResult write_in_place(std::uint32_t* gpu, const DescriptorTable& t
     return out;
 }
 
+// GTA6RT_METAL_TABLE_KIND=slots (off): the table binding 2 holds for libraries built with shaderc_msl's desc_slots pass.
+// Words: a 16-word header (mask, shift = 32 - log2(slots), kSlotMagic, 0, ...), then one 12-word slot each, 16-byte
+// aligned: key[8], index, home flags, 0, 0. A key's home is the top bits of a multilinear hash (slot_hash); it lies at
+// home + d, d < kSlotProbes (linear probing, as DescriptorTable). The shaders read the home slot and the next one at
+// once and probe further only when the home's flags say a key of that home lies past them (bit 0: at d >= 1, bit 1:
+// at d >= 2). Flags are only ever set between full writes, so a reader never stops too early.
+inline constexpr std::uint32_t kSlotMagic = 0x32544C53u;
+inline constexpr std::uint32_t kSlotHeaderWords = 16;
+inline constexpr std::uint32_t kSlotWords = 12;
+inline constexpr std::uint32_t kSlotProbes = 8;
+inline constexpr std::uint32_t kSlotHashMul[8] = {0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du, 0x27D4EB2Fu,
+                                                  0x165667B1u, 0xD3A2646Du, 0xFD7046C5u, 0xB55A4F09u};
+
+inline std::uint32_t slot_hash(const std::uint32_t* key) {
+    std::uint32_t h = 0;
+    for (int i = 0; i < 8; ++i) h += key[i] * kSlotHashMul[i];
+    return h;
+}
+
+class SlotTable {
+public:
+    enum class Insert { added, unchanged, replaced, rebuilt };
+
+    explicit SlotTable(std::uint32_t initial_capacity = 16) {
+        std::uint32_t bits = 4;
+        while (bits < 30 && (std::uint32_t(1) << bits) < initial_capacity) ++bits;
+        reset(bits);
+    }
+
+    std::uint32_t capacity() const { return std::uint32_t(slots_.size()); }
+    std::uint32_t mask() const { return capacity() - 1; }
+    std::uint32_t shift() const { return 32 - bits_; }
+    std::uint32_t home(const std::uint32_t* key) const { return slot_hash(key) >> shift(); }
+    std::size_t size() const { return keys_; }
+    std::size_t tombstones() const { return tombs_; }
+    std::size_t size_words() const { return kSlotHeaderWords + std::size_t(capacity()) * kSlotWords; }
+    std::size_t size_bytes() const { return size_words() * 4; }
+
+    // What every shader read gives: the index of `key`, 0 when absent.
+    std::uint32_t lookup(const std::uint32_t* key) const {
+        const std::uint32_t h = home(key);
+        for (std::uint32_t d = 0; d < kSlotProbes; ++d) {
+            const Slot& s = slots_[(h + d) & mask()];
+            if (s.state == kKey && std::memcmp(s.key, key, 32) == 0) return s.index;
+        }
+        return 0;
+    }
+
+    // As DescriptorTable: load stays at or under 1/2 (tombstones count), one bounded relocation before doubling.
+    Insert insert(const std::uint32_t* key, std::uint32_t index) {
+        bool rebuilt = false;
+        for (;;) {
+            const std::uint32_t h = home(key);
+            int hole = -1;
+            for (std::uint32_t d = 0; d < kSlotProbes; ++d) {
+                const std::uint32_t at = (h + d) & mask();
+                Slot& s = slots_[at];
+                if (s.state == kKey && std::memcmp(s.key, key, 32) == 0) {
+                    if (s.index == index) return rebuilt ? Insert::rebuilt : Insert::unchanged;
+                    s.index = index;
+                    changed_.push_back(at);
+                    return rebuilt ? Insert::rebuilt : Insert::replaced;
+                }
+                if (s.state == kEmpty && hole < 0) hole = int(at);
+            }
+            if ((keys_ + tombs_ + 1) * 2 > capacity()) {
+                regrow(bits_ + 1);
+                rebuilt = true;
+                continue;
+            }
+            if (hole < 0) {
+                if (!relocate(h)) regrow(bits_ + 1);
+                rebuilt = true;
+                continue;
+            }
+            place(std::uint32_t(hole), h, key, index);
+            ++keys_;
+            return rebuilt ? Insert::rebuilt : Insert::added;
+        }
+    }
+
+    // `tombstone`: the slot stays taken (a CPU-only state, all zeros on the GPU) until release_tombstones passes the
+    // record date_tombstones gave it, so no other key is written into a slot that work in flight may have read.
+    bool erase(const std::uint32_t* key, bool tombstone) {
+        const std::uint32_t h = home(key);
+        for (std::uint32_t d = 0; d < kSlotProbes; ++d) {
+            const std::uint32_t at = (h + d) & mask();
+            Slot& s = slots_[at];
+            if (s.state != kKey || std::memcmp(s.key, key, 32) != 0) continue;
+            std::memset(s.key, 0, sizeof s.key);
+            s.index = 0;
+            s.state = tombstone ? kTomb : kEmpty;
+            s.record = 0;
+            --keys_;
+            tombs_ += tombstone;
+            undated_ += tombstone;
+            changed_.push_back(at);
+            return true;
+        }
+        return false;
+    }
+
+    bool undated_tombstones() const { return undated_ != 0; }
+    void date_tombstones(std::uint64_t record) {
+        if (!undated_) return;
+        for (Slot& s : slots_)
+            if (s.state == kTomb && !s.record) s.record = record;
+        undated_ = 0;
+    }
+    void release_tombstones(std::uint64_t first_unreleased, bool all) {
+        if (!tombs_) return;
+        for (Slot& s : slots_) {
+            if (s.state != kTomb || (!all && (!s.record || s.record >= first_unreleased))) continue;
+            s.state = kEmpty;
+            s.record = 0;
+            --tombs_;
+        }
+        if (all) undated_ = 0;
+    }
+
+    using Changes = DescriptorTable::Changes;
+    Changes take_changes() {
+        Changes c;
+        c.all = all_changed_;
+        c.slots = std::move(changed_);
+        changed_.clear();
+        all_changed_ = false;
+        return c;
+    }
+
+    void write_header(std::uint32_t* w) const {
+        std::memset(w, 0, kSlotHeaderWords * 4);
+        w[0] = mask();
+        w[1] = shift();
+        w[2] = kSlotMagic;
+    }
+    // The slot's 12 GPU words: a tombstone or an empty slot reads all zeros but its home flags.
+    void write_slot(std::uint32_t at, std::uint32_t* w) const {
+        const Slot& s = slots_[at];
+        const bool key = s.state == kKey;
+        for (int i = 0; i < 8; ++i) w[i] = key ? s.key[i] : 0;
+        w[8] = key ? s.index : 0;
+        w[9] = s.flags;
+        w[10] = w[11] = 0;
+    }
+    void write_to_buffer(std::uint32_t* w) const {
+        write_header(w);
+        for (std::uint32_t at = 0; at < capacity(); ++at) write_slot(at, w + kSlotHeaderWords + std::size_t(at) * kSlotWords);
+    }
+
+    // Occupied slots by displacement from home (index kSlotProbes: never), and homes with each flag set.
+    struct Stats {
+        std::array<std::size_t, kSlotProbes> by_displacement{};
+        std::size_t flag1 = 0, flag2 = 0;
+    };
+    Stats stats() const {
+        Stats st;
+        for (std::uint32_t at = 0; at < capacity(); ++at) {
+            const Slot& s = slots_[at];
+            st.flag1 += (s.flags & 1) != 0;
+            st.flag2 += (s.flags & 2) != 0;
+            if (s.state == kKey) ++st.by_displacement[std::min<std::uint32_t>((at - home(s.key)) & mask(), kSlotProbes - 1)];
+        }
+        return st;
+    }
+
+private:
+    enum : std::uint8_t { kEmpty = 0, kKey = 1, kTomb = 2 };
+    struct Slot {
+        std::uint32_t key[8] = {};
+        std::uint32_t index = 0;
+        std::uint8_t state = kEmpty, flags = 0;
+        std::uint64_t record = 0;
+    };
+
+    void reset(std::uint32_t bits) {
+        bits_ = bits;
+        slots_.assign(std::size_t(1) << bits, Slot{});
+        keys_ = tombs_ = 0;
+        undated_ = 0;
+        all_changed_ = true;
+        changed_.clear();
+    }
+
+    void place(std::uint32_t at, std::uint32_t h, const std::uint32_t* key, std::uint32_t index) {
+        Slot& s = slots_[at];
+        std::memcpy(s.key, key, 32);
+        s.index = index;
+        s.state = kKey;
+        s.record = 0;
+        changed_.push_back(at);
+        const std::uint32_t d = (at - h) & mask();
+        const std::uint8_t f = std::uint8_t((d >= 1 ? 1 : 0) | (d >= 2 ? 2 : 0));
+        if (f & ~slots_[h].flags) {
+            slots_[h].flags |= f;
+            changed_.push_back(h);
+        }
+    }
+
+    // A key whose 8 slots are taken: one resident moves to the first hole past them that lies within its own 8 slots.
+    // Slots change keys, which no in-place write may do, so the whole table goes to a new generation.
+    bool relocate(std::uint32_t h) {
+        for (std::uint32_t off = kSlotProbes; off < 2 * kSlotProbes - 1; ++off) {
+            const std::uint32_t hole = (h + off) & mask();
+            if (slots_[hole].state != kEmpty) continue;
+            for (std::uint32_t k = kSlotProbes; k > 0; --k) {
+                const std::uint32_t at = (h + k - 1) & mask();
+                if (slots_[at].state != kKey) continue;
+                const std::uint32_t rh = home(slots_[at].key);
+                if (((hole - rh) & mask()) >= kSlotProbes) continue;
+                const Slot moved = slots_[at];
+                slots_[at] = Slot{};
+                slots_[at].flags = moved.flags;
+                place(hole, rh, moved.key, moved.index);
+                all_changed_ = true;
+                return true;
+            }
+            break;
+        }
+        return false;
+    }
+
+    // Keys only, into 2^bits slots (doubling again while a key finds no slot); tombstones are dropped: the result
+    // goes to a new generation, which no work in flight reads. Flags are made exact again.
+    void regrow(std::uint32_t bits) {
+        std::vector<Slot> old;
+        old.swap(slots_);
+        for (;;) {
+            reset(bits);
+            bool ok = true;
+            for (const Slot& s : old) {
+                if (s.state != kKey) continue;
+                const std::uint32_t h = home(s.key);
+                int hole = -1;
+                for (std::uint32_t d = 0; d < kSlotProbes && hole < 0; ++d)
+                    if (slots_[(h + d) & mask()].state == kEmpty) hole = int((h + d) & mask());
+                if (hole < 0 && relocate(h))
+                    for (std::uint32_t d = 0; d < kSlotProbes && hole < 0; ++d)
+                        if (slots_[(h + d) & mask()].state == kEmpty) hole = int((h + d) & mask());
+                if (hole < 0) {
+                    ok = false;
+                    break;
+                }
+                place(std::uint32_t(hole), h, s.key, s.index);
+                ++keys_;
+            }
+            if (ok || bits >= 30) break;
+            ++bits;
+        }
+        all_changed_ = true;
+        changed_.clear();
+    }
+
+    std::uint32_t bits_ = 4;
+    std::vector<Slot> slots_;
+    std::size_t keys_ = 0, tombs_ = 0, undated_ = 0;
+    bool all_changed_ = true;
+    std::vector<std::uint32_t> changed_;
+};
+
+// The slot kind's write_in_place: `gpu` is the generation buffer holding what `table` held before `slots` changed.
+// A slot's key words change only from zero to a key (fill: key words, flags, then the index last) or from a key to
+// zero (empty: the index first); a key to another key is refused, as is a fill of a slot emptied while work that may
+// have read it is in flight. Index and flag changes of a kept key are written as they are.
+inline InPlaceResult write_slots_in_place(std::uint32_t* gpu, const SlotTable& table,
+                                          const std::vector<std::uint32_t>& slots, InPlaceRefills& refills,
+                                          std::uint64_t record, std::uint64_t first_unreleased) {
+    enum Kind : std::uint8_t { same, fill, empty };
+    InPlaceResult out;
+    std::vector<std::uint32_t> next(slots.size() * kSlotWords);
+    std::vector<std::uint8_t> kinds(slots.size());
+    const auto zero = [](const std::uint32_t* w, int n) {
+        for (int i = 0; i < n; ++i)
+            if (w[i]) return false;
+        return true;
+    };
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i] >= table.capacity()) return out;
+        table.write_slot(slots[i], &next[i * kSlotWords]);
+        const std::uint32_t* now = gpu + kSlotHeaderWords + std::size_t(slots[i]) * kSlotWords;
+        const std::uint32_t* to = &next[i * kSlotWords];
+        if (std::memcmp(now, to, 32) == 0) {
+            kinds[i] = same;
+        } else if (zero(to, 9)) {
+            kinds[i] = empty;
+        } else if (zero(now, 9)) {
+            if (refills.blocked(slots[i], first_unreleased)) return out;
+            kinds[i] = fill;
+        } else {
+            out.rekeyed = true;
+            return out;
+        }
+    }
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        volatile std::uint32_t* dst = gpu + kSlotHeaderWords + std::size_t(slots[i]) * kSlotWords;
+        const std::uint32_t* to = &next[i * kSlotWords];
+        switch (kinds[i]) {
+        case same:
+            dst[9] = to[9];
+            dst[8] = to[8];
+            break;
+        case fill:
+            for (int w = 0; w < 8; ++w) dst[w] = to[w];
+            dst[9] = to[9];
+            dst[8] = to[8];
+            break;
+        case empty:
+            dst[8] = 0;
+            for (int w = 0; w < 8; ++w) dst[w] = 0;
+            dst[9] = to[9];
+            refills.emptied(slots[i], record);
+            out.emptied = true;
+            break;
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    out.written = true;
+    return out;
+}
+
 }  // namespace bindless
 
 class MetalBindless {
@@ -207,6 +527,8 @@ public:
     bool insert_key(const DescriptorKey& key, std::uint32_t index);
     bool erase_key(const DescriptorKey& key);
     const DescriptorTable& table() const { return table_; }
+    // GTA6RT_METAL_TABLE_KIND=slots: the table binding 2 holds is a bindless::SlotTable (table() then stays empty).
+    bool slot_kind() const { return slots_ != nullptr; }
 
     // GTA6RT_METAL_DESC_STAMP=1 (off, fnv1a_fmix32 only): the libraries in use write one byte a slot, after the slots in
     // the generation buffer itself, at every hit (shaderc_msl desc_stamp). The bytes exist in every fnv1a_fmix32
@@ -216,7 +538,7 @@ public:
     std::uint64_t stamp_bytes() const {
         return table_.hash_kind() == DescriptorHashKind::fnv1a_fmix32 ? table_.capacity() : 0;
     }
-    std::uint64_t buffer_bytes() const { return table_.size_bytes() + stamp_bytes(); }
+    std::uint64_t buffer_bytes() const { return slots_ ? slots_->size_bytes() : table_.size_bytes() + stamp_bytes(); }
     void take_stamp_uses(std::vector<DescriptorKey>& out);
 
     std::uint32_t image_capacity(ImageDimension dimension) const;
@@ -307,6 +629,10 @@ private:
     std::uint64_t serial_ = 0;
     std::uint64_t full_ = 0;
     bool stamps_ = false;
+    std::unique_ptr<bindless::SlotTable> slots_;
+    std::uint64_t slot_rebuilds_ = 0;
+    bool flush_slots(std::unique_lock<std::mutex>& lock);
+    void report_slots(std::chrono::steady_clock::time_point now);
     mutable std::mutex mutex_;
 };
 

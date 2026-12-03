@@ -97,11 +97,13 @@ def capture_pairs(msl):
     rec = 4 + 4 * len(attrs) + 4
     lines = ["    {", "        device uint* mo = _mout + (gl_WorkGroupID.x * 129u) * %du;" % rec,
              "        if (gl_LocalInvocationIndex == 0) { mo[0] = spvMeshSizes.x; mo[1] = spvMeshSizes.y; mo[2] = 0x5eed5eedu; }"]
+    pos = "gl_Position_%d" if re.search(r"\bgl_Position_0\b", body) else "gl_MeshVerticesEXT_%d.gl_Position"
     for k in (0, 1):
         lane = LANE0 if k == 0 else "(%s + 32u)" % LANE0
+        p = pos % k
         lines += ["        if (%s < 128u)" % lane, "        {",
                   "        device uint* r = mo + (1u + %s) * %du;" % (lane, rec),
-                  "        r[0] = as_type<uint>(gl_Position_%d.x); r[1] = as_type<uint>(gl_Position_%d.y); r[2] = as_type<uint>(gl_Position_%d.z); r[3] = as_type<uint>(gl_Position_%d.w);" % (k, k, k, k)]
+                  "        r[0] = as_type<uint>(%s.x); r[1] = as_type<uint>(%s.y); r[2] = as_type<uint>(%s.z); r[3] = as_type<uint>(%s.w);" % (p, p, p, p)]
         for j, (m, loc) in enumerate(attrs):
             o = 4 + 4 * j
             v = "_%s_%d" % (m, k)

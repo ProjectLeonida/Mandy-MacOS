@@ -4,6 +4,8 @@
 //   cspeed_ab <A.metallib> <B.metallib> <cfg.json> [--time N] [--seed S] [--shared-writes]
 // --shared-writes: one large texture per writable binding, bound at every slot (title-sized targets: writes at real
 // coordinates land), and A runs twice first so a non-deterministic result (slots racing on one texel) is reported.
+// --fill-zero: read textures hold zeros instead of random texels. --alternate: the timing runs alternate A and B.
+// --dump-b FILE: B's written-texture words after its run (uint32 each, in binding order) for diagnostics.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstdio>
@@ -14,6 +16,9 @@
 
 static id<MTLDevice> dev;
 static bool shared_writes = false;
+static bool fill_zero = false;
+static bool alternate = false;
+static const char* dump_b = nullptr;
 
 struct Tex {
     id<MTLTexture> t;
@@ -66,6 +71,7 @@ static id<MTLTexture> make_texture(NSString* type, int klass, bool write, std::m
     for (NSUInteger s = 0; s < slices; ++s) {
         for (auto& v : px) {
             if (write) v = 0xDEADBEEFu;
+            else if (fill_zero) v = 0u;
             else if (klass == 2) {
                 const float f = float(rng() % 2001) / 1000.0f - 0.5f;
                 std::memcpy(&v, &f, 4);
@@ -199,6 +205,9 @@ int main(int argc, char** argv) {
         }
         for (int i = 4; i < argc; ++i) {
             if (!std::strcmp(argv[i], "--shared-writes")) shared_writes = true;
+            if (!std::strcmp(argv[i], "--fill-zero")) fill_zero = true;
+            if (!std::strcmp(argv[i], "--alternate")) alternate = true;
+            if (!std::strcmp(argv[i], "--dump-b") && i + 1 < argc) dump_b = argv[i + 1];
         }
         dev = MTLCreateSystemDefaultDevice();
         NSDictionary* cfg = [NSJSONSerialization JSONObjectWithData:file(@(argv[3])) options:0 error:nil];
@@ -226,6 +235,12 @@ int main(int argc, char** argv) {
             if (st != 4) { std::printf("RESULT status %d for %c\n", st, 'A' + k); return 1; }
             std::printf("RUN %c %.3f ms\n", 'A' + k, ms);
             res[k] = dump(r, &tex_words);
+            if (k == 1 && dump_b) {
+                if (FILE* f = std::fopen(dump_b, "wb")) {
+                    std::fwrite(res[1].data(), 4, tex_words, f);
+                    std::fclose(f);
+                }
+            }
         }
         if (shared_writes) {
             Run r;
@@ -247,7 +262,18 @@ int main(int argc, char** argv) {
         }
         std::printf("RESULT words %zu differ %zu changed_by_A %zu (textures %zu, heap %zu)\n", res[0].size(), diff, changed,
                     tex_changed, heap_changed);
-        if (reps) {
+        if (reps && alternate) {
+            Run r[2];
+            double best[2] = {1e9, 1e9};
+            for (int k = 0; k < 2; ++k) setup(r[k], cfg, seed);
+            for (int t = 0; t < 10; ++t) {
+                const int k = (t + t / 2) % 2;
+                int st = 0;
+                best[k] = std::min(best[k], run(ps[k], r[k], cfg, reps, &st));
+            }
+            for (int k = 0; k < 2; ++k)
+                std::printf("TIME %c %.3f ms for %d dispatches (best of 5, alternating)\n", 'A' + k, best[k], reps);
+        } else if (reps) {
             for (int k = 0; k < 2; ++k) {
                 Run r;
                 setup(r, cfg, seed);

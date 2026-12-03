@@ -175,6 +175,13 @@ def prepare(words, stage, opts):
         if opts.get("hash_kind") != "fnv1a_fmix32":
             raise ValueError("desc_stamp needs hash_kind fnv1a_fmix32 (the table that carries the stamp bytes)")
         passes.append({"pass": "desc_stamp", "level": "msl", "version": 1})
+    if opts.get("table_kind", "hash") == "slots":
+        if opts.get("desc_stamp"):
+            raise ValueError("desc_stamp needs the fnv1a_fmix32 hash table, not table_kind slots")
+        import desc_slots
+        passes.append({"pass": "desc_slots", "level": "msl", "version": desc_slots.VERSION})
+    elif opts.get("table_kind", "hash") != "hash":
+        raise ValueError("table_kind %r: hash or slots" % opts["table_kind"])
     return w, passes, extra
 
 
@@ -543,6 +550,11 @@ def msl_fixups(text, passes):
         text, c = desc_stamp(text)
         info["desc_stamp_sites"] = c
         changed |= bool(c)
+    if "desc_slots" in names:
+        import desc_slots
+        text, c = desc_slots.rewrite(text)
+        info["desc_slots_sites"] = c
+        changed |= bool(c)
     return (text if changed else None), info
 
 
@@ -769,10 +781,13 @@ def main():
     ap.add_argument("--desc-stamp", action="store_true", default=os.environ.get("SHADERC_DESC_STAMP") == "1",
                     help="stamp the table at every descriptor hit (a byte a slot after the slots; "
                          "GTA6RT_METAL_TITLE_EVICT_S reads them to evict unused title texture copies)")
+    ap.add_argument("--table-kind", default=os.environ.get("SHADERC_TABLE_KIND", "hash"), choices=["hash", "slots"],
+                    help="descriptor table the lookups read (default SHADERC_TABLE_KIND, else hash): slots = the "
+                         "desc_slots pass, for GTA6RT_METAL_TABLE_KIND=slots")
     a = ap.parse_args()
     opts = {"vs_route": a.vs_route, "force": a.force, "dual_source": a.dual_source,
             "merge_typed_reads": a.merge_typed_reads, "loop_cap": a.loop_cap, "hash_kind": a.hash_kind,
-            "desc_stamp": a.desc_stamp}
+            "desc_stamp": a.desc_stamp, "table_kind": a.table_kind}
     if a.output_variants:
         import out_types
         opts["output_variants"] = [c for c in a.output_variants.split(",") if c]
