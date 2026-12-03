@@ -171,6 +171,8 @@ def prepare(words, stage, opts):
         passes.append({"pass": "hash_fmix32", "level": "msl", "version": 1})
     elif opts.get("hash_kind", "fnv1a") != "fnv1a":
         raise ValueError("hash_kind %r: fnv1a or fnv1a_fmix32" % opts["hash_kind"])
+    if opts.get("desc_stamp"):
+        passes.append({"pass": "desc_stamp", "level": "msl", "version": 1})
     return w, passes, extra
 
 
@@ -453,6 +455,49 @@ def hash_fmix32(text):
     return t, sites
 
 
+def desc_stamp(text):
+    """A plain byte store at every descriptor-table hit, so the CPU can learn which T#s the GPU used (round 16's
+    title-copy eviction): the table buffer is word 0 the mask, then (mask+1) slots of 10 words, then one stamp byte
+    a slot (d3d12_metal/src/metal_bindless.cpp, GTA6RT_METAL_TITLE_EVICT_S). The store writes the buffer, so the
+    table's `const device` references lose their const everywhere. A byte, not an atomic: round 13 measured +1.2% on
+    the hottest kernel (an atomic OR +98%, test-then-or +3.5%); a lost race only delays an eviction by a second.
+    Returns (text, sites); raises when a module has an FNV basis but no hit the pass recognises (it must not silently
+    go unstamped)."""
+    sites = list(re.finditer(r"((\w+) = (\w+)\._m0\[(\w+) \+ 9u\];)\n(\s*)break;", text))
+    if FNV_BASIS not in text:
+        if sites:
+            raise RuntimeError("desc_stamp: a table hit with no FNV basis")
+        return text, 0
+    if not sites:
+        raise RuntimeError("desc_stamp: an FNV basis but no `_m0[<base> + 9u]; break;` hit to stamp")
+    out, at, tables = [], 0, {}
+    for m in sites:
+        var, base, indent = m.group(3), m.group(4), m.group(5)
+        t = tables.get(var)
+        if t is None:
+            sm = re.search(r"const device (\w+)& " + re.escape(var) + r"[,)\n]", text)
+            if sm is None:
+                raise RuntimeError("desc_stamp: the table parameter %s is not a `const device` reference" % var)
+            t = sm.group(1)
+            block = re.search(r"struct " + re.escape(t) + r"\n\{[^{}]*\}", text)
+            if block is None or re.search(r"\buint _m0\[", block.group(0)) is None:
+                raise RuntimeError("desc_stamp: struct %s is not the table block" % t)
+            tables[var] = t
+        out.append(text[at:m.end(1)])
+        out.append("\n" + indent + "*((device uchar*)&" + var + "._m0[0u] + 4u * (1u + (" + var +
+                   "._m0[0u] + 1u) * 10u) + (" + base + " / 10u)) = (uchar)1u;")
+        at = m.end(1)
+    out.append(text[at:])
+    t = "".join(out)
+    for name in sorted(set(tables.values())):
+        n = t.count("const device " + name + "&") + t.count("const device " + name + "*")
+        if not n:
+            raise RuntimeError("desc_stamp: the table parameter of %s vanished" % name)
+        t = t.replace("const device " + name + "&", "device " + name + "&")
+        t = t.replace("const device " + name + "*", "device " + name + "*")
+    return t, len(sites)
+
+
 def msl_fixups(text, passes):
     """MSL-level steps of the recipe, in order; returns (new text or None when unchanged, report)."""
     names = {p["pass"] for p in passes}
@@ -491,6 +536,10 @@ def msl_fixups(text, passes):
     if "hash_fmix32" in names:
         text, c = hash_fmix32(text)
         info["hash_fmix32_sites"] = c
+        changed |= bool(c)
+    if "desc_stamp" in names:
+        text, c = desc_stamp(text)
+        info["desc_stamp_sites"] = c
         changed |= bool(c)
     return (text if changed else None), info
 
@@ -715,9 +764,13 @@ def main():
                     choices=["fnv1a", "fnv1a_fmix32"],
                     help="descriptor-table lookup hash (default SHADERC_HASH_KIND, else fnv1a); every library one "
                          "device loads must use the same kind as its table (GTA6RT_METAL_TABLE_HASH)")
+    ap.add_argument("--desc-stamp", action="store_true", default=os.environ.get("SHADERC_DESC_STAMP") == "1",
+                    help="stamp the table at every descriptor hit (a byte a slot after the slots; "
+                         "GTA6RT_METAL_TITLE_EVICT_S reads them to evict unused title texture copies)")
     a = ap.parse_args()
     opts = {"vs_route": a.vs_route, "force": a.force, "dual_source": a.dual_source,
-            "merge_typed_reads": a.merge_typed_reads, "loop_cap": a.loop_cap, "hash_kind": a.hash_kind}
+            "merge_typed_reads": a.merge_typed_reads, "loop_cap": a.loop_cap, "hash_kind": a.hash_kind,
+            "desc_stamp": a.desc_stamp}
     if a.output_variants:
         import out_types
         opts["output_variants"] = [c for c in a.output_variants.split(",") if c]

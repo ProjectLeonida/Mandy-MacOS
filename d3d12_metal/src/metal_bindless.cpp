@@ -80,6 +80,9 @@ DescriptorHashKind table_hash_kind() {
     if (k == "fnv1a") return DescriptorHashKind::fnv1a;
     if (k == "fnv1a_fmix32" || k == "fmix32") {
         setenv("SHADERC_HASH_KIND", "fnv1a_fmix32", 0);
+        // The rebuild that carries fnv1a_fmix32 carries the desc_stamp pass too (rehash_world.sh), so the store's
+        // on-demand builds get it from the environment the same way they get the hash kind.
+        setenv("SHADERC_DESC_STAMP", "1", 0);
         std::fprintf(stderr, "[rt] d3d12-metal: descriptor hash table: fnv1a_fmix32 (%s)\n", why.c_str());
         return DescriptorHashKind::fnv1a_fmix32;
     }
@@ -240,6 +243,41 @@ void MetalBindless::remove_image(ImageDimension dimension, std::uint32_t index) 
     if (!index || index >= used.size() || !used[index]) return;
     write_image(dimension, index, nullptr, {}, 0);
     used[index] = 0;
+}
+
+// Over an index that is already used, without touching the hash table's keys or the used map: the title-copy
+// eviction swaps a copy's Metal texture for a 1x1 and back, the T#'s key and index staying put all the while.
+void MetalBindless::replace_image(ImageDimension dimension, std::uint32_t index, gpu::Texture* sampled,
+                                  const StorageViews& storage, std::uint32_t sampled_class) {
+    std::lock_guard lock(mutex_);
+    auto& used = image_used_[std::uint32_t(dimension)];
+    if (!index || index >= used.size() || !used[index]) return;
+    write_image(dimension, index, sampled, storage, sampled_class);
+}
+
+// The stamps the desc_stamp pass (shaderc_msl) wrote since the last call, as the keys of the slots they name, and
+// the bytes cleared. The GPU may stamp a slot the CPU table has since emptied or relocated (a second of churn at
+// most): read_slot answers the key that is there now, so a misattributed stamp only delays an eviction. Stamps of a
+// retired generation are lost with it, likewise conservative.
+void MetalBindless::take_stamp_uses(std::vector<DescriptorKey>& out) {
+    std::lock_guard lock(mutex_);
+    out.clear();
+    if (current_ == SIZE_MAX || generations_[current_].retired) return;
+    Generation& g = generations_[current_];
+    auto* base = static_cast<std::uint8_t*>(g.buffer->cpu_pointer());
+    if (!base) return;
+    std::uint8_t* stamps = base + table_.size_bytes();
+    const std::size_t cap = table_.capacity();
+    std::uint32_t w[10];
+    for (std::size_t s = 0; s < cap; ++s) {
+        if (!stamps[s]) continue;
+        stamps[s] = 0;
+        if (!table_.read_slot(std::uint32_t(s), w) || w[9] != kSlotOccupiedMarker) continue;
+        DescriptorKey key{};
+        std::memcpy(key.data(), w, sizeof(key));
+        out.push_back(key);
+        if (out.size() >= (1u << 16)) break;
+    }
 }
 
 std::uint32_t MetalBindless::add_sampler(gpu::Sampler* sampler) {
@@ -459,7 +497,7 @@ bool MetalBindless::flush() {
         Generation& g = generations_[current_];
         auto* gpu_words = static_cast<std::uint32_t*>(g.buffer->cpu_pointer());
         if (gpu_words && g.written && g.epoch == table_epoch_ && g.synced == journal_seq_ &&
-            g.buffer->size() >= table_.size_bytes()) {
+            g.buffer->size() >= buffer_bytes()) {
             const auto now = std::chrono::steady_clock::now();
             const std::uint64_t first = release_empty_records(now);
             release_tombstones(first, false);
@@ -493,7 +531,7 @@ bool MetalBindless::flush() {
             carried_ = std::move(changes);
         }
     }
-    std::size_t bytes = table_.size_bytes();
+    std::size_t bytes = buffer_bytes();
     auto now = std::chrono::steady_clock::now();
     std::size_t pick = SIZE_MAX;
     // GTA6RT_METAL_TABLE_GENERATIONS (default 8, 0: no cap): at that many live generations a flush waits (up to 2 s)
@@ -530,7 +568,7 @@ bool MetalBindless::flush() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         lock.lock();
         if (!table_dirty_ && current_ != SIZE_MAX) return true;
-        bytes = table_.size_bytes();
+        bytes = buffer_bytes();
         now = std::chrono::steady_clock::now();
     }
     if (now != wait_start) {
@@ -573,6 +611,8 @@ bool MetalBindless::flush() {
             return false;
         }
         g.binding->write_buffer(0, g.buffer.get(), 0);
+        if (auto* base = static_cast<std::uint8_t*>(g.buffer->cpu_pointer()))
+            std::memset(base + table_.size_bytes(), 0, std::size_t(stamp_bytes()));  // stamps start clear
         generation_bytes_ += g.buffer->size();
         ++generations_made_;
         metal_ledger::add(metal_ledger::descriptor, g.buffer->size());
@@ -591,16 +631,20 @@ bool MetalBindless::flush() {
         journal_seq_ += changes.slots.size();
     }
     Generation& g = generations_[pick];
-    if (g.buffer->size() < table_.size_bytes()) {
+    if (g.buffer->size() < buffer_bytes()) {
         std::fprintf(stderr, "[rt] d3d12-metal: descriptor hash table: generation of %llu bytes picked for a table of "
                              "%zu bytes; not written\n",
-                     static_cast<unsigned long long>(g.buffer->size()), table_.size_bytes());
+                     static_cast<unsigned long long>(g.buffer->size()), buffer_bytes());
         return false;
     }
     g.retired = g.settled = false;
     auto* words = static_cast<std::uint32_t*>(g.buffer->cpu_pointer());
     if (g.epoch != table_epoch_ || !g.written || g.synced < journal_base_) {
         table_.write_to_buffer(words);
+        // A generation reused for a grown table: its new stamp region was never written (the old table's ended
+        // before it), so the stamps start clear here as they do at a new buffer's creation.
+        std::memset(static_cast<std::uint8_t*>(g.buffer->cpu_pointer()) + table_.size_bytes(), 0,
+                    std::size_t(stamp_bytes()));
         ++full_writes_;
     } else {
         for (std::uint64_t k = g.synced - journal_base_; k < journal_.size(); ++k)

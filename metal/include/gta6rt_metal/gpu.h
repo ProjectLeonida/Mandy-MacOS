@@ -17,7 +17,7 @@
 
 namespace gta6rt::gpu {
 
-inline constexpr std::uint32_t api_version = 5;  // 3: texture views; 4: texture copies, 32-bit fills; 5: deferred releases (port/d3d12_metal)
+inline constexpr std::uint32_t api_version = 6;  // 3: texture views; 4: texture copies, 32-bit fills; 5: deferred releases; 6: depth-stencil plane copies
 
 enum class Status : std::int32_t {
     ok = 0,
@@ -821,6 +821,7 @@ public:
     virtual void copy_texture_to_buffer(const BufferTextureCopy& copy) = 0;
     // v4. Ordered like the other copies (a blit encoder).
     virtual void copy_texture(const TextureCopy& copy) = 0;
+    // v6. Ordered like the other copies; every plane transfer joins the work before and after it.
     virtual void copy_plane(const PlaneCopy& copy) = 0;
     // v4. Every 32-bit word of [offset, offset + size) becomes `value` (size a multiple of 4): a UAV clear of a raw,
     // structured or 32-bit typed buffer view. A compute dispatch, or a blit fill when the four bytes are equal.

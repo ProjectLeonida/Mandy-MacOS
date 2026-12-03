@@ -324,6 +324,11 @@ private:
         return layout == l::unordered_access || layout == l::direct_queue_unordered_access ||
                layout == l::compute_queue_unordered_access;
     }
+    static bool common_uav_layout(std::uint32_t layout, std::uint32_t access) {
+        namespace l = d3d12_layout;
+        return layout == l::direct_queue_common || layout == l::compute_queue_common ||
+               (layout == l::common && (access & d3d12_access::unordered_access));
+    }
 
     void record(const TransitionBarrier& c) {
         namespace s = d3d12_state;
@@ -388,20 +393,18 @@ private:
     void record(const TextureBarrier& c) {
         namespace l = d3d12_layout;
         trace_depth_uav(c);
-        const bool was = uav_layout(c.layout_before), now = uav_layout(c.layout_after);
-        const auto common_access = [](std::uint32_t layout, std::uint32_t access) {
-            return layout == l::direct_queue_common || layout == l::compute_queue_common ||
-                   (layout == l::common && (access & d3d12_access::unordered_access));
-        };
-        if ((common_access(c.layout_before, c.access_before) || common_access(c.layout_after, c.access_after)) &&
+        // A discarded range has no source contents to preserve, including when the transition leaves UAV. Queue-common
+        // layouts can hold UAV writes too, so their access mask takes part in the plane-ownership transition.
+        const bool defined = !(c.flags & texture_barrier_discard) && c.layout_before != l::undefined;
+        const bool was = defined && (uav_layout(c.layout_before) || common_uav_layout(c.layout_before, c.access_before));
+        const bool now = uav_layout(c.layout_after) || common_uav_layout(c.layout_after, c.access_after);
+        if ((common_uav_layout(c.layout_before, c.access_before) || common_uav_layout(c.layout_after, c.access_after)) &&
             c.resource) {
             ResourceId planes[2];
             std::uint32_t kinds[2];
             if (depth_uav_lookup(c.resource, planes, kinds)) depth_uav_note(uav_common_access, 1);
         }
-        if (now && !was)
-            depth_uav_copy(c.resource, depth_span(c.resource, c.range), true,
-                           !(c.flags & texture_barrier_discard) && c.layout_before != l::undefined, false);
+        if (now && !was) depth_uav_copy(c.resource, depth_span(c.resource, c.range), true, defined, false);
         if (c.flags & texture_barrier_discard)
             if (const MetalBinding* b = binding(c.resource, false); b && b->texture) out_.discard(b->texture);
         enhanced(c.access_before, c.access_after, c.resource);

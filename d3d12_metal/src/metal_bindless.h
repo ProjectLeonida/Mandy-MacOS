@@ -198,11 +198,24 @@ public:
     std::uint32_t add_image(ImageDimension dimension, gpu::Texture* sampled, const StorageViews& storage = {},
                             std::uint32_t sampled_class = 0);
     void remove_image(ImageDimension dimension, std::uint32_t index);
+    // Writes over an index that is already used, without touching the hash table's keys (the title-copy eviction:
+    // a T#'s key and index stay, the heap entry names another texture, a later swap back names the real one again).
+    void replace_image(ImageDimension dimension, std::uint32_t index, gpu::Texture* sampled,
+                       const StorageViews& storage = {}, std::uint32_t sampled_class = 0);
     std::uint32_t add_sampler(gpu::Sampler* sampler);
     void remove_sampler(std::uint32_t index);
     bool insert_key(const DescriptorKey& key, std::uint32_t index);
     bool erase_key(const DescriptorKey& key);
     const DescriptorTable& table() const { return table_; }
+
+    // The byte a slot the desc_stamp pass (shaderc_msl) writes at every descriptor-table hit, past the table's words
+    // in the generation buffers themselves. take_stamp_uses reads and clears the current generation's bytes and
+    // returns the keys of the slots the GPU used since the last call (the fnv1a_fmix32 rebuild carries the pass in
+    // every library a world run loads; on-demand builds get SHADERC_DESC_STAMP). Nothing to read when the table
+    // hashes with bare FNV-1a: those modules do not stamp.
+    std::uint64_t stamp_bytes() const { return table_.capacity(); }
+    std::uint64_t buffer_bytes() const { return table_.size_bytes() + stamp_bytes(); }
+    void take_stamp_uses(std::vector<DescriptorKey>& out);
 
     std::uint32_t image_capacity(ImageDimension dimension) const;
     std::uint32_t storage_capacity(ImageDimension dimension) const;

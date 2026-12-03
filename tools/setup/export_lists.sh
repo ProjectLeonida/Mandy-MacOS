@@ -32,6 +32,19 @@ need "$b/uintps-x86_64/overlay.tsv"
 grep -v '^#' "$b/uintps-x86_64/overlay.tsv" | awk -F'\t' '$3 == "ps" {print $1}' >"$out/uintps.names"
 grep -v '^#' "$b/uintps-x86_64/overlay.tsv" | awk -F'\t' '$3 != "ps" && $1 !~ /^fspx\// {print $1}' >"$out/uintps-also.names"
 grep -v '^#' "$b/uintps-x86_64/overlay.tsv" | awk -F'\t' '$1 ~ /^fspx\// {print $1}' >"$out/uintps-fspx.names"
+need "$b/wired2-x86_64/psni/overlay.tsv"
+rows "$b/wired2-x86_64/psni/overlay.tsv" >"$out/psni.names"
+need "$b/wired2-x86_64/csov/overlay.tsv"
+need "$b/wired2-x86_64/cssc/overlay.tsv"
+rows "$b/wired2-x86_64/cssc/overlay.tsv" >"$out/csov-merge.names"
+rows "$b/wired2-x86_64/csov/overlay.tsv" | grep -vxFf "$out/csov-merge.names" >"$out/csov-int.names"
+need "$b/sstruct-x86_64/mesh/overlay.tsv"
+grep -v '^#' "$b/sstruct-x86_64/mesh/overlay.tsv" | awk -F'\t' '$5 ~ /\/ms-fold\// {print $1}' >"$out/sstruct-fold.names"
+grep -v '^#' "$b/sstruct-x86_64/mesh/overlay.tsv" | awk -F'\t' '$5 ~ /\/ms-ft\// {print $1}' >"$out/sstruct-ft.names"
+need "$b/speckle-x86_64/a64/overlay.tsv"
+rows "$b/speckle-x86_64/a64/overlay.tsv" >"$out/a64.names"
+need "$b/stencil-x86_64/ednk/overlay.tsv"
+rows "$b/stencil-x86_64/ednk/overlay.tsv" >"$out/ednk.names"
 need "$b/pc7/arch-world/pcache-tier.txt"
 cp "$b/pc7/arch-world/pcache-tier.txt" "$out/world-tier.txt"
 
@@ -49,6 +62,13 @@ without deciding to).
   uintps.names           pixel shaders with integer-output variants (output_variants.py build --names)
   uintps-also.names      compute kernels rebuilt with batch options in the same overlay (--also)
   uintps-fspx.names      FSR4 programs the store lacks (rows only when the corpus has them)
+  psni.names             pixel shaders with the bindless probe out of line (wired2_rebuild.py, hash_noinline)
+  csov-int.names         compute kernels with integer helpers out of line (int_helpers_noinline)
+  csov-merge.names       compute kernels with int_helpers_noinline + merge_typed_reads
+  sstruct-fold.names     mesh shaders through the translator fork, --fold-waterfalls
+  sstruct-ft.names       mesh shaders through the translator fork, --fold-waterfalls --barrier-tail
+  a64.names              64-bit image atomics (fork --image-atomic64, speckle_msl.py --atomic64)
+  ednk.names             early-fragment-test pixel shaders without KILL_ENABLE (speckle_msl.py --early-depth)
   world-tier.txt         the world pipeline list (prepare_shaders --manifest) for the pipeline tier
 EOF
 wc -l "$out"/*.names "$out/world-tier.txt" | sed 's/^/  /'

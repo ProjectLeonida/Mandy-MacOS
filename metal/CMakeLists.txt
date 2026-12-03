@@ -53,7 +53,7 @@ if(TARGET gta6rt_build_options)
 endif()
 
 if(GTA6RT_METAL_TESTS)
-  set(_metal_tests device present triangle rect_list game_shaders hazards compute draw2 mesh hostmem pipeline_cache present2 memory texture_view copy_fill deferred_release titlepool)
+  set(_metal_tests device present triangle rect_list game_shaders hazards compute draw2 mesh hostmem pipeline_cache present2 memory texture_view copy_fill plane deferred_release titlepool)
   foreach(_t IN LISTS _metal_tests)
     add_executable(metal_test_${_t} tests/test_${_t}.cpp tests/test_util.cpp)
     target_link_libraries(metal_test_${_t} PRIVATE gta6rt_metal)
@@ -114,6 +114,7 @@ if(GTA6RT_METAL_TESTS)
   add_test(NAME metal_memory COMMAND metal_test_memory)
   add_test(NAME metal_texture_view COMMAND metal_test_texture_view)
   add_test(NAME metal_copy_fill COMMAND metal_test_copy_fill)
+  add_test(NAME metal_plane COMMAND metal_test_plane)
   add_test(NAME metal_deferred_release COMMAND metal_test_deferred_release)
   add_test(NAME metal_hostmem_validation COMMAND metal_test_hostmem)
   set(_pcache "${CMAKE_CURRENT_BINARY_DIR}/pipeline-cache")
@@ -130,7 +131,7 @@ if(GTA6RT_METAL_TESTS)
                        metal_hazards_validation metal_hazards_table_sets metal_hazards_epoch metal_hazards_residency_check
                        metal_hazards_residency_negative metal_hazards_validation_fault metal_hazards_gpu_error
                        metal_hazards_gpu_error_no_repair metal_hazards_own_error metal_hazards_victim_retry metal_compute metal_draw2 metal_mesh metal_hostmem metal_hostmem_validation
-                       metal_present2 metal_memory
+                       metal_present2 metal_memory metal_plane
                        PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
   set_tests_properties(metal_hazards_validation PROPERTIES
                        ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1")

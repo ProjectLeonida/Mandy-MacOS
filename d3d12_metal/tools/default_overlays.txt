@@ -9,6 +9,7 @@
 # (d3d12_metal/tools/rehash_world.sh). When that overlay exists the table hashes with fnv1a_fmix32, the overlay goes
 # first and its tier is added; rebuild it after any change to the overlay lines (it was built from them).
 
+overlay build/sstruct-x86_64/mesh/overlay.tsv
 overlay build/wired2-x86_64/psni/overlay.tsv
 overlay build/wired2-x86_64/csov/overlay.tsv
 overlay build/mspeed-x86_64/overlay.tsv
@@ -22,3 +23,4 @@ overlay build/uintps-x86_64/overlay.tsv
 tier build/pc7/arch-world
 tier build/wired2-x86_64/csov/arch
 tier build/wired2-x86_64/psni/arch
+tier build/defaults-x86_64/tier-sstruct

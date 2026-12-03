@@ -264,6 +264,9 @@ def one(job, work):
         if r["source"] in ("msl", "metal.gz"):
             text = open(stem + ".msl").read() if r["source"] == "msl" else gzip.open(stem + ".metal.gz", "rt").read()
             new, sites = R.hash_fmix32(text)
+            if sites:
+                new, stamp_sites = R.desc_stamp(new)
+                sites = stamp_sites
             r["sites"] = sites
             if sites:
                 h = hashlib.sha256(new.encode()).hexdigest()
@@ -300,11 +303,13 @@ def one(job, work):
             if translator is None:
                 raise RuntimeError("the recorded options do not give the row's key back")
             opts["hash_kind"] = "fnv1a_fmix32"
+            opts["desc_stamp"] = True
             cas = os.path.join(work, "cas")
             nr = R.compile_one(spv_path, meta["stage"], cas, translator, opts, tmp=tmp)
             if nr.get("status") != "ok":
                 raise RuntimeError("compile_one: %s %s" % (nr.get("status"), nr.get("error", "")[:300]))
             r["sites"] = nr.get("hash_fmix32_sites", 0)
+            r["stamp_sites"] = nr.get("desc_stamp_sites", 0)
             if r["sites"]:
                 r["new_lib"] = os.path.join(cas, nr["key"][:2], nr["key"] + ".metallib")
                 r["compile_s"] = round(nr.get("total_s", 0), 2)

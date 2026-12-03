@@ -8183,9 +8183,24 @@ public:
         return false;
     }
 
-    HRESULT enable_depth_stencil_uav(D3D12_HEAP_FLAGS) {
-        log_once("Xbox depth/stencil UAV planes are not implemented on Metal; format", int(desc_.Format));
-        return E_NOTIMPL;
+    HRESULT enable_depth_stencil_uav(D3D12_HEAP_FLAGS storage_heap_flags) {
+        if (!depth_uav::planes_on()) return E_NOTIMPL;
+        if (!texture_ || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc_.MipLevels != 1 ||
+            !desc_.DepthOrArraySize || desc_.SampleDesc.Count != 1 || !depth_stencil_family(desc_.Format))
+            return E_INVALIDARG;
+        // The colour planes are real now, before the title can submit work that starts in UNORDERED_ACCESS. Their
+        // initial zeroes match the depth texture's initial zeroes; later transitions synchronize the two images.
+        const DXGI_FORMAT family = format_family(desc_.Format);
+        const DXGI_FORMAT depth_format = family == DXGI_FORMAT_R16_TYPELESS || family == DXGI_FORMAT_R24G8_TYPELESS
+                                             ? DXGI_FORMAT_R16_UNORM
+                                             : DXGI_FORMAT_R32_FLOAT;
+        note_uav_plane(0, depth_format);
+        if (aspects_ & VK_IMAGE_ASPECT_STENCIL_BIT) note_uav_plane(1, DXGI_FORMAT_R8_UINT);
+        if (!depth_stencil_uav(0) || ((aspects_ & VK_IMAGE_ASPECT_STENCIL_BIT) && !depth_stencil_uav(1)))
+            return E_NOTIMPL;
+        heap_flags_ |= storage_heap_flags;
+        return S_OK;
     }
 
     static leonida::gpu::TextureDesc uav_plane_desc(const D3D12_RESOURCE_DESC& pd, std::uint32_t dxgi) {
@@ -8235,6 +8250,8 @@ public:
         auto* r = static_cast<Resource*>(self);
         if (!r->back_title_texture()) return false;
         if (!r->plane_counted_.exchange(true, std::memory_order_relaxed)) {
+            r->device_.zero_texture(r->texture_.get(), r->binding_);
+            r->device_.idle_uploads();
             depth_uav::made.fetch_add(1, std::memory_order_relaxed);
             depth_uav::made_bytes.fetch_add(r->texture_ ? r->texture_->size() : 0, std::memory_order_relaxed);
         }
@@ -8717,7 +8734,7 @@ void Resource::note_uav_plane(UINT plane, DXGI_FORMAT format) {
     Resource* p = nullptr;
     if (fits) {
         p = new Resource(device_, pd, D3D12_HEAP_PROPERTIES{D3D12_HEAP_TYPE_DEFAULT}, D3D12_HEAP_FLAG_NONE);
-        if (FAILED(p->create_uav_plane(plane_format))) {
+        if (FAILED(p->create_uav_plane(plane_format)) || !p->ensure_plane_thunk(p)) {
             p->Release();
             p = nullptr;
         }
