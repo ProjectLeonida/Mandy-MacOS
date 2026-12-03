@@ -15,10 +15,13 @@ On the SSA form (spirv-opt scalar replacement + SSA rewrite + dead-code eliminat
   Shuffle reads lane i from slot i / 32 of SIMD lane i % 32; BroadcastFirst reads lane 0 (every lane is on at
   uniform control flow, the only place the native form has subgroup operations); over a lane-uniform operand each of
   them is that operand (Ballot: all 64 bits or none);
-- LocalInvocationIndex / SubgroupLocalInvocationId become the slot's console index / lane.
-Refused (Unsupported, never a silent fallback): a varying loop or switch, a subgroup operation, barrier, return or
-mesh-output count under lane-varying control, workgroup memory other than the mesh-count word, or a workgroup barrier
-that orders anything but that word (all workgroup barriers but the last are dropped: with no LDS they order nothing).
+- LocalInvocationIndex / SubgroupLocalInvocationId become the slot's console index / lane;
+- atomics other than load/store run once per slot.
+Refused (Refused, never a silent fallback): a varying loop or switch, a subgroup operation, barrier, return or
+mesh-output count under lane-varying control, workgroup memory other than the mesh-count word, a last barrier that is
+not on every path or sits in a loop, reads of other invocation inputs (all workgroup barriers but the last are dropped:
+with no LDS they order nothing). --lanes-keep-threads keeps the console's workgroup size: invocations past the half
+skip everything before that last barrier and write no output.
 """
 import os
 import re

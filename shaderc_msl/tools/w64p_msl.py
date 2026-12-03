@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MSL passes for lane-pair mesh rows (translator fork --lane-pairs).
+"""MSL passes for lanes-in-thread mesh rows (translator fork --lanes-in-thread: two console lanes a thread).
 
 privatize_pairs: SPIRV-Cross stages every mesh output in a threadgroup array that main0 copies into the mesh object.
 In a lane-pair program each thread writes two elements of each array, at its two console lanes (slot 0 first, then
@@ -85,15 +85,6 @@ def privatize_pairs(msl):
         slots.append("    {\n" + p + "    }\n")
     new = out + head + "".join(slots) + body[cz:] + msl[be0:]
     return new, None
-
-
-def simd_barrier_tg_only(msl):
-    """barrier_tg_only for the lane-pair round's subgroup barrier."""
-    import mspeed_passes as MP
-    if MP.device_writes(msl):
-        return msl
-    return msl.replace("simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture)",
-                       "simdgroup_barrier(mem_flags::mem_threadgroup)")
 
 
 def capture_pairs(msl):

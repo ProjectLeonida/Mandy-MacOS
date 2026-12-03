@@ -77,8 +77,8 @@ def no_hash(msl):
 
 
 def capture_any(msl):
-    """mspeed.capture, also for a variant whose mesh outputs stay staged in threadgroup arrays (lane pairs: a thread
-    writes two vertices): thread t records element t of each staged array, the vertex and primitive t."""
+    """mspeed.capture, also for a 128-thread variant whose mesh outputs stay staged in threadgroup arrays: thread t
+    records element t of each staged array, the vertex and primitive t."""
     out, info = mspeed.capture(msl)
     s, lp, rp, bs, be = mspeed.functions(out)["main0"]
     body = out[bs:be]

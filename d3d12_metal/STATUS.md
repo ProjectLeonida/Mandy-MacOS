@@ -1,5 +1,33 @@
 # port/d3d12_metal status (round 7)
 
+## Round 16 (Dec 3), wave64 worker: two console lanes a thread, one SIMD group a wave, for the wave64 mesh shaders (no exchange round left); 26 mesh rows bit-identical offline and 19-73% faster a group than the shipped rows (one row equal on one input); world A/B owed (machine, tier)
+
+M = measured (single-pipeline probe through the probe slot, 2,048 groups, best of 5, both synthetic inputs, every
+output word compared), I = inferred. Offline only: no world run was allowed at any check (machine wired / compressor).
+gpuEvent count 13 throughout; one offline GPU hang error (a shipped row on an input built for another shader, not a new
+code path; no reproduction). Details, tables and commands: the worker's spike folder (r15-wave64) and the requests file.
+
+- **Translator fork `--lanes-in-thread` (+ `--lanes-keep-threads`)**: a wave64 mesh shader is translated in the
+  translator's native form and rewritten so one 32-wide SIMD group holds one wave, two console lanes a thread:
+  lane-uniform work once, per-lane work and per-lane branches once per slot, votes / ballots / first-lane reads as
+  SIMD-group operations. No PC-switch scheduler, no exchange round, no threadgroup exchange buffer; workgroup barriers
+  that order nothing (these shaders have no LDS) are dropped. With keep-threads the program runs at the catalog's 128
+  threads, which is what the layer launches (upper half idle until the mesh-output barrier): no layer change, and it
+  costs nothing measurable against 64 threads. Without the flags the fork's output is byte-identical (checked). The
+  Nov 28 draft (`--lane-pairs`, pairs over the emulated round loop, measured slower) is removed.
+- **Rows (M):** the 19 sstruct-row shaders and 7 more world mesh shaders; 0 output words differ on both inputs. The
+  four top G-buffer shaders, sstruct row -> lanes row, us a group: zero input 3.98 -> 3.16, 4.32 -> 3.36, 3.98 -> 3.24,
+  3.47 -> 1.97; structured input 1.58 -> 1.00, 1.91 -> 1.10, 1.75 -> 1.06, 2.23 -> 1.08. The shadow and skin rows gain
+  33-73%. Library code is 25% smaller than the sstruct rows'. Projected (I): 9-15 ms a frame for the four, ~3-5 ms more
+  for the other 22 (lower bound), of a 365 ms frame.
+- Census (M): 362 of the 364 hw-route world mesh shaders translate this way (two refused loudly); rows for the rest are
+  the next step, with the split64 vehicle-skin route.
+- Descriptor lookups (M, attribution): in the lanes form a lookup is lane-uniform (one per two console lanes); the hash +
+  probe + memo is still 7-20% of a lanes group and the descriptor loads behind it another 12-30%: a per-draw resolved
+  table from the layer is what remains. Loop-vote gating: not built (nothing left to gate in the lanes form).
+- Owed: the tier for the rows (prepare_shaders, ~290 pipelines; not run today: machine memory), then a same-binary world
+  A/B, two runs a leg (requests file); then the manifest line.
+
 ## Round 16 (Dec 3), hash worker: the fmix32 overlay is complete (0 failed), the stamp split from it; title-copy eviction written behind switches (OFF); no tier and no world run (machine guard / machine check)
 
 M = measured, I = inferred; offline only (machine wired 4.4-5.6 GiB + compressor 9.3-10.2 GiB from desktop apps).
