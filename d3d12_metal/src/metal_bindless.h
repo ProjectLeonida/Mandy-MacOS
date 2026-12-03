@@ -208,12 +208,14 @@ public:
     bool erase_key(const DescriptorKey& key);
     const DescriptorTable& table() const { return table_; }
 
-    // The byte a slot the desc_stamp pass (shaderc_msl) writes at every descriptor-table hit, past the table's words
-    // in the generation buffers themselves. take_stamp_uses reads and clears the current generation's bytes and
-    // returns the keys of the slots the GPU used since the last call (the fnv1a_fmix32 rebuild carries the pass in
-    // every library a world run loads; on-demand builds get SHADERC_DESC_STAMP). Nothing to read when the table
-    // hashes with bare FNV-1a: those modules do not stamp.
-    std::uint64_t stamp_bytes() const { return table_.capacity(); }
+    // GTA6RT_METAL_DESC_STAMP=1 (off, fnv1a_fmix32 only): the libraries in use write one byte a slot, after the slots in
+    // the generation buffer itself, at every hit (shaderc_msl desc_stamp). The bytes exist in every fnv1a_fmix32
+    // generation, stamping or not, so a stamped library never writes past a buffer. take_stamp_uses returns the keys
+    // stamped since its last call and clears them; nothing without GTA6RT_METAL_DESC_STAMP.
+    bool stamps() const { return stamps_; }
+    std::uint64_t stamp_bytes() const {
+        return table_.hash_kind() == DescriptorHashKind::fnv1a_fmix32 ? table_.capacity() : 0;
+    }
     std::uint64_t buffer_bytes() const { return table_.size_bytes() + stamp_bytes(); }
     void take_stamp_uses(std::vector<DescriptorKey>& out);
 
@@ -304,6 +306,7 @@ private:
     std::size_t current_ = SIZE_MAX;
     std::uint64_t serial_ = 0;
     std::uint64_t full_ = 0;
+    bool stamps_ = false;
     mutable std::mutex mutex_;
 };
 

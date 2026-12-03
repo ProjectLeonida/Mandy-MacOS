@@ -30,6 +30,7 @@ add_executable(iobench
   src/codec.cpp
   src/model.cpp
   src/pressure.cpp)
+target_compile_definitions(iobench PRIVATE IOB_XBOX_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../xbox")
 target_link_libraries(iobench PRIVATE ZLIB::ZLIB)
 target_compile_options(iobench PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations -fno-omit-frame-pointer)
 

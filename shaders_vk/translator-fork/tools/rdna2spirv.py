@@ -44,7 +44,7 @@ import waterfall_fold  # noqa: E402  (translator-fork)
 import wave_uniform  # noqa: E402  (translator-fork)
 import speckle_fix  # noqa: E402  (translator-fork)
 import wround_halves  # noqa: E402  (translator-fork)
-import wave_pairs  # noqa: E402  (translator-fork)
+import lanes_in_thread  # noqa: E402  (translator-fork)
 import wave64_halves  # noqa: E402
 import spirv_loop_guard  # noqa: E402
 
@@ -15821,7 +15821,6 @@ def assemble(gen):
         gen.uses_quad = bool(getattr(gen, "speckle_cs_lod", 0))
         gen.uses_bcast_first = False
         wround_halves.keep_shuffle_caps(gen)
-        wave_pairs.caps(gen)
         x_waves, x_mask, x_sched, x_sink = gen.x_sizes()
         x_zero = x_sink - x_mask           # mask and schedule words: zeroed before the first round
         x_threads = (gen.cs or gen.ms)["size"]
@@ -16888,8 +16887,6 @@ def assemble(gen):
                 "%live = OpLabel\n         OpReturn\n         OpFunctionEnd\n")
     else:
         tail = end_lock + "         OpReturn\n         OpFunctionEnd\n"
-    if wave_pairs.active(gen):
-        out, gen.body, tail = wave_pairs.transform(gen, out, gen.body, tail)
     insert_late_constants(gen, out, written)
     return split_big_switch(no_contraction(dedupe_types(
         "\n".join("         " + l if not l.startswith("%") or " = " not in l else l for l in out) +
@@ -18401,7 +18398,7 @@ def translate(path):
         insns = [i for i in insns if base_op(i["op"]) != "s_swappc_b64"]
     user_limit = g.cs["user"] if g.cs else USER_SGPRS
     sys_sgprs = (3,) if stage in ("ms", "gs") else ()
-    if WAVE64_EMULATE and g.wave64 and stage in ("cs", "ms"):
+    if WAVE64_EMULATE and g.wave64 and stage in ("cs", "ms") and not lanes_in_thread.wants_native(stage, g.wave64):
         g.emulate = True
         size = (g.cs or g.ms)["size"]
         g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
@@ -18526,7 +18523,7 @@ def translate(path):
         g.scc_live = wave64_emulate_opt.scc_live_outs(blocks, succ)
         folds, fold_chain, absorbed = wave64_emulate_opt.find_local_exec_folds(
             blocks, raw_edges, succ, g.lane_masks, g.scc_live, g.mask_writes)
-        if STRUCTURED and wave_pairs.wants_plan(g):
+        if STRUCTURED:
             g.emulate_plan = wave64_emulate_opt.plan_structured_emulation(
                 blocks, raw_edges, succ, folds, fold_chain, absorbed, g.lane_masks, g.scc_live, g.x_lanes)
     g.fit_shared_memory()
@@ -19750,7 +19747,7 @@ def main():
                          "round's copy instead of starting a round of its own")
     speckle_fix.add_arguments(ap)
     wround_halves.add_arguments(ap)
-    wave_pairs.add_arguments(ap)
+    lanes_in_thread.add_arguments(ap)
     ap.add_argument("--uniform-votes", action="store_true",
                     help="translator-fork: under --wave64-emulate, in workgroups of whole waves, a vote over a lane mask "
                          "whose bit is the same in all 64 lanes and a v_readfirstlane/v_readlane of a VGPR that is the "
@@ -19842,7 +19839,7 @@ def main():
     READLANE_BATCH = a.readlane_batch
     speckle_fix.configure(a)
     wround_halves.configure(a)
-    wave_pairs.configure(a)
+    lanes_in_thread.configure(a)
     wave64_emulate_opt.BARRIER_TAIL = a.barrier_tail
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback
@@ -19961,6 +19958,11 @@ def main():
             print(f"ERROR: {e.filename} not found; install SPIRV-Tools "
                   "and put it on PATH", file=sys.stderr)
             return 2
+        if r.returncode == 0 and lanes_in_thread.wants_native(translate.last_gen.stage, translate.last_gen.wave64):
+            try:
+                lanes_in_thread.rewrite_file(sv)
+            except lanes_in_thread.Refused as e:
+                r = subprocess.CompletedProcess(["lanes_in_thread"], 1, "", "lanes-in-thread: " + str(e))
         if r.returncode == 0:
             valid += 1
             try:
@@ -19968,6 +19970,8 @@ def main():
                 meta[name] = shader_meta(translate.last_gen, asm, src_path=p, fssm_path=fssm_sidecar)
             except Exception as e:  # noqa: BLE001 - metadata must never cost a translation
                 meta[name] = {"error": f"{type(e).__name__}: {e}"}
+            if lanes_in_thread.wants_native(translate.last_gen.stage, translate.last_gen.wave64):
+                lanes_in_thread.note_meta(meta[name])
         else:
             if not write_asm:
                 with open(sa, "w", encoding="utf-8", newline="\n") as f:

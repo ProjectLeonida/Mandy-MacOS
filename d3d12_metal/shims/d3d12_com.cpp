@@ -2434,6 +2434,25 @@ private:
 
 }  // namespace
 
+// For the Metal copy of d3d12_xs_list_values.h (GTA6RT_METAL_WAIT_RELAY): the work `queue` holds behind its wait on
+// the list-value gate `gate` at `value` also waits on each writer fence (MetalQueue::relay_gate).
+namespace metal_gates {
+bool relay(ID3D12CommandQueue* queue, ID3D12Fence* gate, std::uint64_t value, ID3D12Fence* const* fences,
+           const std::uint64_t* values, std::size_t count) {
+    CommandQueue* q = queue ? CommandQueue::from(queue) : nullptr;
+    Fence* g = gate ? Fence::from(gate) : nullptr;
+    if (!q || !g || !g->fence() || !count) return false;
+    std::vector<leonida::MetalQueue::ExtraWait> writers;
+    writers.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        Fence* f = fences[i] ? Fence::from(fences[i]) : nullptr;
+        if (!f || !f->fence() || f->context() != g->context()) return false;
+        writers.push_back({f->fence(), values[i], CommandQueue::fence_pin(fences[i])});
+    }
+    return q->metal_queue().relay_gate(g->fence(), value, writers);
+}
+}  // namespace metal_gates
+
 bool record_gpu_label(ID3D12GraphicsCommandList* list,const leonida::label::Write& write) {
     auto* own=GraphicsCommandList::from(list);
     return own && own->xbox_label(write);

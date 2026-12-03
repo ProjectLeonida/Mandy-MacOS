@@ -4,7 +4,7 @@ Three patches, one per module, each checked with `patch -p1 --dry-run` from the 
 sources of 2026-11-26. None is applied. Apply in any order (they touch disjoint files):
 
 ```sh
-cd /Users/a/Desktop/Projects/GTA-VI
+cd <workspace>
 for p in host d3d12_vulkan metal; do patch -p1 --dry-run < port/hud/proposals/$p.patch && patch -p1 < port/hud/proposals/$p.patch; done
 ```
 

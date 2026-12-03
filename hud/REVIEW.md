@@ -242,7 +242,7 @@ dumps. This is by reasoning, which agrees with the builder; I did not run a dump
 2. Apply the patches:
 
    ```sh
-   cd /Users/a/Desktop/Projects/GTA-VI
+   cd <workspace>
    for p in host d3d12_vulkan metal; do patch -p1 --dry-run < port/hud/proposals/$p.patch && patch -p1 < port/hud/proposals/$p.patch; done
    ```
 

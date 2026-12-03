@@ -146,7 +146,7 @@ is required, and open issue 6 in STATUS.md ("keep that one") should go.
 
 ## Files
 
-- `/Users/a/Desktop/Projects/GTA-VI/port/isa/REVIEW.md` (this file)
+- `port/isa/REVIEW.md` (this file)
 - Reviewed: `port/isa/common/{isa_core,x86_patch,sse4a,cpuid_policy}.cpp`, `port/isa/rosetta/{rosetta_backend.cpp,rosetta_asm.S}`,
   `port/isa/fexcore/fexcore_backend.cpp`, `port/include/gta6rt/isa.h`, `port/isa/tools/vshift_analyze.py`,
   `port/isa/data/*.json`, `port/isa/tests/isa_rosetta_test.cpp`.

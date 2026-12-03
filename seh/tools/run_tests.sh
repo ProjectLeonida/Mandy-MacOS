@@ -5,7 +5,7 @@ set -u
 cd "$(dirname "$0")/../.."
 ROOT=$(cd .. && pwd)
 PY="${SEH_PYTHON:-$ROOT/spike/s1-seh/venv/bin/python} -I"
-PKG="$ROOT/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+PKG="${GTA6RT_PACKAGE:-$(find "$ROOT/xbox" -mindepth 1 -maxdepth 1 -type d | head -n 1)}"
 EXE="$ROOT/exe/game_scarlett_master.exe"
 OUT=build/seh-vectors
 T=seh/tools/run_timeout.sh

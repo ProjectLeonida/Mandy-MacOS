@@ -23,8 +23,7 @@ double sweep(const uint8_t* p, size_t n, uint64_t& sink) {
 }  // namespace
 
 int cmd_pressure(const Args& a) {
-    const char* ge = std::getenv("IOB_GAME");
-    const std::string game = a.str("game", ge ? ge : "/Users/a/Desktop/Projects/GTA-VI/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK");
+    const std::string game = a.str("game", default_game_dir());
     const std::string rel = a.str("file", "levels.rpf");
     const std::string mode = a.str("mode", "cache");
     const uint64_t base = static_cast<uint64_t>(a.real("base-gib", 4) * (1ull << 30)) / 16384 * 16384;

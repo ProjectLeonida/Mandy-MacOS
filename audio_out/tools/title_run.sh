@@ -16,6 +16,7 @@ fi
 present="$run/present/$name"
 rm -rf "$present"; mkdir -p "$present"
 root="$(cd "$port/.." && pwd)"
+package="${GTA6RT_PACKAGE:-$(find "$root/xbox" -mindepth 1 -maxdepth 1 -type d | head -n 1)}"
 export GTA6RT_BIN="$tree/build/gta6rt"
 export GTA6RT_AUDIO="$mode"
 export GTA6RT_AUDIO_GAIN="${GTA6RT_AUDIO_GAIN:-0.05}"
@@ -26,7 +27,7 @@ export LEONIDA_PRESENT_FIRST_LIT="$present"
 cp "$tree/src/host/tools/run.sh" "$tree/run.sh"
 sed -i '' "s|^here=.*|here=\"$tree\"|" "$tree/run.sh"
 "$tree/run.sh" "$((secs + 10))" "$name" --exe "$root/exe/game_scarlett_master.exe" \
-    --package "$root/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK" --run-dir "$run" \
+    --package "$package" --run-dir "$run" \
     --vk-driver "$root/spike/s1-vulkan-x86/drivers/moltenvk-1.4.2/libMoltenVK.x86_64.dylib" \
     --trace=0 --trace-match BinkOpenWithOptions,BinkRegisterFrameBuffers,BinkPause,BinkNextFrame,BinkClose,BinkSetSoundSystem \
     --watchdog "$secs" --memory-report 15 --present-dump "$present,30" \

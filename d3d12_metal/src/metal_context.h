@@ -573,6 +573,15 @@ public:
     ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {});
     bool signal(gpu::Fence* fence, std::uint64_t value, const PinFn& pin = {});
     void wait(gpu::Fence* fence, std::uint64_t value, const PinFn& pin = {});
+    // GTA6RT_METAL_WAIT_RELAY: the operation that waits on the CPU-signalled `gate` at `value` (pending or held) also
+    // waits on each writer fence. False, changing nothing, while no such operation exists yet or a writer's Signal has
+    // not been submitted (the caller keeps the gate shut and asks again).
+    struct ExtraWait {
+        gpu::Fence* fence;
+        std::uint64_t value;
+        PinFn pin;
+    };
+    bool relay_gate(gpu::Fence* gate, std::uint64_t value, const std::vector<ExtraWait>& writers);
     void marker(DebugMarker::Kind kind, const char* label);
     ReplayResult take_held_failure() {
         return static_cast<ReplayResult>(held_failure_.exchange(static_cast<int>(ReplayResult::success)));

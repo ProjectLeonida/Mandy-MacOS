@@ -76,7 +76,17 @@ MetalShaders::Library MetalShaders::load_locked(const std::string& path, std::st
     if (auto it = by_path_.find(path); it != by_path_.end()) return it->second;
     const auto start = std::chrono::steady_clock::now();
     std::ifstream in(path, std::ios::binary);
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<std::uint8_t> bytes;
+    if (in) {
+        in.seekg(0, std::ios::end);
+        const std::streamoff size = in.tellg();
+        if (size > 0) {
+            bytes.resize(static_cast<std::size_t>(size));
+            in.seekg(0, std::ios::beg);
+            in.read(reinterpret_cast<char*>(bytes.data()), size);
+            bytes.resize(static_cast<std::size_t>(in.gcount()));
+        }
+    }
     if (bytes.empty()) {
         if (error) *error = "metallib missing or empty: " + path;
         return {};

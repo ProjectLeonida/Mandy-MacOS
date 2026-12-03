@@ -6,8 +6,9 @@
 # does not start while a gta6rt runs (it waits; running ones finish), and prepare_shaders runs at most
 # REHASH_TITLE_JOBS (1) compiles while a gta6rt runs. REHASH_JOBS / REHASH_NICE / REHASH_PREPARE override. The overlays and tiers are
 # the defaults manifest's (d3d12_metal/tools/default_overlays.txt or GTA6RT_METAL_DEFAULTS); REHASH_NAMES_FROM
-# (':'-separated pcache manifests of runs) adds the shaders those runs used. The last lines print the two manifest
-# lines that make a run use the rebuild.
+# (':'-separated pcache manifests of runs) adds the shaders those runs used. REHASH_STAMP=1 at the plan step adds the
+# desc_stamp pass (a GPU use stamp at every table hit) to every rebuilt library of that WORK; off by default. The last
+# lines print the two manifest lines that make a run use the rebuild.
 set -u
 port="$(cd "$(dirname "$0")/../.." && pwd)"
 work="${1:-$port/build/rehash-fmix32}"

@@ -172,6 +172,8 @@ def prepare(words, stage, opts):
     elif opts.get("hash_kind", "fnv1a") != "fnv1a":
         raise ValueError("hash_kind %r: fnv1a or fnv1a_fmix32" % opts["hash_kind"])
     if opts.get("desc_stamp"):
+        if opts.get("hash_kind") != "fnv1a_fmix32":
+            raise ValueError("desc_stamp needs hash_kind fnv1a_fmix32 (the table that carries the stamp bytes)")
         passes.append({"pass": "desc_stamp", "level": "msl", "version": 1})
     return w, passes, extra
 
@@ -475,9 +477,9 @@ def desc_stamp(text):
         var, base, indent = m.group(3), m.group(4), m.group(5)
         t = tables.get(var)
         if t is None:
-            sm = re.search(r"const device (\w+)& " + re.escape(var) + r"[,)\n]", text)
+            sm = re.search(r"(?:const )?device (\w+)& " + re.escape(var) + r"[,)\n]", text)
             if sm is None:
-                raise RuntimeError("desc_stamp: the table parameter %s is not a `const device` reference" % var)
+                raise RuntimeError("desc_stamp: the table parameter %s is not a `device` reference" % var)
             t = sm.group(1)
             block = re.search(r"struct " + re.escape(t) + r"\n\{[^{}]*\}", text)
             if block is None or re.search(r"\buint _m0\[", block.group(0)) is None:
@@ -490,7 +492,7 @@ def desc_stamp(text):
     out.append(text[at:])
     t = "".join(out)
     for name in sorted(set(tables.values())):
-        n = t.count("const device " + name + "&") + t.count("const device " + name + "*")
+        n = t.count("device " + name + "&") + t.count("device " + name + "*")
         if not n:
             raise RuntimeError("desc_stamp: the table parameter of %s vanished" % name)
         t = t.replace("const device " + name + "&", "device " + name + "&")

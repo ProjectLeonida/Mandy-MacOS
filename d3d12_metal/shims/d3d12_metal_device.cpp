@@ -6960,6 +6960,46 @@ struct DeviceState {
         return made;
     }
 
+    // The title-copy eviction: `texture` null, every entry over `address` (live or replaced) reads the fallback at its
+    // own index and drops its view (a view keeps its parent's memory); false, nothing changed, when one has a storage
+    // or shared view. Else the live entries without a view get views of `texture` again at their indices. Keys stay.
+    bool swap_title_copy_views(std::uint64_t address, leonida::gpu::Texture* texture) {
+        std::lock_guard lock(descriptor_mutex);
+        if (!bindless) return false;
+        const auto [first, last] = image_keys.equal_range(address);
+        if (!texture) {
+            for (auto it = first; it != last; ++it) {
+                const auto found = image_entries.find(it->second);
+                if (found != image_entries.end() && (found->second.storage || !found->second.share.empty())) return false;
+            }
+            for (const ImageEntry& e : replaced_images)
+                if (e.address == address && (e.storage || !e.share.empty())) return false;
+            for (auto it = first; it != last; ++it) {
+                const auto found = image_entries.find(it->second);
+                if (found == image_entries.end()) continue;
+                found->second.sampled = nullptr;
+                bindless->replace_image(found->second.dimension, found->second.index, nullptr, {},
+                                        found->second.sampled_class);
+            }
+            for (ImageEntry& e : replaced_images) {
+                if (e.address != address || !e.sampled) continue;
+                e.sampled = nullptr;
+                bindless->replace_image(e.dimension, e.index, nullptr, {}, e.sampled_class);
+            }
+            return true;
+        }
+        for (auto it = first; it != last; ++it) {
+            const auto found = image_entries.find(it->second);
+            if (found == image_entries.end() || found->second.sampled || found->second.storage) continue;
+            ImageEntry& e = found->second;
+            leonida::gfx10::ImageWords words{};
+            std::memcpy(words.data(), it->second.data(), sizeof(words));
+            e.sampled = make_view(texture, e.image, e.view_format, e.channels_format, false, e.aspects, words);
+            if (e.sampled) bindless->replace_image(e.dimension, e.index, e.sampled.get(), {}, e.sampled_class);
+        }
+        return true;
+    }
+
     // Gives the S# `words` a sampler in set 0 and an entry in the hash table, unless it has them.
     bool bind_sampler(const leonida::gfx10::SamplerWords& words) {
         namespace g = leonida::gfx10;
@@ -7517,10 +7557,36 @@ bool planes_on() {
     }();
     return on;
 }
+// GTA6RT_METAL_DEPTH_UAV_PARK_S (default 3, 0: never): a plane whose texture has been out of UNORDERED_ACCESS in
+// every layer for that long gives its Metal texture back; the next entry into UAV makes it again.
+double park_s() {
+    static const double s = [] {
+        const char* v = std::getenv("GTA6RT_METAL_DEPTH_UAV_PARK_S");
+        return v && *v ? std::max(0.0, std::atof(v)) : 3.0;
+    }();
+    return s;
+}
+// The replay's steps (metal_replay.cpp depth_uav_transition): into UAV with defined or undefined contents, out of it
+// kept or discarded, a texture write outside UAV. step_changed: the contents changed before this barrier.
+enum Step : unsigned { step_enter, step_enter_undefined, step_leave, step_leave_discard, step_written, step_changed = 8 };
+constexpr std::uint64_t never_synced = ~std::uint64_t(0);
 std::mutex mutex;
 std::map<leonida::ResourceId, Resource*> owners;
 std::atomic<unsigned> count{0};
 std::atomic<std::uint64_t> textures{0}, asked_planes{0}, asked_bytes{0}, made{0}, made_bytes{0}, refused{0};
+std::atomic<std::uint64_t> live_bytes{0}, peak_bytes{0}, parked{0}, remade{0}, skipped_in{0}, skipped_out{0};
+void add_live(std::uint64_t bytes) {
+    const std::uint64_t now = live_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    std::uint64_t peak = peak_bytes.load(std::memory_order_relaxed);
+    while (now > peak && !peak_bytes.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+}
+// Parked textures stay for park_s() more: a copy recorded just before the park may not be encoded yet (mutex). Never
+// destroyed: no texture is released at process exit, after the device.
+using Parked = std::vector<std::pair<std::chrono::steady_clock::time_point, std::shared_ptr<leonida::gpu::Texture>>>;
+Parked& graveyard() {
+    static Parked* parked = new Parked;
+    return *parked;
+}
 }  // namespace depth_uav
 
 constexpr bool xbox_depth_storage_desc(const D3D12_RESOURCE_DESC& desc) {
@@ -7687,6 +7753,37 @@ public:
         return true;
     }
     static bool ensure_backed_thunk(void* self) { return static_cast<Resource*>(self)->back_title_texture(); }
+    // The title-copy eviction (Device::service_title_evictions): only a copy made at its first fill (deferred at
+    // creation, so the replay makes it again through binding_.ensure on a non-shader use), not in place, not a render
+    // target, not mid-rebase, no views waiting.
+    bool title_copy_evictable() const {
+        std::lock_guard lock(back_mutex_);
+        return texture_ && !deferred_.load(std::memory_order_relaxed) && !in_place_ && !alias_watch_ &&
+               !rebase_texture_ && shared_ && ledger_ == leonida::metal_ledger::title_copy &&
+               binding_.ensure == &Resource::ensure_backed_thunk && pending_views_.empty();
+    }
+    // Back to the deferred state: the Metal texture goes (the backend releases it after the command buffers that
+    // use it), back_title_texture makes it again. The caller has taken every view of it. Returns the bytes, 0 when
+    // it is no longer evictable.
+    std::uint64_t evict_title_copy() {
+        std::shared_ptr<leonida::gpu::Texture> old;
+        {
+            std::lock_guard lock(back_mutex_);
+            if (!texture_ || deferred_.load(std::memory_order_relaxed) || in_place_ || alias_watch_ || rebase_texture_ ||
+                !shared_ || ledger_ != leonida::metal_ledger::title_copy ||
+                binding_.ensure != &Resource::ensure_backed_thunk || !pending_views_.empty())
+                return 0;
+            old = std::move(texture_);
+            leonida::metal_ledger::remove(ledger_, ledger_bytes_);
+            ledger_bytes_ = 0;
+            binding_.texture = nullptr;
+            device_.context->add_resource(id(), binding_);
+            leonida::metal_ledger::add_deferred(deferred_bytes_, 1);
+            deferred_.store(true, std::memory_order_release);
+        }
+        if (mip_base_) device_.set_mip_base(old.get(), 0);
+        return old->size();
+    }
     bool sparse_image() const { return false; }
     leonida::gpu::Buffer* buffer() const { return host_buffer_ ? host_buffer_.get() : nullptr; }
     const D3D12_RESOURCE_DESC& desc() const { return desc_; }
@@ -7712,9 +7809,13 @@ public:
         std::lock_guard lock(uav_planes_.mutex);
         return uav_planes_.plane[plane];
     }
-    // The colour plane a UAV of `plane` writes (made with no Metal texture: the replay makes it at the texture's first
-    // transition into UNORDERED_ACCESS). Without GTA6RT_METAL_DEPTH_UAV_PLANES=1 the texture is only counted.
+    // The colour plane a UAV of `plane` writes, made with its Metal texture at the first UAV descriptor of that plane
+    // (a texture that starts in UNORDERED_ACCESS is written before any transition). Without
+    // GTA6RT_METAL_DEPTH_UAV_PLANES=1 the texture is only counted.
     void note_uav_plane(UINT plane, DXGI_FORMAT format);
+    std::uint32_t plane_kind(UINT p, const Resource* plane) const {
+        return p ? 2u : plane && plane->desc().Format == DXGI_FORMAT_R16_UNORM && binding_.format != DXGI_FORMAT_D16_UNORM ? 1u : 0u;
+    }
     // depth_uav_lookup: the planes and their copy kinds (gpu::PlaneCopyKind).
     bool uav_planes(leonida::ResourceId out[2], std::uint32_t kinds[2]) const {
         std::lock_guard lock(uav_planes_.mutex);
@@ -7722,10 +7823,54 @@ public:
         for (UINT p = 0; p < 2; ++p) {
             const Resource* plane = uav_planes_.plane[p];
             out[p] = plane ? plane->id() : 0;
-            kinds[p] = p ? 2u : plane && plane->desc().Format == DXGI_FORMAT_R16_UNORM && binding_.format != DXGI_FORMAT_D16_UNORM ? 1u : 0u;
+            kinds[p] = plane_kind(p, plane);
             any |= plane != nullptr;
         }
         return any;
+    }
+    unsigned uav_step(unsigned step, std::uint32_t first, std::uint32_t count, unsigned planes, std::uint64_t work,
+                      leonida::ResourceId ids[2], std::uint32_t kinds[2], std::uint32_t lo[2], std::uint32_t hi[2]);
+    void park_idle_planes(std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration idle,
+                          std::vector<std::shared_ptr<leonida::gpu::Texture>>& out);
+    bool plane_live() const { return !deferred_.load(std::memory_order_acquire); }
+    // A UAV plane back to the deferred state: its views are forgotten and kept as pending views, which
+    // back_title_texture binds again over the next texture. The old texture is returned for the caller to keep a while.
+    std::shared_ptr<leonida::gpu::Texture> park_plane() {
+        std::lock_guard lock(back_mutex_);
+        if (deferred_.load(std::memory_order_relaxed) || !texture_ || binding_.ensure != &Resource::ensure_plane_thunk)
+            return {};
+        std::vector<PendingView> views;
+        {
+            std::lock_guard descriptors(device_.descriptor_mutex);
+            const auto [first, last] = device_.image_keys.equal_range(image_address_);
+            for (auto it = first; it != last; ++it) {
+                const auto e = device_.image_entries.find(it->second);
+                if (e == device_.image_entries.end()) continue;
+                PendingView v;
+                std::memcpy(v.words.data(), it->second.data(), sizeof(v.words));
+                v.image = e->second.image;
+                v.view_format = e->second.view_format;
+                v.channels_format = e->second.channels_format;
+                v.storage_format = e->second.storage_format;
+                v.aspects = e->second.aspects;
+                v.sampled = e->second.sampled != nullptr;
+                v.storage = e->second.storage != nullptr;
+                views.push_back(v);
+            }
+            device_.forget_image_views_locked(image_address_);
+        }
+        std::shared_ptr<leonida::gpu::Texture> old = std::move(texture_);
+        leonida::metal_ledger::remove(ledger_, ledger_bytes_);
+        ledger_bytes_ = 0;
+        binding_.texture = nullptr;
+        device_.context->add_resource(id(), binding_);
+        leonida::metal_ledger::add_deferred(deferred_bytes_, 1);
+        deferred_.store(true, std::memory_order_release);
+        pending_views_ = std::move(views);
+        if (plane_live_counted_.exchange(false, std::memory_order_relaxed))
+            depth_uav::live_bytes.fetch_sub(old->size(), std::memory_order_relaxed);
+        depth_uav::parked.fetch_add(1, std::memory_order_relaxed);
+        return old;
     }
     bool is_shadow() const { return shadow_ != nullptr; }
     const DeviceState& device_state() const { return device_; }
@@ -8183,22 +8328,16 @@ public:
         return false;
     }
 
+    // No plane is made here: each is made at its first UAV descriptor (note_uav_plane), so a texture whose UAV the
+    // title never writes into a heap costs nothing.
     HRESULT enable_depth_stencil_uav(D3D12_HEAP_FLAGS storage_heap_flags) {
         if (!depth_uav::planes_on()) return E_NOTIMPL;
-        if (!texture_ || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+        if (!is_texture() || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
             desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc_.MipLevels != 1 ||
-            !desc_.DepthOrArraySize || desc_.SampleDesc.Count != 1 || !depth_stencil_family(desc_.Format))
+            !desc_.DepthOrArraySize || desc_.SampleDesc.Count != 1 || !depth_stencil_family(desc_.Format)) {
+            log_once("depth-stencil UAV planes: not a one-mip, single-sample 2D depth texture; mips", int(desc_.MipLevels));
             return E_INVALIDARG;
-        // The colour planes are real now, before the title can submit work that starts in UNORDERED_ACCESS. Their
-        // initial zeroes match the depth texture's initial zeroes; later transitions synchronize the two images.
-        const DXGI_FORMAT family = format_family(desc_.Format);
-        const DXGI_FORMAT depth_format = family == DXGI_FORMAT_R16_TYPELESS || family == DXGI_FORMAT_R24G8_TYPELESS
-                                             ? DXGI_FORMAT_R16_UNORM
-                                             : DXGI_FORMAT_R32_FLOAT;
-        note_uav_plane(0, depth_format);
-        if (aspects_ & VK_IMAGE_ASPECT_STENCIL_BIT) note_uav_plane(1, DXGI_FORMAT_R8_UINT);
-        if (!depth_stencil_uav(0) || ((aspects_ & VK_IMAGE_ASPECT_STENCIL_BIT) && !depth_stencil_uav(1)))
-            return E_NOTIMPL;
+        }
         heap_flags_ |= storage_heap_flags;
         return S_OK;
     }
@@ -8218,8 +8357,8 @@ public:
         d.label = "depth-stencil UAV plane";
         return d;
     }
-    // This resource is a depth-stencil texture's UAV plane: its Metal texture is made at its first use
-    // (back_title_texture through ensure_plane_thunk); views written before then wait in pending_views_.
+    // This resource is a depth-stencil texture's UAV plane: its Metal texture is made by ensure_plane_thunk (at once,
+    // and again at an entry into UAV after a park); views written meanwhile wait in pending_views_.
     HRESULT create_uav_plane(const Format& format) {
         const std::uint32_t dxgi = metal_format(format.format);
         if (!dxgi || desc_.MipLevels != 1 || desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return E_INVALIDARG;
@@ -8249,12 +8388,17 @@ public:
     static bool ensure_plane_thunk(void* self) {
         auto* r = static_cast<Resource*>(self);
         if (!r->back_title_texture()) return false;
-        if (!r->plane_counted_.exchange(true, std::memory_order_relaxed)) {
-            r->device_.zero_texture(r->texture_.get(), r->binding_);
-            r->device_.idle_uploads();
-            depth_uav::made.fetch_add(1, std::memory_order_relaxed);
-            depth_uav::made_bytes.fetch_add(r->texture_ ? r->texture_->size() : 0, std::memory_order_relaxed);
+        if (r->plane_live_counted_.exchange(true, std::memory_order_relaxed)) return true;
+        const std::uint64_t bytes = r->texture_ ? r->texture_->size() : 0;
+        depth_uav::add_live(bytes);
+        if (r->plane_counted_.exchange(true, std::memory_order_relaxed)) {
+            depth_uav::remade.fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
+        r->device_.zero_texture(r->texture_.get(), r->binding_);
+        r->device_.idle_uploads();
+        depth_uav::made.fetch_add(1, std::memory_order_relaxed);
+        depth_uav::made_bytes.fetch_add(bytes, std::memory_order_relaxed);
         return true;
     }
 
@@ -8673,12 +8817,23 @@ private:
     VkDeviceSize arena_offset_ = 0;
     bool in_arena_ = false;
     std::shared_ptr<const void> heap_range_;
-    std::atomic<bool> plane_counted_{false};
+    std::atomic<bool> plane_counted_{false}, plane_live_counted_{false};
+    // By layer, as the replay saw the barriers: in UNORDERED_ACCESS (assumed until a barrier leaves it: a texture
+    // can start there); plane p holds what the texture holds; the recorded-work count when plane p was last synced
+    // (never_synced: unknown).
     struct UavPlanes {
         std::mutex mutex;
         Resource* plane[2]{};
         bool asked[2]{}, refused[2]{};
         leonida::ResourceId key = 0;
+        std::vector<std::uint8_t> uav, synced[2];
+        std::vector<std::uint64_t> since[2];
+        std::chrono::steady_clock::time_point out_since{};
+        void reset_plane(UINT p, std::uint32_t layers) {
+            if (uav.size() != layers) uav.assign(layers, 1);
+            synced[p].assign(layers, 0);
+            since[p].assign(layers, depth_uav::never_synced);
+        }
         ~UavPlanes();
     };
     mutable UavPlanes uav_planes_;
@@ -8746,6 +8901,89 @@ void Resource::note_uav_plane(UINT plane, DXGI_FORMAT format) {
         return;
     }
     uav_planes_.plane[plane] = p;
+    uav_planes_.reset_plane(plane, std::max<std::uint32_t>(1, desc_.DepthOrArraySize));
+}
+
+// A copy is due into a plane whose texture changed since they were last the same, and out of a plane when work was
+// recorded since its entry (work: the replay's count of recorded draws, dispatches and clears, every queue). A range
+// of layers needing a copy is returned as one span: the layers between hold equal bytes on both sides.
+unsigned Resource::uav_step(unsigned step, std::uint32_t first, std::uint32_t count, unsigned planes, std::uint64_t work,
+                            leonida::ResourceId ids[2], std::uint32_t kinds[2], std::uint32_t lo[2], std::uint32_t hi[2]) {
+    namespace u = depth_uav;
+    std::lock_guard lock(uav_planes_.mutex);
+    UavPlanes& s = uav_planes_;
+    const std::uint32_t layers = std::max<std::uint32_t>(1, desc_.DepthOrArraySize);
+    if (s.uav.size() != layers || first >= layers) return 0;
+    const std::uint32_t end = count > layers - first ? layers : first + count;
+    const bool changed = step & u::step_changed;
+    step &= ~unsigned(u::step_changed);
+    const bool enter = step == u::step_enter || step == u::step_enter_undefined;
+    const bool leave = step == u::step_leave || step == u::step_leave_discard;
+    unsigned out = 0;
+    for (UINT p = 0; p < 2; ++p) {
+        ids[p] = 0;
+        kinds[p] = 0;
+        lo[p] = hi[p] = 0;
+        Resource* plane = s.plane[p];
+        if (!(planes & (1u << p)) || !plane || s.synced[p].size() != layers) continue;
+        ids[p] = plane->id();
+        kinds[p] = plane_kind(p, plane);
+        out |= 4u << p;
+        const bool live = plane->plane_live();
+        std::uint32_t a = end, b = first;
+        for (std::uint32_t l = first; l < end; ++l) {
+            if (changed) s.synced[p][l] = 0;
+            bool copy = false;
+            if (step == u::step_enter) {
+                copy = !s.synced[p][l];
+                if (!copy) u::skipped_in.fetch_add(1, std::memory_order_relaxed);
+                s.synced[p][l] = 1;
+                s.since[p][l] = work;
+            } else if (step == u::step_enter_undefined) {
+                s.synced[p][l] = 0;
+                s.since[p][l] = work;
+            } else if (step == u::step_leave) {
+                copy = live && s.since[p][l] != work;
+                if (live && !copy) u::skipped_out.fetch_add(1, std::memory_order_relaxed);
+                if (copy) s.synced[p][l] = 1;
+            } else if (step == u::step_leave_discard) {
+                s.synced[p][l] = 0;
+            }
+            if (copy) {
+                a = std::min(a, l);
+                b = std::max(b, l + 1);
+            }
+        }
+        if (a < b) {
+            lo[p] = a;
+            hi[p] = b;
+            out |= 1u << p;
+        }
+    }
+    if (enter || leave) {
+        for (std::uint32_t l = first; l < end; ++l) s.uav[l] = enter;
+        if (leave && std::none_of(s.uav.begin(), s.uav.end(), [](std::uint8_t v) { return v != 0; }))
+            s.out_since = std::chrono::steady_clock::now();
+    }
+    return out;
+}
+
+void Resource::park_idle_planes(std::chrono::steady_clock::time_point now, std::chrono::steady_clock::duration idle,
+                                std::vector<std::shared_ptr<leonida::gpu::Texture>>& out) {
+    std::lock_guard lock(uav_planes_.mutex);
+    UavPlanes& s = uav_planes_;
+    if (s.uav.empty() || std::any_of(s.uav.begin(), s.uav.end(), [](std::uint8_t v) { return v != 0; }) ||
+        now - s.out_since < idle)
+        return;
+    const std::uint32_t layers = std::uint32_t(s.uav.size());
+    for (UINT p = 0; p < 2; ++p) {
+        Resource* plane = s.plane[p];
+        if (!plane || !plane->plane_live()) continue;
+        if (auto t = plane->park_plane()) {
+            out.push_back(std::move(t));
+            s.reset_plane(p, layers);
+        }
+    }
 }
 
 // DXGI -> Vulkan for vertex attributes, with each element's size for D3D12_APPEND_ALIGNED_ELEMENT.
@@ -11510,6 +11748,7 @@ public:
             }
             const phases::Scope timed(phases::textures);
             refresh_title_textures();
+            service_title_evictions();
         });
         {
             char text[16] = {};
@@ -12138,14 +12377,188 @@ public:
                      "[rt] gpu-memory census t=%.0fs: imports: pool chunks %.0f MiB (%llu span buffers), slot-133 windows "
                      "%zu %.0f MiB (on pool pages %.0f MiB: blocks the chunks wire too %.0f MiB, blocks only windows wire "
                      "%.0f MiB; not pool %.0f MiB; largest %s), in-place windows %llu %.0f MiB, title textures in place "
-                     "%llu %.0f MiB, mirrors %.0f MiB | render-target candidates: %s (%.1f ms)\n",
+                     "%llu %.0f MiB, mirrors %.0f MiB, title copies evicted %.0f MiB | render-target candidates: %s "
+                     "(%.1f ms)\n",
                      seconds, double(chunks_wired) / 1048576.0, static_cast<unsigned long long>(spans), windows.size(),
                      double(win_bytes) / 1048576.0, double(win_pool) / 1048576.0, double(win_blocks_on_chunks) * grain_mib,
                      double(win_blocks_alone) * grain_mib, double(win_not_pool) / 1048576.0, top.c_str(),
                      static_cast<unsigned long long>(in_place_window_count), double(in_place_windows) / 1048576.0,
                      static_cast<unsigned long long>(in_place_textures), double(in_place_texture_bytes) / 1048576.0,
-                     double(mirrors) / 1048576.0, rts.c_str(),
+                     double(mirrors) / 1048576.0,
+                     double(title_evicted_now_.load(std::memory_order_relaxed)) / 1048576.0, rts.c_str(),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+
+    // GTA6RT_METAL_TITLE_EVICT_FRAMES=<n> (off; needs GTA6RT_METAL_DESC_STAMP=1): a title texture copy no GPU lookup
+    // stamped for n presents and none of whose T#s a console heap slot holds loses its Metal texture; its indices read
+    // the fallback, its keys and indices stay. A stamp at one of them, or a non-shader use (the replay backs it again),
+    // makes it again from title memory and its views go back at the same indices; frames in between read the fallback.
+    struct TitleEvicted {
+        std::shared_ptr<TitleTexture> t;
+        Resource* r = nullptr;
+        std::uint64_t bytes = 0, serial = 0;
+        bool wanted = false;
+    };
+    std::mutex title_evict_mutex_;
+    std::map<std::uint64_t, TitleEvicted> title_evicted_;          // by image address
+    std::unordered_map<std::uint64_t, std::uint64_t> title_used_;  // image address -> present serial last stamped
+    std::vector<leonida::DescriptorKey> title_stamp_keys_;
+    std::uint64_t title_evict_serial_ = 0, title_sweep_serial_ = 0;
+    std::uint64_t title_evicts_ = 0, title_evict_bytes_ = 0, title_restores_ = 0, title_restore_bytes_ = 0;
+    std::uint64_t title_restored_by_stamp_ = 0, title_restored_after_use_ = 0, title_restore_retries_ = 0;
+    std::uint64_t title_evict_refused_views_ = 0, title_evict_gone_ = 0, title_heap_sweeps_skipped_ = 0;
+    std::atomic<std::uint64_t> title_evicted_now_{0};
+    std::chrono::steady_clock::time_point title_evict_report_at_{};
+    static std::uint64_t title_evict_frames() {
+        static const std::uint64_t n = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_EVICT_FRAMES");
+            return v && *v ? std::strtoull(v, nullptr, 10) : 0ull;
+        }();
+        return n;
+    }
+
+    void service_title_evictions() {
+        const std::uint64_t frames = title_evict_frames();
+        if (!frames || t_in_title_textures || !state_.bindless) return;
+        if (!state_.bindless->stamps()) {
+            std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TITLE_EVICT_FRAMES needs GTA6RT_METAL_DESC_STAMP=1 and "
+                                 "stamped libraries (rehash_world.sh WORK planned with REHASH_STAMP=1)\n");
+            std::abort();
+        }
+        std::unique_lock evict_lock(title_evict_mutex_, std::try_to_lock);
+        if (!evict_lock.owns_lock()) return;
+        const std::uint64_t serial = leonida::submit_phases::totals().present_serial.load(std::memory_order_relaxed);
+        if (serial == title_evict_serial_) return;
+        title_evict_serial_ = serial;
+        state_.bindless->take_stamp_uses(title_stamp_keys_);
+        {
+            std::lock_guard lock(state_.descriptor_mutex);
+            for (const auto& key : title_stamp_keys_) {
+                const auto e = state_.image_entries.find(key);
+                if (e == state_.image_entries.end()) continue;
+                title_used_[e->second.address] = serial;
+                const auto ev = title_evicted_.find(e->second.address);
+                if (ev != title_evicted_.end()) ev->second.wanted = true;
+            }
+        }
+        const bool sweep = serial - title_sweep_serial_ >= std::max<std::uint64_t>(1, frames / 4);
+        std::vector<leonida::DescriptorKey> heap_keys;
+        bool heaps_seen = false;
+        if (sweep) {
+            std::unique_lock heaps(state_.console_heap_mutex, std::try_to_lock);
+            if (heaps.owns_lock()) {
+                heaps_seen = true;
+                for (const auto& heap : state_.console_heaps) {
+                    if (heap->imported || !heap->resource_heap || !heap->copy) continue;
+                    const std::size_t slots = std::size_t(heap->bytes / kDescriptorSize);
+                    for (std::size_t slot = 0; slot < slots; ++slot)
+                        for (const std::uint8_t* src : {heap->copy, heap->previous}) {
+                            if (!src) continue;
+                            const auto* w = reinterpret_cast<const std::uint32_t*>(src + slot * kDescriptorSize);
+                            if (w[3] >> 30) heap_keys.push_back(leonida::make_tsharp_key(w));
+                        }
+                }
+            } else {
+                ++title_heap_sweeps_skipped_;
+            }
+            std::sort(heap_keys.begin(), heap_keys.end());
+            heap_keys.erase(std::unique(heap_keys.begin(), heap_keys.end()), heap_keys.end());
+        }
+        std::unique_lock lock(state_.title_texture_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        std::optional<InTitleTextures> inside(std::in_place);
+        constexpr std::uint64_t kRestoreBytesPerFrame = 64ull << 20, kEvictBytesPerSweep = 256ull << 20;
+        std::uint64_t restored_bytes = 0;
+        for (auto it = title_evicted_.begin(); it != title_evicted_.end();) {
+            TitleEvicted& ev = it->second;
+            if (ev.t->resource != ev.r) {
+                ++title_evict_gone_;
+                title_evicted_now_.fetch_sub(ev.bytes, std::memory_order_relaxed);
+                it = title_evicted_.erase(it);
+                continue;
+            }
+            const bool backed = !ev.r->deferrable_sample();
+            if ((!ev.wanted && !backed) || restored_bytes >= kRestoreBytesPerFrame) {
+                ++it;
+                continue;
+            }
+            const std::uint64_t fills = ev.t->fills;
+            fill_title_texture(*ev.t, true);
+            leonida::gpu::Texture* texture = ev.r->image();
+            if (ev.t->fills == fills || ev.t->stale || !texture) {
+                ++title_restore_retries_;
+                ++it;
+                continue;
+            }
+            state_.swap_title_copy_views(it->first, texture);
+            restored_bytes += ev.bytes;
+            ++title_restores_;
+            title_restore_bytes_ += ev.bytes;
+            ++(backed && !ev.wanted ? title_restored_after_use_ : title_restored_by_stamp_);
+            title_used_[it->first] = serial;
+            title_evicted_now_.fetch_sub(ev.bytes, std::memory_order_relaxed);
+            it = title_evicted_.erase(it);
+        }
+        if (sweep && heaps_seen) {
+            title_sweep_serial_ = serial;
+            std::unordered_set<std::uint64_t> in_heap;
+            {
+                std::lock_guard descriptors(state_.descriptor_mutex);
+                for (const auto& [key, entry] : state_.image_entries)
+                    if (std::binary_search(heap_keys.begin(), heap_keys.end(), key)) in_heap.insert(entry.address);
+            }
+            std::uint64_t evicted_bytes = 0;
+            for (const auto& [title_address, t] : leonida::title_texture_snapshot(state_.title_textures)) {
+                if (evicted_bytes >= kEvictBytesPerSweep) break;
+                Resource* r = t->resource;
+                if (!r || t->gpu_written || !t->layout_known || t->mapped || t->bink || t->over_budget || t->stale ||
+                    !t->hashed || !t->fills || t->base_floor_made || t->twin_of || t->unbound_bytes || r->in_place())
+                    continue;
+                const std::uint64_t address = r->image_address();
+                if (!address || title_evicted_.count(address) || in_heap.count(address)) continue;
+                const auto used = title_used_.try_emplace(address, serial).first;
+                if (serial - used->second < frames || !r->title_copy_evictable()) continue;
+                if (!state_.swap_title_copy_views(address, nullptr)) {
+                    ++title_evict_refused_views_;
+                    used->second = serial;
+                    continue;
+                }
+                const std::uint64_t bytes = r->evict_title_copy();
+                if (!bytes) {
+                    if (leonida::gpu::Texture* texture = r->image()) state_.swap_title_copy_views(address, texture);
+                    continue;
+                }
+                t->set_resource(r);
+                title_evicted_[address] = TitleEvicted{t, r, bytes, serial, false};
+                evicted_bytes += bytes;
+                ++title_evicts_;
+                title_evict_bytes_ += bytes;
+                title_evicted_now_.fetch_add(bytes, std::memory_order_relaxed);
+            }
+        }
+        inside.reset();
+        lock.unlock();
+        state_.drain_titles_gone();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - title_evict_report_at_ >= std::chrono::seconds(10)) {
+            title_evict_report_at_ = now;
+            std::fprintf(stderr,
+                         "[rt] gpu-memory title-copy eviction (frames %llu): evicted now %zu (%.1f MiB); evicted %llu "
+                         "(%.1f MiB) and restored %llu (%.1f MiB: %llu by a stamp, %llu after a non-shader use) in all; "
+                         "restore retries %llu, refused for storage/shared views %llu, gone %llu, heap sweeps skipped "
+                         "%llu, textures watched %zu, present %llu\n",
+                         static_cast<unsigned long long>(frames), title_evicted_.size(),
+                         double(title_evicted_now_.load(std::memory_order_relaxed)) / 1048576.0,
+                         static_cast<unsigned long long>(title_evicts_), double(title_evict_bytes_) / 1048576.0,
+                         static_cast<unsigned long long>(title_restores_), double(title_restore_bytes_) / 1048576.0,
+                         static_cast<unsigned long long>(title_restored_by_stamp_),
+                         static_cast<unsigned long long>(title_restored_after_use_),
+                         static_cast<unsigned long long>(title_restore_retries_),
+                         static_cast<unsigned long long>(title_evict_refused_views_),
+                         static_cast<unsigned long long>(title_evict_gone_),
+                         static_cast<unsigned long long>(title_heap_sweeps_skipped_), title_used_.size(),
+                         static_cast<unsigned long long>(serial));
+        }
     }
 
     // Replaced image entries and the texture bytes their views keep alive (a view's size is its parent's; entries over
@@ -19424,6 +19837,38 @@ int depth_uav_lookup(leonida::ResourceId depth, leonida::ResourceId planes[2], s
     return it->second->uav_planes(planes, kinds) ? 2 : 1;
 }
 
+// At most once a second: planes idle for depth_uav::park_s() give their textures back, and parked textures older than
+// that are dropped (the backend still releases each only after the command buffers before it).
+static void depth_uav_sweep() {
+    const double idle_s = depth_uav::park_s();
+    if (idle_s <= 0) return;
+    static std::atomic<std::int64_t> last_ms{0};
+    const auto now = std::chrono::steady_clock::now();
+    const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    std::int64_t last = last_ms.load(std::memory_order_relaxed);
+    if (ms - last < 1000 || !last_ms.compare_exchange_strong(last, ms)) return;
+    const auto idle = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(idle_s));
+    std::vector<std::shared_ptr<leonida::gpu::Texture>> parked;
+    std::lock_guard lock(depth_uav::mutex);
+    for (const auto& [id, owner] : depth_uav::owners) owner->park_idle_planes(now, idle, parked);
+    std::erase_if(depth_uav::graveyard(), [&](const auto& g) { return now - g.first >= idle; });
+    for (auto& t : parked) depth_uav::graveyard().emplace_back(now, std::move(t));
+}
+
+unsigned depth_uav_step(leonida::ResourceId depth, unsigned step, std::uint32_t first, std::uint32_t count, unsigned planes,
+                        std::uint64_t work, leonida::ResourceId ids[2], std::uint32_t kinds[2], std::uint32_t lo[2],
+                        std::uint32_t hi[2]) {
+    if (!depth_uav::planes_on() || !depth_uav::count.load(std::memory_order_relaxed)) return 0;
+    unsigned out = 0;
+    {
+        std::lock_guard lock(depth_uav::mutex);
+        const auto it = depth_uav::owners.find(depth);
+        if (it != depth_uav::owners.end()) out = it->second->uav_step(step, first, count, planes, work, ids, kinds, lo, hi);
+    }
+    depth_uav_sweep();
+    return out;
+}
+
 static std::atomic<std::uint64_t> depth_uav_events[16]{};
 static std::atomic<std::int64_t> depth_uav_reported_ms{0};
 
@@ -19435,15 +19880,25 @@ void depth_uav_note(unsigned event, std::uint64_t n) {
     if (now - last < 10000 || !depth_uav_reported_ms.compare_exchange_strong(last, now)) return;
     const auto e = [](unsigned i) { return static_cast<unsigned long long>(depth_uav_events[i].load(std::memory_order_relaxed)); };
     const auto v = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+    std::size_t graveyard = 0;
+    {
+        std::lock_guard lock(depth_uav::mutex);
+        graveyard = depth_uav::graveyard().size();
+    }
     std::fprintf(stderr,
                  "[rt] d3d12-metal: depth-stencil UAV planes (%s): textures %llu, planes asked %llu (%.1f MiB if all made), "
-                 "made %llu (%.1f MiB), refused %llu; into UAV %llu legacy %llu enhanced, out of UAV %llu legacy %llu "
-                 "enhanced; copied in %llu out %llu layers (%.1f MiB); not copied: plane not made %llu, no depth texture "
-                 "%llu, undefined %llu, COMMON layout with UAV access %llu, planes off %llu in %llu out, no mip-0 range %llu\n",
+                 "made %llu (%.1f MiB), refused %llu; live %.1f MiB (peak %.1f), parked %llu (park after %.1f s, %zu "
+                 "kept), made again %llu; into UAV %llu legacy %llu enhanced, out of UAV %llu legacy %llu "
+                 "enhanced; copied in %llu out %llu layers (%.1f MiB), not needed in %llu out %llu layers; not copied: "
+                 "plane not made %llu, no depth texture %llu, undefined %llu, COMMON layout with UAV access %llu, planes "
+                 "off %llu in %llu out, no mip-0 range %llu\n",
                  depth_uav::planes_on() ? "on" : "off, GTA6RT_METAL_DEPTH_UAV_PLANES=1 makes them", v(depth_uav::textures),
                  v(depth_uav::asked_planes), double(v(depth_uav::asked_bytes)) / 1048576.0, v(depth_uav::made),
-                 double(v(depth_uav::made_bytes)) / 1048576.0, v(depth_uav::refused), e(0), e(2), e(1), e(3), e(4), e(5),
-                 double(e(6)) / 1048576.0, e(7), e(8), e(9), e(10), e(11), e(12), e(13));
+                 double(v(depth_uav::made_bytes)) / 1048576.0, v(depth_uav::refused),
+                 double(v(depth_uav::live_bytes)) / 1048576.0, double(v(depth_uav::peak_bytes)) / 1048576.0,
+                 v(depth_uav::parked), depth_uav::park_s(), graveyard, v(depth_uav::remade), e(0), e(2), e(1), e(3), e(4),
+                 e(5), double(e(6)) / 1048576.0, v(depth_uav::skipped_in), v(depth_uav::skipped_out), e(7), e(8), e(9),
+                 e(10), e(11), e(12), e(13));
 }
 
 void set_device_outer(ID3D12Device* device, IUnknown* outer) {
@@ -19928,4 +20383,8 @@ int depth_uav_lookup(ResourceId depth, ResourceId planes[2], std::uint32_t kinds
     return rt::d3d12::depth_uav_lookup(depth, planes, kinds);
 }
 void depth_uav_note(unsigned event, std::uint64_t n) { rt::d3d12::depth_uav_note(event, n); }
+unsigned depth_uav_step(ResourceId depth, unsigned step, std::uint32_t first, std::uint32_t count, unsigned planes,
+                        std::uint64_t work, ResourceId ids[2], std::uint32_t kinds[2], std::uint32_t lo[2], std::uint32_t hi[2]) {
+    return rt::d3d12::depth_uav_step(depth, step, first, count, planes, work, ids, kinds, lo, hi);
+}
 }  // namespace leonida

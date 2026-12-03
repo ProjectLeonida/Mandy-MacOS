@@ -80,9 +80,6 @@ DescriptorHashKind table_hash_kind() {
     if (k == "fnv1a") return DescriptorHashKind::fnv1a;
     if (k == "fnv1a_fmix32" || k == "fmix32") {
         setenv("SHADERC_HASH_KIND", "fnv1a_fmix32", 0);
-        // The rebuild that carries fnv1a_fmix32 carries the desc_stamp pass too (rehash_world.sh), so the store's
-        // on-demand builds get it from the environment the same way they get the hash kind.
-        setenv("SHADERC_DESC_STAMP", "1", 0);
         std::fprintf(stderr, "[rt] d3d12-metal: descriptor hash table: fnv1a_fmix32 (%s)\n", why.c_str());
         return DescriptorHashKind::fnv1a_fmix32;
     }
@@ -90,10 +87,26 @@ DescriptorHashKind table_hash_kind() {
     std::abort();
 }
 
+// GTA6RT_METAL_DESC_STAMP=1 (off): the libraries in use carry shaderc_msl's desc_stamp pass (a rehash_world.sh WORK
+// planned with REHASH_STAMP=1), so the store's on-demand builds get SHADERC_DESC_STAMP too. Only with fnv1a_fmix32.
+bool desc_stamp_on(DescriptorHashKind kind) {
+    const char* v = std::getenv("GTA6RT_METAL_DESC_STAMP");
+    if (!v || std::strcmp(v, "1") != 0) return false;
+    if (kind != DescriptorHashKind::fnv1a_fmix32) {
+        std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_DESC_STAMP=1 needs the fnv1a_fmix32 table "
+                             "(GTA6RT_METAL_TABLE_HASH): stamped libraries are fmix32 libraries\n");
+        std::abort();
+    }
+    setenv("SHADERC_DESC_STAMP", "1", 0);
+    std::fprintf(stderr, "[rt] d3d12-metal: descriptor hash table: GPU use stamps read (GTA6RT_METAL_DESC_STAMP)\n");
+    return true;
+}
+
 }  // namespace
 
 MetalBindless::MetalBindless(gpu::Device& device, MetalContext& context)
     : device_(device), context_(context), table_(16, table_hash_kind()) {
+    stamps_ = desc_stamp_on(table_.hash_kind());
     counts_ = kCounts;
     // GTA6RT_METAL_BINDLESS_WIDE (on; =0 off): the 1D bindings and the 2D storage bindings get the 2D sampled count. A
     // 2D index with a storage view must lie below the storage count, so 4,096 title UAV T#s filled the 2D index space
@@ -255,29 +268,42 @@ void MetalBindless::replace_image(ImageDimension dimension, std::uint32_t index,
     write_image(dimension, index, sampled, storage, sampled_class);
 }
 
-// The stamps the desc_stamp pass (shaderc_msl) wrote since the last call, as the keys of the slots they name, and
-// the bytes cleared. The GPU may stamp a slot the CPU table has since emptied or relocated (a second of churn at
-// most): read_slot answers the key that is there now, so a misattributed stamp only delays an eviction. Stamps of a
-// retired generation are lost with it, likewise conservative.
+// The keys of the slots the desc_stamp pass (shaderc_msl) stamped since the last call, read and cleared in every
+// generation buffer still alive (submissions in flight stamp the one they were encoded with), each slot's key taken
+// from that buffer's own words, which are what the GPU matched. A stamp lost to a race delays nothing for long: the
+// texture is used again the next frame.
 void MetalBindless::take_stamp_uses(std::vector<DescriptorKey>& out) {
     std::lock_guard lock(mutex_);
     out.clear();
-    if (current_ == SIZE_MAX || generations_[current_].retired) return;
-    Generation& g = generations_[current_];
-    auto* base = static_cast<std::uint8_t*>(g.buffer->cpu_pointer());
-    if (!base) return;
-    std::uint8_t* stamps = base + table_.size_bytes();
-    const std::size_t cap = table_.capacity();
-    std::uint32_t w[10];
-    for (std::size_t s = 0; s < cap; ++s) {
-        if (!stamps[s]) continue;
-        stamps[s] = 0;
-        if (!table_.read_slot(std::uint32_t(s), w) || w[9] != kSlotOccupiedMarker) continue;
-        DescriptorKey key{};
-        std::memcpy(key.data(), w, sizeof(key));
-        out.push_back(key);
-        if (out.size() >= (1u << 16)) break;
+    if (!stamps_) return;
+    for (Generation& g : generations_) {
+        if (!g.buffer || !g.written) continue;
+        auto* base = static_cast<std::uint8_t*>(g.buffer->cpu_pointer());
+        if (!base) continue;
+        std::uint32_t mask = 0;
+        std::memcpy(&mask, base, 4);
+        const std::uint64_t slots = std::uint64_t(mask) + 1, words = 1 + slots * 10;
+        if (g.buffer->size() < words * 4 + slots) continue;
+        std::uint8_t* stamps = base + words * 4;
+        for (std::uint64_t s = 0; s < slots; s += 8) {
+            std::uint64_t eight = 0;
+            const std::size_t n = std::size_t(std::min<std::uint64_t>(8, slots - s));
+            std::memcpy(&eight, stamps + s, n);
+            if (!eight) continue;
+            for (std::size_t k = 0; k < n; ++k) {
+                if (!stamps[s + k]) continue;
+                stamps[s + k] = 0;
+                std::uint32_t w[10];
+                std::memcpy(w, base + 4 * (1 + (s + k) * 10), sizeof w);
+                if (w[9] != kSlotOccupiedMarker) continue;
+                DescriptorKey key{};
+                std::memcpy(key.data(), w, sizeof(key));
+                out.push_back(key);
+            }
+        }
     }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
 }
 
 std::uint32_t MetalBindless::add_sampler(gpu::Sampler* sampler) {

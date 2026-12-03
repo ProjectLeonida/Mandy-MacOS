@@ -1,4 +1,5 @@
 #pragma once
+#include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -24,6 +25,22 @@
 #include <vector>
 
 namespace iob {
+
+inline std::string default_game_dir() {
+    const char* e = std::getenv("IOB_GAME");
+    if (e && *e) return e;
+    const std::string xbox = std::string(IOB_XBOX_DIR);
+    std::string found;
+    if (DIR* d = opendir(xbox.c_str())) {
+        while (dirent* de = readdir(d)) {
+            if (de->d_name[0] == '.' || de->d_type != DT_DIR) continue;
+            found = xbox + "/" + de->d_name;
+            break;
+        }
+        closedir(d);
+    }
+    return found;
+}
 
 inline double now_s() {
     static mach_timebase_info_data_t tb = [] {

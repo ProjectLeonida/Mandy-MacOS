@@ -5,7 +5,7 @@
 # starts the moment it is free. Private run directory: saves and storage reset from rundir-template before every run
 # (the shared run/saves and run/overlay are never written); private pipeline archive. Backs off when another title
 # started first in the same instant. Afterwards s3_evidence.py appends the [s3] lines.
-port=/Users/a/Desktop/Projects/GTA-VI/port
+port="$(cd "$(dirname "$0")/../../.." && pwd)"
 name="$1"; secs="$2"; shift 2
 tree=$port/build/up7-x86_64
 rd=$tree/rundir; tpl=$tree/rundir-template; bin=$tree/run/gta6rt

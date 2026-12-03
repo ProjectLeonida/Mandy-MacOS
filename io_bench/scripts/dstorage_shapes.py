@@ -13,7 +13,13 @@ import os
 import sys
 
 BC_NAMES = {0: "-", 1: "bc1", 2: "bc2", 3: "bc3", 4: "bc4", 5: "bc5", 6: "bc6h", 7: "bc7"}
-DEFAULT_GAME = "/Users/a/Desktop/Projects/GTA-VI/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+def default_game():
+    xbox = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "xbox")
+    try:
+        dirs = sorted(d for d in os.listdir(xbox) if os.path.isdir(os.path.join(xbox, d)))
+    except OSError:
+        dirs = []
+    return os.path.normpath(os.path.join(xbox, dirs[0])) if dirs else ""
 
 
 def pct(values, p):
@@ -78,7 +84,7 @@ def size_line(values):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("trace")
-    ap.add_argument("--game", default=os.environ.get("IOB_GAME", DEFAULT_GAME))
+    ap.add_argument("--game", default=os.environ.get("IOB_GAME") or default_game())
     ap.add_argument("--replay-tsv")
     ap.add_argument("--json")
     a = ap.parse_args()

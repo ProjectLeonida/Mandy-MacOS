@@ -159,8 +159,7 @@ Outcome run_parallel(const Work& w, int threads, const std::string& qos, bool fr
 
 int cmd_decode(const Args& a) {
     if (a.pos.empty()) return 2;
-    const char* ge = std::getenv("IOB_GAME");
-    const std::string game = a.str("game", ge ? ge : "/Users/a/Desktop/Projects/GTA-VI/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK");
+    const std::string game = a.str("game", default_game_dir());
     const std::string codec = a.str("codec", "zlib");
     Work w;
     if (!load_work(a.pos[0], game, codec, static_cast<uint64_t>(a.num("limit-mib", 128)) << 20, static_cast<int>(a.num("group-mod", 1)), w)) {

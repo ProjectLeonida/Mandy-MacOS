@@ -72,5 +72,5 @@ Furthest point reached, with evidence:
 
 ## Files
 
-- `/Users/a/Desktop/Projects/GTA-VI/port/build/review-host-x86_64/gta6rt`, `port/build/review-host-x86_64-configure.log`, `port/build/review-host-x86_64-build.log`
-- `/Users/a/Desktop/Projects/GTA-VI/port/run/logs/review-winmain.log`, `review-winmain-trace.log`, `review-winmain-reloc.log`, `review-kosmickrisp.log`, `review-moltenvk.log` (device-lost run), `review-moltenvk2.log` (clean 120 s run)
+- `port/build/review-host-x86_64/gta6rt`, `port/build/review-host-x86_64-configure.log`, `port/build/review-host-x86_64-build.log`
+- `port/run/logs/review-winmain.log`, `review-winmain-trace.log`, `review-winmain-reloc.log`, `review-kosmickrisp.log`, `review-moltenvk.log` (device-lost run), `review-moltenvk2.log` (clean 120 s run)

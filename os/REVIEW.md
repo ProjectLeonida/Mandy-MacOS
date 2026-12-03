@@ -149,6 +149,6 @@ H1 (severity), M1, M2, M3, M4 and `HeapSize`. The "what was not run" sections of
 
 ## Files
 
-- /Users/a/Desktop/Projects/GTA-VI/port/os/REVIEW.md (this file; the only file written in the project)
-- Review build trees: /Users/a/Desktop/Projects/GTA-VI/port/build/review-os-arm64, review-os-x86_64, review-os-full-arm64
+- port/os/REVIEW.md (this file; the only file written in the project)
+- Review build trees: port/build/review-os-arm64, review-os-x86_64, review-os-full-arm64
 - Probes and patched copy: the scratchpad `p/` directory named above

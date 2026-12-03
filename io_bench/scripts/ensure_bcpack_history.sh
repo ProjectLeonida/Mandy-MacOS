@@ -7,7 +7,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=$(cd "$HERE/../.." && pwd)
 ROOT=$(cd "$PORT/.." && pwd)
-GAME=${IOB_GAME:-$ROOT/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK}
+GAME=${IOB_GAME:-$(find "$ROOT/xbox" -mindepth 1 -maxdepth 1 -type d | head -n 1)}
 OUT=$PORT/build/shaders_vk/apple/bcpack/history.bcph
 FORCE=0
 while [ $# -gt 0 ]; do

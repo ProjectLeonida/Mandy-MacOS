@@ -37,6 +37,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <dirent.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -144,7 +145,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: gta6rt [options] [-- title args]\n"
                  "  --exe PATH          title executable (default <root>/../exe/game_scarlett_master.exe)\n"
-                 "  --package DIR       content package, read-only (default <root>/../xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK)\n"
+                 "  --package DIR       content package, read-only (default: the directory under <root>/../xbox, or $GTA6RT_PACKAGE)\n"
                  "  --run-dir DIR       writable state: overlay, registry, saves (default <root>/run)\n"
                  "  --trace[=N]         count every import call, print the first N with arguments (default 400)\n"
                  "  --trace-match S,..  also print calls whose name contains any of the comma-separated strings\n"
@@ -181,10 +182,26 @@ void usage() {
                  "  --no-reexec         do not re-execute for ROSETTA_ADVERTISE_AVX\n");
 }
 
+std::string find_package_dir(const std::string& xbox) {
+    if (const char* e = std::getenv("GTA6RT_PACKAGE")) {
+        if (*e) return e;
+    }
+    std::string found;
+    if (DIR* d = opendir(xbox.c_str())) {
+        while (dirent* de = readdir(d)) {
+            if (de->d_name[0] == '.' || de->d_type != DT_DIR) continue;
+            found = xbox + "/" + de->d_name;
+            break;
+        }
+        closedir(d);
+    }
+    return found;
+}
+
 bool parse_args(int argc, char** argv) {
     const std::string root = GTA6RT_SOURCE_ROOT;
     g_args.exe = root + "/../exe/game_scarlett_master.exe";
-    g_args.package = root + "/../xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK";
+    g_args.package = find_package_dir(root + "/../xbox");
     g_args.run_dir = root + "/run";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];

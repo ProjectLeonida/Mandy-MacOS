@@ -122,6 +122,6 @@ threads, longjmp with a frame).
 
 ## Files
 
-Reviewed: everything under `/Users/a/Desktop/Projects/GTA-VI/port/seh/`, plus isa fault code
+Reviewed: everything under `port/seh/`, plus isa fault code
 (`port/isa/rosetta/rosetta_backend.cpp`) and `port/loader/src/package.cpp` for the registration call.
 Written: this file only.

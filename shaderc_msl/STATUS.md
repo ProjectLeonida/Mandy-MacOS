@@ -62,10 +62,10 @@ On the roof in spk-f4 frame 20 (box 450..540 x 218..245, 2,430 texels, 112 dark 
   f0/f4/g6), is black. So 01107 does needed work on true 2-G-buffer objects (the right house) and corrupts the rest (the
   left house, the sea, 1/16 of every surface): the stencil it reads is right in some places and wrong in others.
   **Refusing the kernel is a diagnostic, not a fix.** PNGs (keep):
-  `/Users/a/Desktop/Projects/GTA-VI/port/build/speckle-x86_64/evidence/fixup-refused-composite-g0-vs-h6.png`
+  `port/build/speckle-x86_64/evidence/fixup-refused-composite-g0-vs-h6.png`
   (render-resolution composites of frame 15, g0 left, h6 right; still wrong on the right: the black right house, kind
   (B) dots, the dark blocks of the visible-faults list) and
-  `/Users/a/Desktop/Projects/GTA-VI/port/build/speckle-x86_64/evidence/fixup-refused-presented-g0-vs-h6.png` (presented
+  `port/build/speckle-x86_64/evidence/fixup-refused-presented-g0-vs-h6.png` (presented
   frames of both runs; the camera is further along in h6).
 - Why the stencil is misread (M: every world run's log): "Xbox depth/stencil UAV planes are not implemented on Metal;
   format 19 / 45 / 53" and "a title-placed depth-stencil texture is made without unordered access; format 53 / 19 / 118
@@ -563,7 +563,7 @@ comparable number; groups per frame match within 10%):
 - Look: same-binary on/off presents and scene dumps show the same scene, geometry and known artefacts (garbage band at
   rows ~380-410, black tile block, blue water blocks); depth coverage at upscaled frame 2 is 74.5% in both
   (`mspeed-k-scene` / `mspeed-l-scene`). The title is not deterministic run to run, so no pixel diff exists.
-  Image: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/mspeed-l-scene/scene_00006_gbuffer1.png` (G-buffer normals
+  Image: `port/run/present/mspeed-l-scene/scene_00006_gbuffer1.png` (G-buffer normals
   drawn by the overlay's mesh and pixel shaders; still wrong in the frame: albedo 17% non-zero, black tile block).
 
 ### 4. Deliverables

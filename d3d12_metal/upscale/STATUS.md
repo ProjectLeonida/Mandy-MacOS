@@ -25,10 +25,10 @@ slot. Measured = printed by a log, a tool or the harness; inferred = reasoning o
   t=184 s, 146.7 of 154.2 draws a frame and 827.9 of 2,597 indirect mesh draws skipped as compiling). The upscaled
   output is therefore zero too, and the presented frame is the title's UI over black.
 - **New screen on the Metal path**: the opening cutscene's credits and subtitles in the world phase
-  (`/Users/a/Desktop/Projects/GTA-VI/port/run/present/up7-b/present_001981.png`, +152 s: "Character Art Direction",
+  (`port/run/present/up7-b/present_001981.png`, +152 s: "Character Art Direction",
   "Really? We gotta run these plates."). Round 6 never got past a black frame with the spinner in the world. Wrong in
   it: the 3D scene under the UI is black (the colour input above is zero). And the title's **COULDN'T AUTOSAVE** page,
-  first time on Metal (`/Users/a/Desktop/Projects/GTA-VI/port/run/present/up7-f/present_002701.png`; the body text is
+  first time on Metal (`port/run/present/up7-f/present_002701.png`; the body text is
   missing most glyphs, the heading and buttons are fine; the save went to the private run directory's provider).
 - **Conventions proved offline** (synthetic moving-camera sequence in the title's exact conventions): MetalFX
   `jitterOffset = -(FFX dispatch jitter)` on both axes, motion vectors unchanged (scale 1, no y flip). Best PSNR in all
@@ -129,11 +129,11 @@ Memory (offline, `upscale_offline --mode memory`, device allocation after the fi
 3.5 MiB) for temporal, `scratch 3840 KiB` in the logs.
 
 Before/after pair (render-resolution input vs upscaled output, as the stage read them back, tone-mapped x/(1+x)):
-- in the title (black, see Result): `/Users/a/Desktop/Projects/GTA-VI/port/build/up7-x86_64/dumps/up7-b/upscale-000040-input.png`
-  and `/Users/a/Desktop/Projects/GTA-VI/port/build/up7-x86_64/dumps/up7-b/upscale-000040-output.png`
+- in the title (black, see Result): `port/build/up7-x86_64/dumps/up7-b/upscale-000040-input.png`
+  and `port/build/up7-x86_64/dumps/up7-b/upscale-000040-output.png`
   (up7-c logs the statistics: 0.0000 of the texels non-zero, max 0, in every dump).
-- offline, frame 63 of the moving sequence: `/Users/a/Desktop/Projects/GTA-VI/port/build/up7-offline/images/offline-input.png`
-  -> `/Users/a/Desktop/Projects/GTA-VI/port/build/up7-offline/images/offline-temporal_j_m1_m1__mv_p1_p1_.png`
+- offline, frame 63 of the moving sequence: `port/build/up7-offline/images/offline-input.png`
+  -> `port/build/up7-offline/images/offline-temporal_j_m1_m1__mv_p1_p1_.png`
   (truth `offline-truth.png`, bilinear `offline-bilinear.png`, spatial `offline-metalfxmspatial.png` beside them).
 
 ## 4. Offline proof of the conventions and image quality (measured)

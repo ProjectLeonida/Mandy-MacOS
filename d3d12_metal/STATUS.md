@@ -147,10 +147,10 @@ stilt-house view at world+10..50 s. M = measured, I = inferred; load 3-11 at run
   (s8+0 V#, read back in vfx-t12) holds 12-19 tiles of 16 px at 1280x720 around the head ((43..47, 17..20) of the
   80x45 grid, `0x0011002b`...), the VS constants are 1280x720, so both draws cover small tiles only. With
   `GTA6RT_METAL_SKIP_DRAWS=PS_HairCopy` (t15) the blocks are unchanged against t16 (same binary, no skip):
-  `/Users/a/Desktop/Projects/GTA-VI/port/run/present/vfx-t15-haircopy-skipped-blocks-remain.png`,
-  `/Users/a/Desktop/Projects/GTA-VI/port/run/present/vfx-t16-haircopy-on-same-blocks.png` (same faults in both).
+  `port/run/present/vfx-t15-haircopy-skipped-blocks-remain.png`,
+  `port/run/present/vfx-t16-haircopy-on-same-blocks.png` (same faults in both).
 - **The block and the sawtooth are already in the 1280x720 scene colour before the upscaler** (t17 per-pass dumps,
-  `/Users/a/Desktop/Projects/GTA-VI/port/run/present/vfx-t17-colour-before-upscale-block-and-sawtooth.png`, after
+  `port/run/present/vfx-t17-colour-before-upscale-block-and-sawtooth.png`, after
   `PS_DistantLights`; top-left block [0,512)x[168,336) mean 6.3 against 22.9 elsewhere, 50% zero). They appear between
   `PS_ResolveDeferred_*` (pass 1423, block 83% zero but so is most of the frame) and `PS_DistantLights` (1689); between
   them run only compute (scattering/volumetrics 019xx, sr_tracing 028xx, `CS_ApplyCombinedDeferred` lib_cs_01976, sky
@@ -257,7 +257,7 @@ gain I can claim. The 6+ target is not reached with a world that draws.
 - **Zero-copy pool mirror** (`GTA6RT_METAL_TITLE_POOL_MIRROR=1`, `title_pool_mirror`: a host `mach_vm_remap` of the pool
   pages behind a window, wrapped by a bytesNoCopy buffer): j 197 mirrors / 98 MiB, copies 20 MiB in 0.45 ms, shadows 0.50
   ms a submission, **but every world present is black (193 of 193, plane 0; HUD drawn after the hand-over, 3D black:
-  `/Users/a/Desktop/Projects/GTA-VI/port/run/present/subcpu-j/world/world_present_001917.png`)**, GPU 97 ms a frame against
+  `port/run/present/subcpu-j/world/world_present_001917.png`)**, GPU 97 ms a frame against
   231 in i. Cause not found (c2, b4 with the skip on, drew with 180 mirrors / 50 MiB). Stays **off**.
 - **The resolve skip (item 4) was what made f's shadows 10 ms:** with it, the V# halves over 32 MiB no longer made the
   16 MiB windows that serve many small V#s; those V#s then made ~340 small windows over pages that fault on read: 408,787
@@ -635,8 +635,8 @@ decoded with those fields cleared (the words stay the hash key); used by `bind_t
 | **txt-f (b7)** | **+ 2D layers** | 18 (1, world entry), cap 13,312 at world+20 s | **50.3-50.4% (10-13)** | **25.2% / 33.4%** |
 
 Same-binary pairs: e/d (b6) and g/f (b7). Images (same camera, the stilt-house lot, magenta = geometry with black
-albedo): before `/Users/a/Desktop/Projects/GTA-VI/port/run/present/txt-g-albedo-before-2d-layers.png` (frame 35, 43.7%),
-after `/Users/a/Desktop/Projects/GTA-VI/port/run/present/txt-f-albedo-after-2d-layers.png` (frame 10, 25.2%): the stilt
+albedo): before `port/run/present/txt-g-albedo-before-2d-layers.png` (frame 35, 43.7%),
+after `port/run/present/txt-f-albedo-after-2d-layers.png` (frame 10, 25.2%): the stilt
 house's siding, decks, stairs and railings, the dock, seawall and much of the ground are textured. **Still wrong in it:**
 see the table below. f's run is short (another worker's build held the cap at 13,312), so its present count is 18.
 
@@ -691,7 +691,7 @@ cleared that, so `take_tsharp_wanted` skipped them as "already stale" and nothin
 
 - Menu pages that need no world (fresh profile `TXT_TPL=rundir-fresh`, txt-m2/m3): NAVIGATION EXPERIENCE, UI TEXT SIZE,
   SUBTITLES, BRIGHTNESS, FINISH SETUP?, LEGAL NOTICES: every glyph of headings and body text renders (OCR and by eye).
-  PNG: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/txt-m3-legal-notices-all-glyphs.png` (nothing wrong in it).
+  PNG: `port/run/present/txt-m3-legal-notices-all-glyphs.png` (nothing wrong in it).
 - The font caches are the two in-place A8 textures (2048x2048, 1024x1024, `make_in_place`) in my runs **and in the
   round-9 runs whose COULDN'T AUTOSAVE body lost letters** (gates-d 03:02, d3m-s7-j 02:05: same two "title texture in
   place" lines), so the loss was not our copy of the atlas going stale; no map change over an in-place texture was
@@ -712,7 +712,7 @@ cleared that, so `take_tsharp_wanted` skipped them as "already stale" and nothin
   same way (rc 4, world+2.7 min). Cost of the new defaults there (I from the ledgers): title copies 1,208 MiB at the
   hand-over (txt-g 1,122, d 1,234 with them; e 842 at world+30 s without): ~+0.1 GiB of T#-made textures.
 - Best presented world frame at the default settings (before the hand-over, plane 0 under the UI plane):
-  `/Users/a/Desktop/Projects/GTA-VI/port/run/present/txt-p1-defaults-world-present-1925.png`. Stilt house siding, decks,
+  `port/run/present/txt-p1-defaults-world-present-1925.png`. Stilt house siding, decks,
   stairs, railings, dock and seawall textured, palms and flowers, sky. **Wrong in it:** the lens-flare band is back at
   rows ~250-280 of 720 (pfix's band; not mine, reported), the left house's walls and the yard still dark (section 1),
   the dark rectangle behind the tip box, the water bottom left blown out, grainy foliage.
@@ -869,7 +869,7 @@ table wanted to grow: 0 refused, so not shown on screen. The fix is the `fnv1a_f
   **Ended at world+162 s on the footprint cap** (14,860 > 14,848; exit 4) after the hash table's 160 -> 320 MiB doubling
   (above). Still view until world+40 s, the fade at world+69 s, HUD from world+105 s (s4_evidence OCR); the dumped
   presents ~27 s apart change heading (mean abs difference 81-94 of 255; the evidence script's 7 turn checks need denser
-  dumps). Kept: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/ten-final-handover-default-build.png` (present 2258,
+  dumps). Kept: `port/run/present/ten-final-handover-default-build.png` (present 2258,
   world+~160 s: the player on the deck, HUD $407/$2,480, Donnie's text, city, bridge and sea): wrong in it: dot-speckled
   surfaces, a dark block behind the head, the shirt's back shows a sawtooth of sky/water texture, the minimap black,
   the water a flat white-grey.
@@ -1018,7 +1018,7 @@ Render-target memory with both switches: 1,038-1,045 MiB (pfix-h2/-j) vs 1,011 M
 
 ### Milestone image
 
-`/Users/a/Desktop/Projects/GTA-VI/port/run/present/pfix-l0-presented-world-no-band.png` (pfix-l0 present 1985, plane 0
+`port/run/present/pfix-l0-presented-world-no-band.png` (pfix-l0 present 1985, plane 0
 = the game image under the UI plane, alias switches on, nothing skipped): exposed sky and clouds, the white left house
 textured, palms and flowers, the stilt house, **no band**. Wrong: the stilt house's siding and decks still black albedo,
 the water bottom left saturated blue/white with a sawtooth edge (water resolve, values huge), a dark rectangle behind
@@ -1070,7 +1070,7 @@ tool or probe; I = inferred. Machine idle wired 2.4-2.6 GiB at every start, load
 - 64 KiB chunks hold the pool's wiring to ~1.1-1.4 GiB instead of 1.9 GiB and machine wired at 8.7-9.1 GiB through
   world+60 s, against 9.3-9.6 GiB at world+10-20 s with 1 MiB in the same prebuild mode. **wired-g reached the title's
   hand-over to the player** (HUD $407 / $2,480, health/armour, the player on the stilt house's deck, city and sea
-  behind): `/Users/a/Desktop/Projects/GTA-VI/port/run/present/wired-g-first-pool-gameplay-frame.png` (present 2491,
+  behind): `port/run/present/wired-g-first-pool-gameplay-frame.png` (present 2491,
   ~world+90 s). No pool-on run had got there (play worker: every pool-on run ended on the stop at world+28-57 s). Wrong
   in it: surfaces speckled with dot patterns, the interior and the character dark; and 2 of 7 world presents of g, 2 of
   4 of i were black (see 1b).
@@ -1317,7 +1317,7 @@ luminance), `nonfinite.py`, `regen_msl.py`.
 
 ### Milestone image
 
-`/Users/a/Desktop/Projects/GTA-VI/port/run/present/expo-f-first-lit-presented.png` (expo-f present 1943, opaque
+`port/run/present/expo-f-first-lit-presented.png` (expo-f present 1943, opaque
 copy): tiled lighting on, sky with clouds exposed, backlit stilt houses, sunlit foliage and roof, the HUD tip. Wrong:
 near walls and decks dark (black albedo), grainy foliage edges, and in that run every other sampled present was black.
 
@@ -1413,7 +1413,7 @@ So the numbers are at world+15..+65 s, not at +60 only.
   (same defaults, no overlay, world+20..+65 s) 553-602 ms, 1.37-1.80 frames/s, and gp-d 557-585 ms, 1.69-1.80.
 - Look: world presents of gp-i have the same scene, over-exposure and glitches as gp-f, palms drawn (means 125-149 /
   135-164 / 169-183 RGB against gp-f's 127-149 / 141-154 / 165-173). No new artifact seen. Example (not a milestone, still
-  over-exposed with streaked geometry): `/Users/a/Desktop/Projects/GTA-VI/port/run/present/gp-i-world/world_present_001887.png`.
+  over-exposed with streaked geometry): `port/run/present/gp-i-world/world_present_001887.png`.
 - **Not default** (the default overlay list is in `shims/d3d12_metal_device.cpp`, not my file): device-shim owner /
   mcc worker, put these 6 rows in front (or fold them into `build/mcc-x86_64/overlay.tsv`); cache worker, these are 6 new
   pipeline keys for the tier (the foliage one compiles in ~12 s). Gp-g/h/i all ended on the wired stop at
@@ -1537,7 +1537,7 @@ log, a probe or a tool; I = inferred.
   target set (`f41`, the probe's choice). The same-binary A/B is mtex-off vs mtex-b (12.9% -> 38.8%, x3.0). With the
   1.5 ms pass budget (mtex-c/-d) the T#-made textures are made over the first world seconds instead of before frame 2,
   so frame 2 shows less (10.9 / 16.4%) and later frames more (mtex-d frame 42: 24.4%, the left house's siding, railings
-  and stairs textured: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/mtex-d-scene/scene_00042_gbuffer0.png`).
+  and stairs textured: `port/run/present/mtex-d-scene/scene_00042_gbuffer0.png`).
   Not measured: the same later frame with both off in the same position (mtex-off's later dumps also picked `f41`).
 - **Frame rate:** mtex-b 0.6-1.0 presented frames/s in the world (T#-made textures scored and made with no time limit
   on the submitting thread, census on) against 1.6-1.8 for mtex-off; with the 1.5 ms pass budget (mtex-c) 1.6-1.8.
@@ -1551,11 +1551,11 @@ log, a probe or a tool; I = inferred.
 
 ### Images
 
-- G-buffer albedo after: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/mtex-b-gbuffer-albedo.png` (mtex-b, frame 2,
+- G-buffer albedo after: `port/run/present/mtex-b-gbuffer-albedo.png` (mtex-b, frame 2,
   38.8% non-zero): the stilt house's deck, railings and stairs, the seawall, the dock, rocks, plants, the tin roof of the
   left house, the apartment block. **Wrong:** house walls (siding) and the big tree trunks are still black, so are the
   yard ground, the beach and the canal surface; the poles/masts at the top right are black. Before (same binary, both
-  off, same position): `/Users/a/Desktop/Projects/GTA-VI/port/run/present/mtex-off-gbuffer-albedo.png` (12.9%).
+  off, same position): `port/run/present/mtex-off-gbuffer-albedo.png` (12.9%).
 - No presented frame: the exposure fix had not landed (requests file, 08:25); mtex-c's world presents were black
   (post chain still compiling with `PCACHE=0`).
 
@@ -1773,16 +1773,16 @@ before and 9 after every run (13 runs).** M = printed by a log, a tool or a prob
 
 ### Milestone images (one each; the lit-frame worker reached all three earlier, 06:07-06:45)
 
-1. G-buffer with albedo: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/pdef-c-gbuffer-albedo.png` (pdef-c, upscaled
+1. G-buffer with albedo: `port/run/present/pdef-c-gbuffer-albedo.png` (pdef-c, upscaled
    frame 62, target 0: 21.9% of texels non-zero; frame 2: 17.3%, depth and target 1 79.9%; tpool-h 11.1 / 63.4%).
    Palms, a textured wooden dock with a lifebuoy, beach sand, a fence, an apartment block. Wrong: the stilt houses and
    most walls and roofs are black (no material texture), a sheet of stretched polygons crosses the top left, and a
    magenta line runs along a fence.
-2. Lit scene colour: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/pdef-b-lit-scene-colour.png` (pdef-b, upscaled
+2. Lit scene colour: `port/run/present/pdef-b-lit-scene-colour.png` (pdef-b, upscaled
    frame 152; the first non-zero colour was frame 32): sky, clouds, open water, a far coast in haze. Wrong: almost no
    geometry (that run's pool stopped making chunks), a blown-out sky. pdef-c frame 62 (`pdef-c-scene/scene_00062_colour.png`)
    has the lit houses but is over-exposed white (mean 210) with black shadow streaks.
-3. Presented window frame: `/Users/a/Desktop/Projects/GTA-VI/port/run/present/pdef-b-world-present.png` (pdef-b, present
+3. Presented window frame: `port/run/present/pdef-b-world-present.png` (pdef-b, present
    2101, 1920x1080): the HUD (health, armour, $407 / $2,480) over sky and the far coast. Wrong: the lower half is white,
    the clouds posterized, no near geometry.
 
@@ -1918,7 +1918,7 @@ polled), hidden window, imported save, **pipeline tier on** (the default), overl
   correction): the title pool had become the default in the shared xmem; with `GTA6RT_METAL_TITLE_POOL=0` wired peaks
   at 8.4-8.6 GiB.
 - Presented world frame from fcpu-a (pool off: no G-buffer geometry, so not a milestone of mine; the lit-frame worker
-  holds the three milestone PNGs): `/Users/a/Desktop/Projects/GTA-VI/port/run/present/fcpu-a/present_002101.png`,
+  holds the three milestone PNGs): `port/run/present/fcpu-a/present_002101.png`,
   world+~90 s: sky, clouds, sea and a flat coast under the HUD (money, minimap, a phone message), washed out to white
   like lit-c's frame; no buildings (the pool is off).
 
@@ -2060,17 +2060,17 @@ is what limits every world run to its first ~15 s now.
 
 ### Milestone images (one per milestone, the first reached)
 
-1. **G-buffer with albedo:** `/Users/a/Desktop/Projects/GTA-VI/port/run/present/lit-c-gbuffer-albedo.png` (lit-c,
+1. **G-buffer with albedo:** `port/run/present/lit-c-gbuffer-albedo.png` (lit-c,
    upscaled frame 6, target 0 `f29` R8G8B8A8_SRGB 1280x720): **18.2% of texels non-zero** (tpool-h: 11.1%). Textured:
    palms, bushes, the wooden dock, one wall's siding, a far apartment block, sand. **Wrong:** house walls, roofs,
    ground and water are still black (their textures are streamed in part and get no Metal texture within the budget,
    below); the sand has magenta blotches (one of the textures made from a title T#, layout not verified).
-2. **Lit scene colour:** `/Users/a/Desktop/Projects/GTA-VI/port/run/present/lit-a-first-lit-scene-colour.png` (lit-a,
+2. **Lit scene colour:** `port/run/present/lit-a-first-lit-scene-colour.png` (lit-a,
    upscaled frame 10, `f10` 1280x720): 91.8% non-zero: sky and clouds, the stilt houses, poles, decks, with cast
    shadows. **Wrong:** grossly over-exposed (channel means 500-1,000, max 65,300 = the fp16 limit; the probe's own tone
    map saturates), surfaces lit as near-white since most albedo is missing, a black rectangle top left (a tile block
    with no light). Same in lit-c frames 4-12 (94.8-95.9% non-zero, means 170-600).
-3. **Presented window frame of the world:** `/Users/a/Desktop/Projects/GTA-VI/port/run/present/lit-c-first-world-present.png`
+3. **Presented window frame of the world:** `port/run/present/lit-c-first-world-present.png`
    (lit-c present 1845, 1920x1080, after MetalFX, the title's post chain and the UI): the same lot through the whole
    chain, **washed out to white/pale blue** (the over-exposure above survives tone mapping); 100% of pixels non-black.
 
@@ -2208,7 +2208,7 @@ in /Library/Logs/DiagnosticReports 9 before and 9 after every run.** M = measure
 - **Geometry (M, A/B tpool-h vs tpool-off, scene dump of the 2nd upscaled world frame):** pool on: gbuffer1 63.4% of
   texels non-zero, gbuffer3 60.3%, depth 63.4% (0..0.0063, reversed Z), gbuffer0 (albedo) 11.1%, gbuffer2 6.7%;
   pool off: **every G-buffer target and depth 0%** in all three dumps (gbuffer4 the constant 0.502). Kept:
-  `/Users/a/Desktop/Projects/GTA-VI/port/run/present/tpool-h-scene/scene_00002_gbuffer1.png` (stilt houses, palms, a
+  `port/run/present/tpool-h-scene/scene_00002_gbuffer1.png` (stilt houses, palms, a
   dock: the same lot the meshlet-header worker's alias stopgap showed at 05:50, here through the pool). **What is wrong
   in it:** albedo is black on most surfaces (only vegetation, a dock, a far building are textured), scene colour is 0%
   in that frame (lighting/composite give nothing yet), gbuffer5 is 0, and the run ended on the footprint cap ~9 s into
@@ -2417,7 +2417,7 @@ before, 9 after every run.** Measured = printed by a log; inferred = reasoning.
   group), paired `PS_DeferredTextured_c5fd36bb` variants **754,296 pixel invocations** (round 9: 0).
 - Scene dump, upscaled frame 5 (world +~5 s): depth 66.6% non-zero, G-buffer normals (gbuffer1) 66.6%, gbuffer3
   66.6%, albedo (gbuffer0) 4.6%, gbuffer2 8.6%; frame 9 the same. **Kept:**
-  `/Users/a/Desktop/Projects/GTA-VI/port/run/present/mhdr-c-first-geometry-gbuffer1.png` (G-buffer target 1, the
+  `port/run/present/mhdr-c-first-geometry-gbuffer1.png` (G-buffer target 1, the
   normal/material target, 1280x720): a stilt house on a waterfront lot with decks, stairs, fences, power poles and
   low buildings behind it, all with correct depth (`mhdr-c-scene/scene_00005_depth.png`). What is wrong in it:
   albedo is almost all black (only distant props have colour: most material textures are still null or deferred,

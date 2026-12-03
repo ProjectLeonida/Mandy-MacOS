@@ -2165,7 +2165,11 @@ void Encoder::copy_plane(const PlaneCopy& k) {
     id<MTLComputePipelineState> kernel =
         convert ? d_->builtin_kernel(k.to_colour ? "gta6rt_depth_to_unorm16" : "gta6rt_unorm16_to_depth") : nil;
     id<MTLBuffer> buffer = q_->plane_scratch(colour_at + colour_slice * layers);
-    if (!buffer || (convert && !kernel)) return;
+    if (!buffer || (convert && !kernel)) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8) log("copy_plane dropped: %s", buffer ? "no unorm16 conversion kernel" : "no scratch buffer");
+        return;
+    }
     end_encoder();
     join_ = true;
     const auto depth_blit = [&] {

@@ -4,7 +4,7 @@ BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 mkdir -p "$2" || exit 1
 OUT=$(cd "$2" && pwd)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-G=${IOB_GAME:-/Users/a/Desktop/Projects/GTA-VI/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK}
+G=${IOB_GAME:-$(find "$ROOT/../../xbox" -mindepth 1 -maxdepth 1 -type d | head -n 1)}
 cd "$ROOT" || exit 1
 "$BIN" export shapes/rpf_levels.iobs --order runs --limit-mib 128 > "$OUT/req_levels.tsv"
 "$BIN" export shapes/rpf_core_bvh4.iobs --order seq --limit-mib 48 > "$OUT/req_bvh4.tsv"

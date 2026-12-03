@@ -8,6 +8,7 @@ word of a variant compared with the first one, time a group, driver memory aroun
         ship-nohash          ship with every bindless lookup answering 0 (attribution only: outputs differ)
         row:OVERLAY.tsv      that overlay's row for NAME (its .metal.gz)
         fork:F1,F2[;P1,P2]   the fork with flags F (translator-fork), mesh-speed passes P (default: sstruct's list)
+        lit:F1,F2[;P1,P2]    the fork with --lanes-in-thread (+ flags F), 64 threads a group (w64l.py)
 Results: WORK/ab.jsonl (one line per call).
 """
 import argparse
@@ -62,9 +63,6 @@ def no_hash(msl):
     return msl
 
 
-PAIR_PASSES = ["simd_votes", "round_counts_simd", "barrier_tg_only", "fp_inline", "hash_memo"]
-
-
 def capture_any(msl):
     """mspeed.capture, also for a variant whose mesh outputs stay staged in threadgroup arrays (lane pairs: a thread
     writes two vertices): thread t records element t of each staged array, the vertex and primitive t."""
@@ -105,22 +103,22 @@ def variant_msl(work, name, spec):
         if r.get("status") != "ok":
             raise RuntimeError("fork build %s: %s" % (r.get("status"), r.get("error", "")))
         return SS.msl_of(r), {"lib": r["metallib"], "passes": r.get("passes"), "control_flow": meta.get("control_flow")}
-    if spec.startswith("pair:"):
-        body = spec[5:]
+    if spec.startswith("lit:"):
+        import w64l
+        body = spec[4:]
         flags, _, passes = body.partition(";")
-        flags = ["--lane-pairs"] + [x for x in flags.split(",") if x]
-        passes = [x for x in passes.split(",") if x] or PAIR_PASSES
-        tag = hashlib.sha256((name + spec).encode()).hexdigest()[:10]
+        flags = [x for x in flags.split(",") if x]
+        out_mode = next((f.split("=", 1)[1] for f in flags if f.startswith("outputs=")), "auto")
+        flags = [f for f in flags if not f.startswith("outputs=")]
+        passes = [x for x in passes.split(",") if x] if passes else None
+        tag = hashlib.sha256((name + "lit" + ",".join(flags)).encode()).hexdigest()[:10]
         spv = os.path.join(work, "spv-" + tag)
-        meta = SS.translate(spv, [name], flags)[name] or {}
-        r = SS.build_lib(work, spv, name, passes)
-        if r.get("status") not in ("ok", "unchanged"):
-            raise RuntimeError("pair build %s: %s" % (r.get("status"), r.get("error", "")))
-        msl, why = W.privatize_pairs(W.simd_barrier_tg_only(SS.msl_of(r)))
-        if msl is None:
-            raise RuntimeError("pair privatize: " + why)
-        return msl, {"passes": r.get("passes") + ["private_mesh_outputs_pairs"], "control_flow": meta.get("control_flow"),
-                     "pairs": True}
+        meta = w64l.translate(spv, [name], flags)[name] or {}
+        r = w64l.build(work, spv, name, passes, outputs=out_mode)
+        if r.get("status") != "ok":
+            raise RuntimeError("lit build %s: %s" % (r.get("status"), r.get("error", "")))
+        return SS.msl_of(r), {"lib": r["metallib"], "passes": r.get("passes"), "control_flow": meta.get("control_flow"),
+                              "lit": True, "threads": (meta.get("local_size") or [64])[0]}
     raise ValueError("unknown variant " + spec)
 
 
@@ -137,7 +135,18 @@ def ab(work, name, variants, inputs, groups, reps, max_ms):
         res["info_" + key] = info
         res["cases_" + key] = len(re.findall(r"\n\s*case \d+u:", msl))
         safe, _ = mspeed.safe(msl)
-        cap, cinfo = (W.capture_pairs if info.get("pairs") else capture_any)(safe)
+        if info.get("lit"):
+            import w64l
+            import tmem
+            safe, ncap = tmem.loop_cap(safe)
+            res["loop_caps_" + key] = ncap
+            if "private_mesh_outputs_pairs" in info["passes"]:
+                cap, cinfo = W.capture_pairs(safe)
+            else:
+                cap, cinfo = w64l.capture_staged(safe)
+            threads[-1] = info["threads"]
+        else:
+            cap, cinfo = capture_any(safe)
         path = os.path.join(work, "%s.%s.cap.metal" % (tag, key))
         res["metal_s_" + key] = round(SS.compile_msl(cap, path), 1)
         built.append((key, path[: -len(".metal")] + ".metallib", cinfo, msl))

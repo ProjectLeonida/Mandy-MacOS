@@ -302,8 +302,7 @@ int cmd_model(const Args& a) {
     if (a.pos.empty()) return 2;
     Shape s;
     if (!shape_load(a.pos[0], s)) return 1;
-    const char* ge = std::getenv("IOB_GAME");
-    const std::string game = a.str("game", ge ? ge : "/Users/a/Desktop/Projects/GTA-VI/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK");
+    const std::string game = a.str("game", default_game_dir());
     std::vector<std::string> paths;
     for (const auto& f : s.files) paths.push_back(f[0] == '/' ? f : game + "/" + f);
     const std::string ord = a.str("order", "runs");

@@ -9,6 +9,8 @@ every library a world run loads, as one overlay placed first.
   rehash_world.py overlay WORK                         WORK/overlay.tsv (rows whose libraries changed) + WORK/report.json
   rehash_world.py manifest WORK                        WORK/prebuild.manifest.txt + WORK/catalog.tsv for prepare_shaders
   rehash_world.py coverage WORK PCACHE_MANIFEST ...    shaders those runs used that the rebuild does not cover
+  rehash_world.py probetest WORK [--keys N]            the CPU table (descriptor_table.h, fnv1a_fmix32) against every
+                                                       distinct lookup function of WORK's rebuilt MSL, run as Python
 
 The overlay and tier lists are the defaults manifest's (d3d12_metal/tools/default_overlays.txt, or GTA6RT_METAL_DEFAULTS);
 its fmix32-* lines are not read here.
@@ -138,7 +140,7 @@ def tier_names(sources=None):
     return names
 
 
-def plan(work, limit, sample, names_from=()):
+def plan(work, limit, sample, names_from=(), stamp=False):
     os.makedirs(work, exist_ok=True)
     sources = tier_manifests() + [os.path.abspath(p) for p in names_from]
     names = tier_names(sources)
@@ -174,7 +176,7 @@ def plan(work, limit, sample, names_from=()):
         order = order[:limit]
     p = {"names": len(names), "resolved": len(won), "unresolved": missing, "rows": won,
          "jobs": [jobs[l] for l in order], "created": time.time(), "sources": sources,
-         "overlays": DEFAULT_OVERLAYS, "defaults": DEFAULTS}
+         "overlays": DEFAULT_OVERLAYS, "defaults": DEFAULTS, "stamp": stamp}
     json.dump(p, open(os.path.join(work, "plan.json"), "w"))
     kinds = {}
     for j in p["jobs"]:
@@ -264,9 +266,8 @@ def one(job, work):
         if r["source"] in ("msl", "metal.gz"):
             text = open(stem + ".msl").read() if r["source"] == "msl" else gzip.open(stem + ".metal.gz", "rt").read()
             new, sites = R.hash_fmix32(text)
-            if sites:
-                new, stamp_sites = R.desc_stamp(new)
-                sites = stamp_sites
+            if sites and job.get("stamp"):
+                new, r["stamp_sites"] = R.desc_stamp(new)
             r["sites"] = sites
             if sites:
                 h = hashlib.sha256(new.encode()).hexdigest()
@@ -303,7 +304,7 @@ def one(job, work):
             if translator is None:
                 raise RuntimeError("the recorded options do not give the row's key back")
             opts["hash_kind"] = "fnv1a_fmix32"
-            opts["desc_stamp"] = True
+            opts["desc_stamp"] = bool(job.get("stamp"))
             cas = os.path.join(work, "cas")
             nr = R.compile_one(spv_path, meta["stage"], cas, translator, opts, tmp=tmp)
             if nr.get("status") != "ok":
@@ -330,10 +331,11 @@ def one(job, work):
 
 def build(work, jobs_n):
     p = json.load(open(os.path.join(work, "plan.json")))
+    stamp = bool(p.get("stamp"))
     t0 = time.monotonic()
     results = []
     with open(os.path.join(work, "build.jsonl"), "a") as log, ProcessPoolExecutor(jobs_n) as ex:
-        futs = [ex.submit(one, j, work) for j in p["jobs"]]
+        futs = [ex.submit(one, dict(j, stamp=stamp), work) for j in p["jobs"]]
         for i, f in enumerate(as_completed(futs), 1):
             r = f.result()
             results.append(r)
@@ -381,7 +383,7 @@ def overlay(work):
                 else:
                     f[c] = os.path.relpath(lib, store)
         if changed:
-            f[1] = hashlib.sha256(("fmix32:" + f[1]).encode()).hexdigest()
+            f[1] = hashlib.sha256((("fmix32+stamp:" if p.get("stamp") else "fmix32:") + f[1]).encode()).hexdigest()
             lines.append("\t".join(f) + "\n")
             changed_names.append(name)
     with open(os.path.join(work, "overlay.tsv"), "w") as o:
@@ -391,7 +393,8 @@ def overlay(work):
     rep = {"rows_changed": len(changed_names), "rows": len(p["rows"]), "libraries_done": len(done),
            "libraries_not_done": len(set(not_done)), "failed": [{k: r.get(k) for k in ("lib", "error")} for r in fails],
            "unresolved_names": p["unresolved"][:50], "unresolved": len(p["unresolved"]),
-           "sites": sum(r.get("sites", 0) for r in done.values()),
+           "stamp": bool(p.get("stamp")), "sites": sum(r.get("sites", 0) for r in done.values()),
+           "stamp_sites": sum(r.get("stamp_sites", 0) for r in done.values()),
            "libraries_with_sites": sum(1 for r in done.values() if r.get("sites"))}
     json.dump(rep, open(os.path.join(work, "report.json"), "w"), indent=1)
     print(json.dumps({k: v for k, v in rep.items() if k not in ("failed", "unresolved_names")}))
@@ -472,18 +475,235 @@ def coverage(work, manifests):
     return 1 if bad else 0
 
 
+PROBE_CPP = r"""
+#include "descriptor_table.h"
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+// argv: keys seed out. Inserts keys of three shapes (random T#s, S#s with an all-ones tail, T#s that differ only in a
+// high nibble of word 0), erases a tenth, then writes the GPU buffer and every key with the index lookup() gives.
+int main(int argc, char** argv) {
+    const int n = std::atoi(argv[1]);
+    std::mt19937 rng(std::atoi(argv[2]));
+    leonida::DescriptorTable t(16, leonida::DescriptorHashKind::fnv1a_fmix32);
+    std::vector<std::array<std::uint32_t, 8>> keys;
+    std::uint32_t base[8];
+    for (auto& w : base) w = rng();
+    for (int i = 0; i < n; ++i) {
+        std::array<std::uint32_t, 8> k;
+        for (auto& w : k) w = rng();
+        if (i % 3 == 1) k[4] = k[5] = k[6] = k[7] = 0xffffffffu;
+        if (i % 3 == 2) {
+            for (int j = 0; j < 8; ++j) k[j] = base[j];
+            k[0] = (base[0] & 0x0fffffffu) | (std::uint32_t(i % 16) << 28);
+            k[1] = base[1] + std::uint32_t(i / 16);
+        }
+        keys.push_back(k);
+        t.insert(k.data(), std::uint32_t(i + 1));
+    }
+    for (int i = 0; i < n; i += 10) t.erase(keys[i].data());
+    for (int i = 0; i < n / 4; ++i) {
+        std::array<std::uint32_t, 8> k;
+        for (auto& w : k) w = rng();
+        keys.push_back(k);
+    }
+    std::vector<std::uint8_t> buf(t.size_bytes());
+    t.write_to_buffer(buf.data());
+    FILE* f = std::fopen(argv[3], "wb");
+    const std::uint32_t nk = std::uint32_t(keys.size()), words = std::uint32_t(buf.size() / 4);
+    std::fwrite(&nk, 4, 1, f);
+    std::fwrite(&words, 4, 1, f);
+    for (const auto& k : keys) {
+        std::fwrite(k.data(), 4, 8, f);
+        const std::uint32_t idx = t.lookup(k.data());
+        std::fwrite(&idx, 4, 1, f);
+    }
+    std::fwrite(buf.data(), 1, buf.size(), f);
+    std::fclose(f);
+    return 0;
+}
+"""
+
+
+class U32(int):
+    """uint arithmetic of MSL: every result mod 2^32."""
+    def __new__(cls, v):
+        return int.__new__(cls, int(v) & 0xFFFFFFFF)
+
+    def _op(f):
+        return lambda a, b: U32(f(int(a), int(b)))
+    __add__ = __radd__ = _op(lambda a, b: a + b)
+    __sub__ = _op(lambda a, b: a - b)
+    __rsub__ = _op(lambda a, b: b - a)
+    __mul__ = __rmul__ = _op(lambda a, b: a * b)
+    __xor__ = __rxor__ = _op(lambda a, b: a ^ b)
+    __and__ = __rand__ = _op(lambda a, b: a & b)
+    __or__ = __ror__ = _op(lambda a, b: a | b)
+    __rshift__ = _op(lambda a, b: a >> (b & 31))
+    __lshift__ = _op(lambda a, b: a << (b & 31))
+    __floordiv__ = _op(lambda a, b: a // b)
+
+
+class MslTable:
+    def __init__(self, words):
+        self._m0 = words
+
+
+def msl_fmix32(h):
+    """shaderc_msl's spvDescriptorFmix32, line by line."""
+    h = U32(h)
+    h ^= h >> U32(16)
+    h *= U32(0x85EBCA6B)
+    h ^= h >> U32(13)
+    h *= U32(0xC2B2AE35)
+    h ^= h >> U32(16)
+    return h
+
+
+def msl_lookup_to_python(fn_text):
+    """One lookup function of the translated MSL (8 key words and the table in, the index out) as a Python function.
+    Handles exactly the statement forms spirv-cross writes for it; anything else raises (the shape changed)."""
+    lines = fn_text.strip("\n").split("\n")
+    m = re.match(r"uint (\w+)\(((?:uint \w+, ){8})(?:const )?device \w+& (\w+)\)$", lines[0])
+    if not m or lines[1] != "{" or lines[-1] != "}":
+        raise ValueError("not a lookup function: " + lines[0][:120])
+    args = re.findall(r"uint (\w+)", m.group(2)) + [m.group(3)]
+
+    def expr(e):
+        e = re.sub(r"\b(\d+)u\b", r"U32(\1)", e)
+        e = e.replace("&&", " and ").replace("||", " or ").replace("true", "True").replace("false", "False")
+        if re.search(r"[?:!]|\+\+|--|\bulong\b|\bint\b|/", e.replace("!=", "")):
+            raise ValueError("expression form not modelled: " + e[:120])
+        return e
+
+    out, depth, pending = ["def f(%s):" % ", ".join(args)], 1, None
+    for raw in lines[2:-1]:
+        t = raw.strip()
+        if t == "{":
+            if pending is None:
+                raise ValueError("a block with no head")
+            out.append("    " * depth + pending)
+            depth, pending = depth + 1, None
+            continue
+        if pending is not None:
+            raise ValueError("a head with no block: " + pending)
+        if t == "}":
+            depth -= 1
+            continue
+        if t == "for (;;)":
+            pending = "while True:"
+        elif t.startswith("if (") and t.endswith(")"):
+            pending = "if %s:" % expr(t[3:])
+        elif t == "else":
+            pending = "else:"
+        elif t in ("break;", "continue;"):
+            out.append("    " * depth + t[:-1])
+        elif re.match(r"(\w+)\+\+;$", t):
+            v = t[:-3]
+            out.append("    " * depth + "%s = %s + U32(1)" % (v, v))
+        elif re.match(r"return \w+;$", t):
+            out.append("    " * depth + t[:-1])
+        else:
+            a = re.match(r"(?:uint )?(\w+) = (.*);$", t)
+            if not a:
+                raise ValueError("statement form not modelled: " + t[:120])
+            out.append("    " * depth + "%s = U32(%s)" % (a.group(1), expr(a.group(2))))
+    if depth != 1:
+        raise ValueError("unbalanced blocks")
+    env = {"U32": U32, "spvDescriptorFmix32": msl_fmix32}
+    exec("\n".join(out), env)  # noqa: S102 - our own translation of a translator-written function
+    return env["f"]
+
+
+def lookup_functions(text):
+    """The text of every function that holds a wrapped FNV expression (each one is a lookup)."""
+    fns = []
+    for m in re.finditer(r"spvDescriptorFmix32\(\(", text):
+        head = text.rfind("\n{\n", 0, m.start())
+        start = text.rfind("\n", 0, head) + 1
+        end = text.find("\n}\n", m.start())
+        fns.append(text[start:end + 2])
+    return fns
+
+
+def probetest(work, keys_n):
+    import subprocess
+    import struct
+    import tempfile
+    shapes = {}
+    seen_libs = 0
+    for f in os.listdir(os.path.join(work, "done")):
+        r = json.load(open(os.path.join(work, "done", f)))
+        if not r.get("sites") or not r.get("new_lib"):
+            continue
+        stem = r["lib"][:-9]
+        if r["source"] == "metal.gz":
+            text, _ = R.hash_fmix32(gzip.open(stem + ".metal.gz", "rt").read())
+        elif r["source"] == "msl":
+            text = open(r["new_lib"][:-9] + ".msl").read()
+        else:
+            continue
+        seen_libs += 1
+        for fn in lookup_functions(text):
+            norm = re.sub(r"\b_\d+(_mspeed)?\b", "_", fn)
+            shapes.setdefault(norm, fn)
+    with tempfile.TemporaryDirectory() as tmp:
+        open(os.path.join(tmp, "t.cpp"), "w").write(PROBE_CPP)
+        subprocess.run(["clang++", "-std=c++20", "-O1", "-I" + os.path.join(PORT, "portable", "src"),
+                        os.path.join(tmp, "t.cpp"), "-o", os.path.join(tmp, "t")], check=True)
+        bad, total, control_missed = 0, 0, 0
+        for seed in (1, 2, 3):
+            out = os.path.join(tmp, "dump%d" % seed)
+            subprocess.run([os.path.join(tmp, "t"), str(keys_n), str(seed), out], check=True)
+            raw = open(out, "rb").read()
+            nk, nw = struct.unpack_from("<II", raw, 0)
+            rec = [struct.unpack_from("<9I", raw, 8 + 36 * i) for i in range(nk)]
+            words = [U32(w) for w in struct.unpack_from("<%dI" % nw, raw, 8 + 36 * nk)]
+            table = MslTable(words)
+            fns = [msl_lookup_to_python(fn) for fn in shapes.values()]
+            for r9 in rec:
+                key, want = [U32(w) for w in r9[:8]], r9[8]
+                h = U32(0x811C9DC5)
+                for w in key:
+                    h = (h ^ w) * U32(0x01000193)
+                h = msl_fmix32(h)
+                model = 0
+                for k in range(8):
+                    s = (h + U32(k)) & words[0]
+                    if words[1 + 10 * s:9 + 10 * s] == key:
+                        model = words[9 + 10 * s]
+                        break
+                got = {int(f(*key, table)) for f in fns}
+                total += 1
+                if got != {want} or model != want:
+                    bad += 1
+                if want:
+                    h = U32(0x811C9DC5)
+                    for w in key:
+                        h = (h ^ w) * U32(0x01000193)
+                    control_missed += all(words[1 + 10 * ((h + U32(k)) & words[0]):
+                                                9 + 10 * ((h + U32(k)) & words[0])] != key for k in range(8))
+            print("seed %d: %d keys (%d present), table %d slots; %d MSL lookup shapes from %d libraries"
+                  % (seed, nk, sum(1 for r9 in rec if r9[8]), words[0] + 1, len(shapes), seen_libs), flush=True)
+    print("probetest: %d of %d lookups differ from descriptor_table.h's lookup(); control: bare FNV-1a probes miss "
+          "%d present keys" % (bad, total, control_missed))
+    return 1 if bad or not shapes or not control_missed else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["plan", "count", "build", "overlay", "manifest", "coverage"])
+    ap.add_argument("cmd", choices=["plan", "count", "build", "overlay", "manifest", "coverage", "probetest"])
     ap.add_argument("work")
     ap.add_argument("extra", nargs="*")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--sample", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--names-from", action="append", default=[])
+    ap.add_argument("--keys", type=int, default=40000)
     a = ap.parse_args()
     if a.cmd == "plan":
-        plan(a.work, a.limit, a.sample, a.names_from)
+        plan(a.work, a.limit, a.sample, a.names_from, os.environ.get("REHASH_STAMP") == "1")
     elif a.cmd == "coverage":
         return coverage(a.work, a.extra)
     elif a.cmd == "build":
@@ -496,6 +716,8 @@ def main():
         manifest(a.work)
     elif a.cmd == "count":
         count(a.work)
+    elif a.cmd == "probetest":
+        return probetest(a.work, a.keys)
     return 0
 
 

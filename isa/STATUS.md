@@ -339,7 +339,7 @@ len+idx ≤ 64 at every site (`data/sites_raw.json`). None of the 16 packaged DL
 
 ## Guest DLL census (new, `tools/dll_census.py` → `data/dll_census.json`)
 
-This covers the 16 DLLs in `xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK/`. It is a linear sweep, so counts are upper bounds.
+This covers the 16 DLLs in `xbox/<package directory>/`. It is a linear sweep, so counts are upper bounds.
 - No SSE4a, no `vpsrlvq`/`vpsllvq`, no rd/wr fs/gs base instructions.
 - `gs:` is used only at 0x10 (only inside `__chkstk`), 0x30 and 0x58.
 - After `gs:[0x30]` they read only TEB+0x08 and +0x10.

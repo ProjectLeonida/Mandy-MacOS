@@ -859,6 +859,31 @@ void MetalQueue::wait(gpu::Fence* fence, std::uint64_t value, const PinFn& pin) 
     drain_pins(retired);
 }
 
+// Only writers whose Signal is already submitted: submitted work waits only on submitted Signals, so the consumer
+// cannot be held forever by what it now waits for, while a gate the pump keeps shut still has its cap.
+bool MetalQueue::relay_gate(gpu::Fence* gate, std::uint64_t value, const std::vector<ExtraWait>& writers) {
+    if (!gate || writers.empty()) return false;
+    for (const ExtraWait& w : writers)
+        if (!w.fence || context_.holds().pending(w.fence, w.value)) return false;
+    std::lock_guard state(state_mutex_);
+    const auto attach = [&](std::vector<gpu::Fence*>& fences, std::vector<std::uint64_t>& values,
+                            std::vector<std::shared_ptr<void>>& pins) {
+        for (std::size_t i = 0; i < fences.size(); ++i)
+            if (fences[i] == gate && values[i] == value) {
+                for (const ExtraWait& w : writers) {
+                    fences.push_back(w.fence);
+                    values.push_back(w.value);
+                    if (w.pin) pins.push_back(w.pin());
+                }
+                return true;
+            }
+        return false;
+    };
+    for (Deferred& op : held_)
+        if (op.kind != Deferred::Kind::marker && attach(op.waits, op.wait_values, op.wait_pins)) return true;
+    return attach(waits_, wait_values_, wait_pins_);
+}
+
 void MetalQueue::marker(DebugMarker::Kind kind, const char*) {
     (void)kind;
 }

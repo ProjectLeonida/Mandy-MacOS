@@ -4,6 +4,8 @@
 #include <gta6rt/loader.h>
 #include <gta6rt/winnt_image.h>
 
+#include <dirent.h>
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -97,6 +99,23 @@ gta6rt_status shim_resolver(void* user, const gta6rt_import_ref* ref, gta6rt_imp
     return GTA6RT_E_NOT_FOUND;
 }
 
+std::string package_dir(const std::string& root) {
+    if (const char* e = std::getenv("GTA6RT_PACKAGE")) {
+        if (*e) return e;
+    }
+    const std::string xbox = root + "/xbox";
+    std::string found;
+    if (DIR* d = opendir(xbox.c_str())) {
+        while (dirent* de = readdir(d)) {
+            if (de->d_name[0] == '.' || de->d_type != DT_DIR) continue;
+            found = xbox + "/" + de->d_name;
+            break;
+        }
+        closedir(d);
+    }
+    return found;
+}
+
 std::string root_dir() {
     const char* r = std::getenv("GTA6RT_PROJECT_ROOT");
     return r ? r : GTA6RT_LOADER_TEST_ROOT;
@@ -142,7 +161,7 @@ int exe_checks(gta6rt_image* exe, bool primary) {
 int main(int argc, char** argv) {
     bool use_os = false, os_probe = true;
     std::string exe_path = root_dir() + "/exe/game_scarlett_master.exe";
-    std::string pkg_dir = root_dir() + "/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK";
+    std::string pkg_dir = package_dir(root_dir());
     bool skip_force = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--os")) use_os = true, os_probe = false;

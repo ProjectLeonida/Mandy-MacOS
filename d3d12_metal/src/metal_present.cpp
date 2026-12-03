@@ -2,12 +2,14 @@
 
 #include "present_dump.h"
 #include "upscale.h"
+#include "../shims/value_wait_tally.h"
 
 #include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -145,6 +147,25 @@ struct MetalPresenter::Check {
         std::uint32_t band_row = 0;
         const double band = black ? 0.0 : band_score(px, slot.width, slot.height, slot.pitch, band_row);
         const bool banded = band >= 0.30;
+        char gates[320] = "";
+        if (auto& t = value_wait_tally::tally(); t.active.load(std::memory_order_relaxed)) {
+            const auto take = [](std::atomic<std::uint64_t>& v) {
+                return static_cast<unsigned long long>(v.exchange(0, std::memory_order_relaxed));
+            };
+            const unsigned long long met = take(t.met), relayed = take(t.relayed), held = take(t.held);
+            const unsigned long long held_ms = take(t.held_ms_max);
+            const unsigned long long capped = take(t.capped), none = take(t.open[0]), known = take(t.open[1]);
+            const unsigned long long flight = take(t.open[2]), direct = take(t.open_kind[0]);
+            const unsigned long long compute = take(t.open_kind[1]), copy = take(t.open_kind[2]);
+            const unsigned long long late = take(t.late), late_ms = take(t.late_ms_max);
+            std::snprintf(gates, sizeof gates,
+                          "; gates t=%.3f: met %llu, relayed %llu (held %llu, longest %llu ms), unmet %llu (in flight %llu, "
+                          "known %llu, none %llu; direct %llu, compute %llu, copy %llu; capped %llu), late values %llu "
+                          "(longest %llu ms)",
+                          std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          met, relayed, held, held_ms, none + known + flight, flight, known, none, direct, compute, copy,
+                          capped, late, late_ms);
+        }
         std::string file;
         {
             std::lock_guard lock(s.mutex);
@@ -165,14 +186,15 @@ struct MetalPresenter::Check {
             std::fprintf(stderr,
                          "[rt] d3d12-metal present check %llu (present %llu, upscaled %llu): %.1f%% lit, mean %.1f %.1f "
                          "%.1f%s; non-black run %llu (longest %llu), black %llu, dark %llu, missed %llu; band %.2f at "
-                         "row %u%s (%llu of %llu lit presents)\n",
+                         "row %u%s (%llu of %llu lit presents)%s\n",
                          static_cast<unsigned long long>(s.checked), static_cast<unsigned long long>(slot.present),
                          static_cast<unsigned long long>(slot.upscaled),
                          100.0 * share, m0, m1, m2, black ? " BLACK" : dark ? " dark" : "",
                          static_cast<unsigned long long>(s.run), static_cast<unsigned long long>(s.longest),
                          static_cast<unsigned long long>(s.black), static_cast<unsigned long long>(s.dark),
                          static_cast<unsigned long long>(s.missed), band, band_row, banded ? " BAND" : "",
-                         static_cast<unsigned long long>(s.banded), static_cast<unsigned long long>(s.lit_checked));
+                         static_cast<unsigned long long>(s.banded), static_cast<unsigned long long>(s.lit_checked),
+                         gates);
         }
         if (!file.empty()) {
             std::vector<std::uint8_t> rgba(std::size_t(n) * 4);

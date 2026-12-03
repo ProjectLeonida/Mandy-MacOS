@@ -20,8 +20,7 @@ namespace {
 std::string game_dir(const Args& a) {
     std::string g = a.str("game");
     if (g.empty()) {
-        const char* e = std::getenv("IOB_GAME");
-        g = e ? e : "/Users/a/Desktop/Projects/GTA-VI/xbox/GTA6.Xbox.v1.0.2.1-CYBERLEEK";
+        g = default_game_dir();
     }
     return g;
 }

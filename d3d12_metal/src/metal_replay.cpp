@@ -35,6 +35,10 @@ namespace leonida {
 // 2: planes; kinds are gpu::PlaneCopyKind) and the census of their transitions.
 int depth_uav_lookup(ResourceId depth, ResourceId planes[2], std::uint32_t kinds[2]);
 void depth_uav_note(unsigned event, std::uint64_t n);
+// One barrier of such a texture against its per-layer plane state (steps: Replay::DepthUavStep, the same numbers as
+// depth_uav::Step there). Bits 0-1: plane p is copied over layers [lo[p], hi[p]); bits 2-3: plane p exists.
+unsigned depth_uav_step(ResourceId depth, unsigned step, std::uint32_t first, std::uint32_t count, unsigned planes,
+                        std::uint64_t work, ResourceId ids[2], std::uint32_t kinds[2], std::uint32_t lo[2], std::uint32_t hi[2]);
 
 namespace {
 
@@ -278,39 +282,52 @@ private:
         for (std::uint32_t p = r.first_plane; p < 2 && p < r.first_plane + r.plane_count; ++p) s.planes |= 1u << p;
         return s;
     }
-    // The planes a UAV of a depth-stencil texture writes (depth_uav_lookup) hold its depth / stencil only while it is
-    // in UNORDERED_ACCESS: copied in at the transition into it (when its contents are defined) and out at the one out.
-    void depth_uav_copy(ResourceId id, const DepthSpan& span, bool in, bool defined, bool legacy) {
+    // A depth-stencil texture's UAV planes hold its depth / stencil while it is in UNORDERED_ACCESS. An entry copies
+    // the texture in unless nothing wrote it since the two were last the same; an exit copies the plane out unless no
+    // draw, dispatch or clear was recorded since the entry. Every other barrier that leaves a writable state only marks
+    // the texture changed.
+    enum DepthUavStep : unsigned { step_enter, step_enter_undefined, step_leave, step_leave_discard, step_written, step_changed = 8 };
+    void depth_uav_transition(ResourceId id, const DepthSpan& span, unsigned step, bool legacy) {
+        const unsigned kind = step & ~unsigned(step_changed);
+        const bool in = kind == step_enter || kind == step_enter_undefined, out = kind == step_leave || kind == step_leave_discard;
+        if (!in && !out && !(step & step_changed)) return;
+        const MetalBinding* d = binding(id, false);
+        if (!d || !d->depth_stencil) return;
         ResourceId planes[2] = {0, 0};
         std::uint32_t kinds[2] = {0, 0};
-        const int found = depth_uav_lookup(id, planes, kinds);
-        if (!found) return;
-        if (!span.planes || !span.count) return depth_uav_note(uav_no_span, 1);
-        depth_uav_note(in ? (legacy ? uav_in_legacy : uav_in_enhanced) : (legacy ? uav_out_legacy : uav_out_enhanced), 1);
-        if (found == 1) return depth_uav_note(in ? uav_off_in : uav_off_out, 1);
-        const MetalBinding* d = binding(id, !in);
+        if (in || out) {
+            const int found = depth_uav_lookup(id, planes, kinds);
+            if (!found) return;
+            if (!span.planes || !span.count) return depth_uav_note(uav_no_span, 1);
+            depth_uav_note(in ? (legacy ? uav_in_legacy : uav_in_enhanced) : (legacy ? uav_out_legacy : uav_out_enhanced), 1);
+            if (found == 1) return depth_uav_note(in ? uav_off_in : uav_off_out, 1);
+            if (kind == step_enter_undefined) depth_uav_note(uav_undefined_in, 1);
+        } else if (!span.planes || !span.count) {
+            return;
+        }
+        const auto& st = context_.stats();
+        const std::uint64_t work = st.dispatches.load(std::memory_order_relaxed) +
+                                   st.draws.load(std::memory_order_relaxed) + st.clears.load(std::memory_order_relaxed);
+        std::uint32_t lo[2] = {0, 0}, hi[2] = {0, 0};
+        const unsigned r = depth_uav_step(id, step, span.first, span.count, span.planes, work, planes, kinds, lo, hi);
+        if (r & 3) d = binding(id, !in);
         for (unsigned p = 0; p < 2; ++p) {
-            if (!(span.planes & (1u << p)) || !planes[p]) continue;
+            if (!(r & (4u << p))) continue;
             const MetalBinding* plane = binding(planes[p], in);
+            if (!(r & (1u << p))) continue;
             if (!plane || !plane->texture) {
                 depth_uav_note(uav_no_plane, 1);
-                continue;
-            }
-            if (in && !defined) {
-                depth_uav_note(uav_undefined_in, 1);
                 continue;
             }
             if (!d || !d->texture) {
                 depth_uav_note(uav_no_depth, 1);
                 continue;
             }
-            const std::uint32_t layers = std::max(1u, d->array_layers);
-            if (span.first >= layers) continue;
             gpu::PlaneCopy k;
             k.depth = d->texture;
             k.colour = plane->texture;
-            k.first_layer = span.first;
-            k.layer_count = std::min(span.count, layers - span.first);
+            k.first_layer = lo[p];
+            k.layer_count = hi[p] - lo[p];
             k.kind = gpu::PlaneCopyKind(kinds[p]);
             k.to_colour = in;
             out_.copy_plane(k);
@@ -329,6 +346,25 @@ private:
         return layout == l::direct_queue_common || layout == l::compute_queue_common ||
                (layout == l::common && (access & d3d12_access::unordered_access));
     }
+    static bool read_only_layout(std::uint32_t layout) {
+        namespace l = d3d12_layout;
+        switch (layout) {
+        case l::generic_read: case l::depth_stencil_read: case l::shader_resource: case l::copy_source:
+        case l::resolve_source: case l::shading_rate_source: case l::direct_queue_generic_read:
+        case l::direct_queue_shader_resource: case l::direct_queue_copy_source: case l::compute_queue_generic_read:
+        case l::compute_queue_shader_resource: case l::compute_queue_copy_source:
+            return true;
+        default:
+            return false;
+        }
+    }
+    static bool read_only_state(std::uint32_t state) {
+        namespace s = d3d12_state;
+        constexpr std::uint32_t reads = s::vertex_and_constant_buffer | s::index_buffer | s::depth_read |
+                                        s::non_pixel_shader_resource | s::pixel_shader_resource | s::indirect_argument |
+                                        s::copy_source | s::resolve_source | s::shading_rate_source;
+        return state != s::common && !(state & ~reads);
+    }
 
     void record(const TransitionBarrier& c) {
         namespace s = d3d12_state;
@@ -342,7 +378,10 @@ private:
             trace_depth_uav(t);
         }
         const bool was = c.before & s::unordered_access, now = c.after & s::unordered_access;
-        if (now && !was) depth_uav_copy(c.resource, depth_span(c.resource, c.subresource), true, true, true);
+        const unsigned changed = read_only_state(c.before) ? 0u : unsigned(step_changed);
+        if (now && !was) depth_uav_transition(c.resource, depth_span(c.resource, c.subresource), step_enter | changed, true);
+        else if (!now && !was && changed)
+            depth_uav_transition(c.resource, depth_span(c.resource, c.subresource), step_written | changed, true);
         gpu::Barrier b;
         b.type = gpu::BarrierType::transition;
         b.resource = resource(c.resource);
@@ -350,7 +389,7 @@ private:
         b.after = c.after;
         out_.barrier({&b, 1});
         context_.stats().barriers.fetch_add(1, std::memory_order_relaxed);
-        if (was && !now) depth_uav_copy(c.resource, depth_span(c.resource, c.subresource), false, true, true);
+        if (was && !now) depth_uav_transition(c.resource, depth_span(c.resource, c.subresource), step_leave, true);
     }
     void record(const UavBarrier& c) {
         gpu::Barrier b;
@@ -393,10 +432,11 @@ private:
     void record(const TextureBarrier& c) {
         namespace l = d3d12_layout;
         trace_depth_uav(c);
-        // A discarded range has no source contents to preserve, including when the transition leaves UAV. Queue-common
-        // layouts can hold UAV writes too, so their access mask takes part in the plane-ownership transition.
-        const bool defined = !(c.flags & texture_barrier_discard) && c.layout_before != l::undefined;
-        const bool was = defined && (uav_layout(c.layout_before) || common_uav_layout(c.layout_before, c.access_before));
+        // Queue-common layouts can hold UAV writes too, so their access mask takes part in the plane ownership. A
+        // discard or an UNDEFINED layout on either side means no contents to keep.
+        const bool discard = c.flags & texture_barrier_discard;
+        const bool defined = !discard && c.layout_before != l::undefined;
+        const bool was = uav_layout(c.layout_before) || common_uav_layout(c.layout_before, c.access_before);
         const bool now = uav_layout(c.layout_after) || common_uav_layout(c.layout_after, c.access_after);
         if ((common_uav_layout(c.layout_before, c.access_before) || common_uav_layout(c.layout_after, c.access_after)) &&
             c.resource) {
@@ -404,11 +444,18 @@ private:
             std::uint32_t kinds[2];
             if (depth_uav_lookup(c.resource, planes, kinds)) depth_uav_note(uav_common_access, 1);
         }
-        if (now && !was) depth_uav_copy(c.resource, depth_span(c.resource, c.range), true, defined, false);
-        if (c.flags & texture_barrier_discard)
+        const unsigned changed = defined && read_only_layout(c.layout_before) ? 0u : unsigned(step_changed);
+        const DepthSpan span = depth_span(c.resource, c.range);
+        if (now && (!was || !defined))
+            depth_uav_transition(c.resource, span, (defined ? step_enter : step_enter_undefined) | changed, false);
+        else if (!now && !was && changed)
+            depth_uav_transition(c.resource, span, step_written | changed, false);
+        if (discard)
             if (const MetalBinding* b = binding(c.resource, false); b && b->texture) out_.discard(b->texture);
         enhanced(c.access_before, c.access_after, c.resource);
-        if (was && !now) depth_uav_copy(c.resource, depth_span(c.resource, c.range), false, true, false);
+        if (was && !now)
+            depth_uav_transition(c.resource, span,
+                                 defined && c.layout_after != l::undefined ? step_leave : step_leave_discard, false);
     }
 
     void record(const ClearRenderTarget& c) {
@@ -1197,11 +1244,14 @@ private:
         std::lock_guard lock(m);
         ++dispatches, ++since_dispatches;
         for (int j = 0; j < 6; ++j) total[j] += counts[j], since[j] += counts[j];
+        const auto now = std::chrono::steady_clock::now();
         if (shown < 600) {
             ++shown;
-            std::fprintf(stderr, "[rt] d3d12-metal: stale probe %s:%s\n", name, detail.empty() ? " no title copy" : detail.c_str());
+            const char* q = queue_ == gpu::QueueType::compute ? "compute" : queue_ == gpu::QueueType::copy ? "copy" : "direct";
+            std::fprintf(stderr, "[rt] d3d12-metal: stale probe %s (%s queue, encoded t=%.3f):%s\n", name, q,
+                         std::chrono::duration<double>(now.time_since_epoch()).count(),
+                         detail.empty() ? " no title copy" : detail.c_str());
         }
-        const auto now = std::chrono::steady_clock::now();
         if (now - last < std::chrono::seconds(5)) return;
         last = now;
         std::fprintf(stderr, "[rt] d3d12-metal: stale probe tally (%s): last 5 s %llu dispatches: fresh %llu, stale %llu, "
