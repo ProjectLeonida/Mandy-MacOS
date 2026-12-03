@@ -7566,6 +7566,14 @@ double park_s() {
     }();
     return s;
 }
+// GTA6RT_METAL_DEPTH_UAV_COPY_ALWAYS=1 (bisection): every defined entry and every kept exit copies.
+bool copy_always() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_DEPTH_UAV_COPY_ALWAYS");
+        return v && *v == '1';
+    }();
+    return on;
+}
 // The replay's steps (metal_replay.cpp depth_uav_transition): into UAV with defined or undefined contents, out of it
 // kept or discarded, a texture write outside UAV. step_changed: the contents changed before this barrier.
 enum Step : unsigned { step_enter, step_enter_undefined, step_leave, step_leave_discard, step_written, step_changed = 8 };
@@ -8935,7 +8943,7 @@ unsigned Resource::uav_step(unsigned step, std::uint32_t first, std::uint32_t co
             if (changed) s.synced[p][l] = 0;
             bool copy = false;
             if (step == u::step_enter) {
-                copy = !s.synced[p][l];
+                copy = !s.synced[p][l] || u::copy_always();
                 if (!copy) u::skipped_in.fetch_add(1, std::memory_order_relaxed);
                 s.synced[p][l] = 1;
                 s.since[p][l] = work;
@@ -8943,7 +8951,7 @@ unsigned Resource::uav_step(unsigned step, std::uint32_t first, std::uint32_t co
                 s.synced[p][l] = 0;
                 s.since[p][l] = work;
             } else if (step == u::step_leave) {
-                copy = live && s.since[p][l] != work;
+                copy = live && (s.since[p][l] != work || u::copy_always());
                 if (live && !copy) u::skipped_out.fetch_add(1, std::memory_order_relaxed);
                 if (copy) s.synced[p][l] = 1;
             } else if (step == u::step_leave_discard) {
@@ -11871,7 +11879,11 @@ public:
             };
             const std::string root = env("GTA6RT_SOURCE_ROOT", GTA6RT_D3D12_METAL_PORT_ROOT);
             config.manifest = env("GTA6RT_METAL_SHADER_MANIFEST", (root + "/build/shaderc_msl/runs/main/manifest.tsv").c_str());
-            config.spirv_root = env("GTA6RT_METAL_SPIRV", (root + "/../spike/s2-make-game/work/shaders/spirv").c_str());
+            {
+                const std::string built = root + "/build/corpus/work/shaders/spirv";
+                const std::string scratch = root + "/../spike/s2-make-game/work/shaders/spirv";
+                config.spirv_root = env("GTA6RT_METAL_SPIRV", (::access(built.c_str(), R_OK) == 0 ? built : scratch).c_str());
+            }
             // GTA6RT_METAL_SPIRV_FALLBACK: where a shader the store's corpus lacks is built from (default the layer's
             // LEONIDA_SHADERS corpus: FSR4's programs 03 and 18 are only there); "off": nowhere.
             config.spirv_fallback = env("GTA6RT_METAL_SPIRV_FALLBACK", env("LEONIDA_SHADERS", "").c_str());

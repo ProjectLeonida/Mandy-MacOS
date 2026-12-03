@@ -4,6 +4,7 @@ over the store manifest, as a world run loads it.
 
   wired2_rlist.py --base RLIST.tsv --out OUT.tsv [--overlays a.tsv:b.tsv:...] [--kinds ps,ms,vs] [--only NAME,...]
 
+The default overlay list is the defaults manifest's (d3d12_metal/tools/default_overlays.txt).
 RLIST.tsv is a tmem_render.py list (its vertex functions and formats are kept); only the libraries change. A name no
 manifest lists keeps its row. One line on stderr says how many rows each manifest won.
 """
@@ -12,11 +13,12 @@ import os
 import re
 import sys
 
-PORT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import port_defaults as PD  # noqa: E402
+
 MAIN = os.path.join(PORT, "build", "shaderc_msl", "runs", "main", "manifest.tsv")
-DEFAULT = ["build/mspeed-x86_64/overlay.tsv", "build/expo-x86_64/rectvs/manifest.tsv", "build/gpass-x86_64/mop/overlay.tsv",
-           "build/tmem-x86_64/overlay.tsv", "build/mcc-x86_64/overlay.tsv", "build/d3d12_metal-msl-overrides/manifest.tsv",
-           "build/uintps-x86_64/overlay.tsv"]
 
 
 def dec(t):
@@ -59,7 +61,7 @@ def main():
     ap.add_argument("--kinds", default="ps,ms,vs")
     ap.add_argument("--only", default="")
     a = ap.parse_args()
-    ovs = [os.path.join(PORT, o) for o in DEFAULT] if not a.overlays else a.overlays.split(":")
+    ovs = PD.overlays() if not a.overlays else a.overlays.split(":")
     won = resolve(ovs + [MAIN])
     kinds = set(a.kinds.split(","))
     only = set(a.only.split(",")) if a.only else None

@@ -46,7 +46,7 @@
 //   a gate whose time is up stays shut while one of its unmet waits has a known writer (a list write in flight that
 //   meets it, or a list write landed at its address before) and opens when memory compares true, as the console's
 //   queue would. A gate held that long past its timeout opens at the cap with a loud line, and its addresses lose the
-//   known writer until a list write lands there again.
+//   known writer until a list write lands there again (for good after two caps).
 // - Every gate that opens with its waits unmet is classified (writer in flight, writer known but not submitted, no
 //   writer) by queue kind, the producer's write landing after such a release is timed, and the counts go to the 10 s
 //   summary and to leonida::value_wait_tally (the present check prints them per world frame).
@@ -571,6 +571,7 @@ private:
     static constexpr std::size_t kMaxReleased = 256;
     static constexpr std::size_t kMaxWritten = 16384;  // addresses a list write landed at (the known writers)
     static constexpr unsigned kWriterCapMs = 3000;
+    static constexpr unsigned kCapsPerAddress = 2;
     enum class Writer : std::uint8_t { none, known, in_flight };
     struct WriterCounters {
         std::atomic<std::uint64_t> held{0}, held_met{0}, held_capped{0}, held_ms_max{0}, relayed{0};
@@ -830,13 +831,20 @@ private:
         return written_.count(wait.address) ? Writer::known : Writer::none;
     }
 
+    // An address whose waits hit the cap kCapsPerAddress times gets the upstream timeouts for good: a wait its writer
+    // never meets (an equality the title skips past, say) must not cost a cap every frame. Called with mutex_ held.
+    bool never_hold(std::uint64_t address) const {
+        const auto it = caps_.find(address);
+        return it != caps_.end() && it->second >= kCapsPerAddress;
+    }
+
     // GTA6RT_METAL_WAIT_WRITER, for a gate whose time is up: true (keep it shut) while one of its unmet waits has a
     // known writer and the gate has stood less than the cap; `capped` when the cap is what opens it. Called with
     // mutex_ held.
     bool keep_for_writer(Gate& gate, Clock::time_point now, bool& capped) {
         bool writer = false;
         for (const Wait& wait : gate.waits)
-            if (!met_now(wait) && writer_of(wait) != Writer::none) {
+            if (!met_now(wait) && writer_of(wait) != Writer::none && !never_hold(wait.address)) {
                 writer = true;
                 break;
             }
@@ -945,7 +953,13 @@ private:
                                  static_cast<unsigned long long>(shown ? shown->reference : 0),
                                  static_cast<unsigned long long>(memory), writers[int(writer)],
                                  static_cast<unsigned long long>(n));
-                for (const Wait& wait : gate.waits) written_.erase(wait.address);
+                for (const Wait& wait : gate.waits) {
+                    written_.erase(wait.address);
+                    if (++caps_[wait.address] == kCapsPerAddress)
+                        std::fprintf(stderr, "[rt] d3d12_xs: WAIT CAP: the wait for 0x%llx hit the cap %u times; it is "
+                                             "never held for its writer again\n",
+                                     static_cast<unsigned long long>(wait.address), kCapsPerAddress);
+                }
             }
         }
         if (!log_left_) return;
@@ -1318,6 +1332,7 @@ private:
     unsigned log_left_ = 0;            // GTA6RT_METAL_WAIT_LOG
     std::unordered_map<std::uint64_t, std::uint64_t> written_;  // address -> the last list write landed there
     std::deque<Released> released_;
+    std::unordered_map<std::uint64_t, unsigned> caps_;  // address -> caps hit (never_hold)
 };
 
 // What a console list set since its last Reset, so the next part of a list cut at a wait starts with it: a D3D12

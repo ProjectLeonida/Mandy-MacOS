@@ -94,6 +94,16 @@ fi
 if [ "$gpu" = metal ]; then
     [ -f "$source_root/build/shaderc_msl/runs/main/manifest.tsv" ] || fail "no shader store at $source_root/build/shaderc_msl: run tools/setup.sh"
     [ -d "$source_root/build/pc7/arch-world" ] || warn "no pipeline tier ($source_root/build/pc7/arch-world): the world stays dark while its pipelines compile, a minute or more"
+    defaults_file="${GTA6RT_METAL_DEFAULTS:-$source_root/d3d12_metal/tools/default_overlays.txt}"
+    if [ -f "$defaults_file" ] && [ -z "${GTA6RT_METAL_SHADER_OVERLAY:-}" ]; then
+        ov_total=0; ov_missing=0
+        while read -r kw ovp _; do
+            [ "$kw" = overlay ] || continue
+            case "$ovp" in /*) ;; *) ovp="$source_root/$ovp" ;; esac
+            ov_total=$((ov_total + 1)); [ -f "$ovp" ] || ov_missing=$((ov_missing + 1))
+        done <"$defaults_file"
+        [ "$ov_missing" -eq 0 ] || warn "$ov_missing of $ov_total default shader overlays ($defaults_file) are missing and skipped (slower, more memory); tools/setup.sh --lists builds them"
+    fi
 else
     [ -n "${GTA6RT_VK_DRIVER:-}" ] || fail "--vulkan needs GTA6RT_VK_DRIVER (an x86_64 MoltenVK libMoltenVK.dylib)"
     [ -n "${LEONIDA_SHADERS:-}" ] || warn "LEONIDA_SHADERS is not set: every pipeline with a shader fails on the Vulkan path"
@@ -104,6 +114,7 @@ setenv() { export "$1=$2"; set_env+=("$1"); }
 setenv GTA6RT_SOURCE_ROOT "$source_root"
 setenv GTA6RT_AUDIO "${GTA6RT_AUDIO:-on}"
 setenv LEONIDA_SAVE_DIR "$run_dir/saves"
+[ -z "$SPIRV_CFG" ] && [ -d "$source_root/build/corpus/work/shaders/spirv" ] && SPIRV_CFG="$source_root/build/corpus/work/shaders/spirv"
 [ -n "$SPIRV_CFG" ] && [ -z "${GTA6RT_METAL_SPIRV:-}" ] && setenv GTA6RT_METAL_SPIRV "$SPIRV_CFG"
 [ -n "$HISTORY_CFG" ] && [ -f "$HISTORY_CFG" ] && [ -z "${LEONIDA_DSTORAGE_HISTORY:-}" ] && setenv LEONIDA_DSTORAGE_HISTORY "$HISTORY_CFG"
 cmd=("$bin" --exe "$exe" --package "$package" --run-dir "$run_dir" --trace=0 --hud "${GTA6RT_HUD:-min}" --memory-report 30 "${pass[@]}")

@@ -8,7 +8,11 @@ word of a variant compared with the first one, time a group, driver memory aroun
         ship-nohash          ship with every bindless lookup answering 0 (attribution only: outputs differ)
         row:OVERLAY.tsv      that overlay's row for NAME (its .metal.gz)
         fork:F1,F2[;P1,P2]   the fork with flags F (translator-fork), mesh-speed passes P (default: sstruct's list)
-        lit:F1,F2[;P1,P2]    the fork with --lanes-in-thread (+ flags F), 64 threads a group (w64l.py)
+        lit:F1,F2[;P1,P2]    the fork with --lanes-in-thread (+ flags F; outputs=staged|private), threads from the
+                             translation (64, or 128 with --lanes-keep-threads) (w64l.py)
+        lit-nohash:...       the same with every bindless lookup answering 0 (attribution only)
+        lit-oneload:...      the same with every lookup one table load at a slot from the key (attribution only)
+        litrow:OVERLAY.tsv   a lanes-in-thread overlay's row for NAME (the exact row MSL)
 Results: WORK/ab.jsonl (one line per call).
 """
 import argparse
@@ -37,6 +41,15 @@ import wrounds  # noqa: E402,F401  (capture fallback for shaders with no local g
 SS.TREE = os.path.join(SS.PORT, "build", "r15-wave64-x86_64")
 SS.PROBE = os.path.join(SS.TREE, "probe", "gta6rt_w64p_probe")
 SS.MY_INPUTS = os.path.join(SS.TREE, "inputs")
+
+
+def never_pairs():
+    """Shader/input pairs no probe may run (a GPU lockup on record), from the tree's never_pairs.tsv (NAME TAB INPUT);
+    kept out of this file (shader names are game data). A missing list refuses every job."""
+    path = os.path.join(SS.TREE, "never_pairs.tsv")
+    if not os.path.exists(path):
+        raise RuntimeError("no %s: refusing to probe without the lockup list" % path)
+    return {tuple(l.rstrip("\n").split("\t")[:2]) for l in open(path) if l.strip() and not l.startswith("#")}
 
 
 def row_msl(overlay, name):
@@ -81,6 +94,23 @@ def capture_any(msl):
     return out[:bs] + body + out[be:], info
 
 
+def one_load(msl):
+    """Every bindless lookup becomes one table load at a slot taken from all eight key words (the descriptor loads stay
+    live; what a lookup costs when the index is one dependent load); attribution only (wrong answers wherever the table
+    is not empty)."""
+    f = mspeed.functions(msl)
+    hs = [nm for nm, (s, lp, rp, bs, be) in f.items() if "2166136261u" in msl[bs:be] and nm != "main0"]
+    if len(hs) != 1:
+        raise ValueError("%d hash functions" % len(hs))
+    h = hs[0]
+    wrapper = h[: -len("_mspeed")] if h.endswith("_mspeed") else h
+    s, lp, rp, bs, be = mspeed.functions(msl)[wrapper]
+    params = msl[lp + 1:rp - 1]
+    ws = re.findall(r"uint (_\d+)", params)[:8]
+    table = re.search(r"const device \w+& (\w+)", params).group(1)
+    return msl[:bs] + "{\n    return %s._m0[((%s) & 1023u) * 10u + 9u];\n}" % (table, " ^ ".join(ws)) + msl[be:]
+
+
 def variant_msl(work, name, spec):
     if spec in ("ship", "ship-nomemo", "ship-nohash"):
         passes = [p for p in MO.DEFAULT_PASSES if not (spec == "ship-nomemo" and p == "hash_memo")]
@@ -91,6 +121,14 @@ def variant_msl(work, name, spec):
         return (no_hash(msl) if spec == "ship-nohash" else msl), {"lib": r["metallib"], "passes": r.get("passes")}
     if spec.startswith("row:"):
         return row_msl(spec[4:], name), {"row": spec[4:]}
+    if spec.startswith("litrow:"):
+        msl = row_msl(spec[7:], name)
+        passes = next(l.split("\t")[8].split(",") for l in open(spec[7:]) if l.split("\t", 1)[0] == name)
+        m = re.search(r"constant uint3 gl_WorkGroupSize \[\[maybe_unused\]\] = uint3\((\d+)u?, (\d+)u?, (\d+)u?\);", msl)
+        if not m:
+            raise RuntimeError("litrow: no workgroup size in the row's MSL")
+        return msl, {"row": spec[7:], "lit": True, "passes": passes,
+                     "threads": int(m.group(1)) * int(m.group(2)) * int(m.group(3))}
     if spec.startswith("fork:"):
         body = spec[5:]
         flags, _, passes = body.partition(";")
@@ -103,9 +141,10 @@ def variant_msl(work, name, spec):
         if r.get("status") != "ok":
             raise RuntimeError("fork build %s: %s" % (r.get("status"), r.get("error", "")))
         return SS.msl_of(r), {"lib": r["metallib"], "passes": r.get("passes"), "control_flow": meta.get("control_flow")}
-    if spec.startswith("lit:"):
+    if spec.startswith(("lit:", "lit-nohash:", "lit-oneload:")):
         import w64l
-        body = spec[4:]
+        nohash = spec.split(":", 1)[0]
+        body = spec.split(":", 1)[1]
         flags, _, passes = body.partition(";")
         flags = [x for x in flags.split(",") if x]
         out_mode = next((f.split("=", 1)[1] for f in flags if f.startswith("outputs=")), "auto")
@@ -117,8 +156,11 @@ def variant_msl(work, name, spec):
         r = w64l.build(work, spv, name, passes, outputs=out_mode)
         if r.get("status") != "ok":
             raise RuntimeError("lit build %s: %s" % (r.get("status"), r.get("error", "")))
-        return SS.msl_of(r), {"lib": r["metallib"], "passes": r.get("passes"), "control_flow": meta.get("control_flow"),
-                              "lit": True, "threads": (meta.get("local_size") or [64])[0]}
+        msl = SS.msl_of(r)
+        msl = {"lit": lambda m: m, "lit-nohash": no_hash, "lit-oneload": one_load}[nohash](msl)
+        return msl, {"lib": r["metallib"], "passes": r.get("passes"),
+                                                   "control_flow": meta.get("control_flow"), "lit": True,
+                                                   "threads": (meta.get("local_size") or [64])[0]}
     raise ValueError("unknown variant " + spec)
 
 
@@ -161,8 +203,8 @@ def ab(work, name, variants, inputs, groups, reps, max_ms):
     libs = [warm] + [b[1] for b in built] + [late]
     res["inputs"] = {}
     for inp in inputs:
-        if inp == "fol_a" and "TerrainNormalTint" in name:
-            res["inputs"][inp] = {"skipped": "terrain on fol_a locked the GPU (17:29-17:35)"}
+        if (name, inp) in never_pairs():
+            res["inputs"][inp] = {"skipped": "shader/input pair that locked the GPU (never_pairs.tsv)"}
             continue
         prefix = os.path.join(work, "%s.%s" % (tag, inp))
         job = SS.mesh_job(built[0][3], libs, inp, groups, reps, prefix, rec)

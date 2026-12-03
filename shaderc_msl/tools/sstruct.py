@@ -31,7 +31,6 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = os.path.abspath(os.path.join(HERE, "..", ".."))
-ROOT = os.path.dirname(PORT)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(PORT, "d3d12_metal", "tools"))
 import mesh_tg_pack as P  # noqa: E402
@@ -39,14 +38,15 @@ import mspeed  # noqa: E402
 import mspeed_cmp  # noqa: E402
 import mspeed_overlay as MO  # noqa: E402
 import mspeed_passes as MP  # noqa: E402
+import port_defaults as PD  # noqa: E402
 import sstruct_passes as SP  # noqa: E402
 
 MP.PASSES["chain_segments_all"] = SP.chain_segments_all
 FORK_PASSES = ["chain_segments_all" if p == "chain_segments" else p for p in MO.DEFAULT_PASSES]
 
 FORK = os.path.join(PORT, "shaders_vk", "translator-fork", "tools", "rdna2spirv.py")
-DISASM = os.path.join(ROOT, "spike", "s2-make-game", "work", "shaders", "dxbc", "disasm")
-CORPUS = P.SPIRV
+DISASM = os.path.join(PD.shader_work(), "dxbc", "disasm")
+CORPUS = P.SPIRV = PD.spirv_dir()
 BASE_FLAGS = ["--wave64-emulate", "--f16-interp-fallback"]
 TREE = os.path.join(PORT, "build", "sstruct-x86_64")
 PROBE = os.path.join(TREE, "probe", "gta6rt_sstruct_probe")
@@ -56,7 +56,7 @@ MY_INPUTS = os.path.join(TREE, "inputs")
 PY = "/opt/homebrew/bin/python3.14"
 
 
-PARTS = {"": DISASM, "library": os.path.join(ROOT, "spike", "s2-make-game", "work", "shaders", "library", "disasm")}
+PARTS = {"": DISASM, "library": os.path.join(PD.shader_work(), "library", "disasm")}
 
 
 def translate(out, names, flags):

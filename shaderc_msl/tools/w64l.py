@@ -2,13 +2,14 @@
 """Lanes-in-thread mesh rows (translator fork --lanes-in-thread): two console lanes a thread, one SIMD group a wave.
 
   w64l.py spv OUTDIR NAME...                 fork translation (--lanes-in-thread) of NAMEs into OUTDIR
-  w64l.py lib WORK SPVDIR NAME [--passes a,b] [--keep-threads]
+  w64l.py lib WORK SPVDIR NAME [--passes a,b] [--outputs auto|staged|private]
                                              store recipe -> MSL, two-slot private outputs, passes, metallib
   w64l.py overlay OUT --names-file F [--passes ...] [--keep-threads]
                                              overlay rows (mspeed layout) of every NAME that builds
 
---keep-threads: the program also runs with the console's thread count (the layer dispatches the catalog's 128
-threads a mesh group): threads past the half hold no lanes and only meet at the final barrier.
+--keep-threads (overlay): translate with --lanes-keep-threads, so the program also runs with the console's thread count
+(the layer dispatches the catalog's 128 threads a mesh group): threads past the half hold no lanes and only meet the
+others at the barrier before the mesh outputs.
 """
 import argparse
 import gzip
@@ -36,17 +37,6 @@ FLAGS = ["--lanes-in-thread"]
 
 def translate(out, names, flags=()):
     return SS.translate(out, names, FLAGS + list(flags))
-
-
-def keep_threads(msl):
-    """Threads past the half (the layer may launch the console's 128) hold no lanes: they skip the program body and
-    meet the others at the barrier before the mesh outputs, then write nothing."""
-    s, lp, rp, bs, be = mspeed.functions(msl)["main0"]
-    body = msl[bs:be]
-    m = re.search(r"\n(\s*)threadgroup_barrier\(mem_flags::mem_threadgroup\);\n", body)
-    if body.count("threadgroup_barrier(") != 1 or not m:
-        raise ValueError("keep_threads: %d barriers in main0" % body.count("threadgroup_barrier("))
-    raise ValueError("keep_threads: not implemented")
 
 
 def capture_staged(msl):
@@ -91,6 +81,8 @@ def copy_loops_as_slots(msl):
     slot, so the loops are put in that form first (each thread then copies exactly its two lanes)."""
     for v, n in (("spvVI", "x"), ("spvPI", "y")):
         a = "    for (uint %s = gl_LocalInvocationIndex; %s < spvMeshSizes.%s; %s += spvThreadCount)\n" % (v, v, n, v)
+        if msl.count(a) == 0 and msl.count("    const uint %s = gl_LocalInvocationIndex;\n" % v) == 1:
+            continue
         if msl.count(a) != 1:
             raise ValueError("copy loop of %s" % v)
         msl = msl.replace(a, "    const uint %s = gl_LocalInvocationIndex;\n    if (gl_LocalInvocationIndex < spvMeshSizes.%s)\n"
@@ -98,7 +90,7 @@ def copy_loops_as_slots(msl):
     return msl
 
 
-def build(work, spv_dir, name, passes=None, keep=False, outputs="auto"):
+def build(work, spv_dir, name, passes=None, outputs="auto"):
     passes = PASSES if passes is None else passes
     head, rows = P.manifest_rows()
     row = rows[name]
@@ -125,9 +117,6 @@ def build(work, spv_dir, name, passes=None, keep=False, outputs="auto"):
     elif tg is None or P.over(tg, P.mesh_bytes(msl)):
         r.update(status="over_limits", tg_bytes=tg)
         return r
-    if keep:
-        msl = keep_threads(msl)
-        names.append("keep_threads")
     out, info = MP.apply(msl, passes)
     names += [p for p in passes if p in info and any(v for k, v in info[p].items() if k != "why" and isinstance(v, int))]
     key = hashlib.sha256((VERSION + "\n" + ",".join(passes) + "\n" + out).encode()).hexdigest()
@@ -146,6 +135,38 @@ def build(work, spv_dir, name, passes=None, keep=False, outputs="auto"):
     return r
 
 
+def overlay(out, names, passes, keep, outputs):
+    """Rows (mspeed overlay layout) of every NAME whose lanes-in-thread build succeeds; results in OUT/w64l.jsonl."""
+    os.makedirs(out, exist_ok=True)
+    spv = os.path.join(out, "spv")
+    meta = translate(spv, names, ["--lanes-keep-threads"] if keep else [])
+    head, rows = P.manifest_rows()
+    res = []
+    for n in names:
+        if not meta.get(n):
+            res.append({"name": n, "status": "translate_fail"})
+            continue
+        try:
+            r = build(out, spv, n, passes, outputs)
+        except Exception as e:  # noqa: BLE001 - one shader's failure is recorded, the others still build
+            r = {"name": n, "status": "error", "error": str(e)[:300]}
+        r["threads"] = (meta[n].get("local_size") or [0])[0]
+        res.append(r)
+        print(json.dumps({k: v for k, v in r.items() if k != "metallib"}), flush=True)
+    with open(os.path.join(out, "w64l.jsonl"), "w") as f:
+        for r in res:
+            f.write(json.dumps(r) + "\n")
+    rel_root = os.path.relpath(P.STORE_ROOT, out)
+    ok = [r for r in res if r["status"] == "ok"]
+    with open(os.path.join(out, "overlay.tsv.part"), "w") as f:
+        for h in head:
+            f.write(re.sub(r"root=\S+", "root=" + rel_root, h) if "root=" in h else h)
+        for r in ok:
+            f.write("\t".join(MO.overlay_row(rows[r["name"]], r)) + "\n")
+    os.replace(os.path.join(out, "overlay.tsv.part"), os.path.join(out, "overlay.tsv"))
+    print("# %d of %d rows -> %s" % (len(ok), len(names), os.path.join(out, "overlay.tsv")), file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd")
@@ -160,7 +181,11 @@ def main():
         print(json.dumps({k: (v or {}).get("control_flow") for k, v in translate(a.args[0], a.args[1:]).items()}))
     elif a.cmd == "lib":
         work, spv_dir, name = a.args
-        print(json.dumps(build(work, spv_dir, name, passes, a.keep_threads, a.outputs), indent=1))
+        print(json.dumps(build(work, spv_dir, name, passes, a.outputs), indent=1))
+    elif a.cmd == "overlay":
+        out = os.path.abspath(a.args[0])
+        names = [l.strip() for l in open(a.names_file) if l.strip()] if a.names_file else a.args[1:]
+        overlay(out, names, passes, a.keep_threads, a.outputs)
     else:
         ap.error("unknown command")
 

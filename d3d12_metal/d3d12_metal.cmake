@@ -22,7 +22,8 @@ set(_overlay_pairs
   "${D3D12VK_DIR}/shims/dxgi_com.h|${D3D12MTL_DIR}/shims/dxgi_com.h"
   "${D3D12VK_DIR}/shims/d3d12_pipeline_compile.h|${D3D12MTL_DIR}/src/metal_pipeline_compile.h"
   "${D3D12VK_DIR}/src/vulkan_present.h|${D3D12MTL_DIR}/src/metal_present_planes.h"
-  "${D3D12VK_DIR}/src/vulkan_backend.h|${D3D12MTL_DIR}/src/metal_context.h")
+  "${D3D12VK_DIR}/src/vulkan_backend.h|${D3D12MTL_DIR}/src/metal_context.h"
+  "${D3D12VK_DIR}/shims/d3d12_xs_list_values.h|${D3D12MTL_DIR}/shims/d3d12_xs_list_values.h")
 set(_roots "")
 foreach(_pair IN LISTS _overlay_pairs)
   string(REPLACE "|" ";" _p "${_pair}")

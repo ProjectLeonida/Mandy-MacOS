@@ -5,15 +5,18 @@
 # and skipped next time, and the tools behind the long stages resume where they stopped.
 #   --package DIR   the game's Xbox Series package folder (read only; never copied)
 #   --exe FILE      the game's executable (read only)
-#   --data DIR      put the large outputs (about 32 GiB) on DIR: build/ moves to DIR/build and becomes a link
+#   --data DIR      put the large outputs (about 36 GiB) on DIR: build/ moves to DIR/build and becomes a link
 #   --lists DIR     recipe lists (tools/setup/export_lists.sh): the shaders each overlay rebuilds and the world
-#                   pipeline list. Without them the overlays that need names and the pipeline tier are skipped.
-#                   The overlays, tiers and the fmix32 rebuild are the ones d3d12_metal/tools/default_overlays.txt
-#                   names (the list the game reads at start); the last stage checks that each one exists.
+#                   pipeline list. Optional: without them the overlays that need names, the pipeline tiers and the
+#                   fmix32 rebuild are skipped, and the game starts with the overlays that exist (slower; the world
+#                   stays dark for a minute or more while its pipelines compile). The overlays and tiers are the
+#                   ones d3d12_metal/tools/default_overlays.txt names (the list the game reads at start); with
+#                   --lists the last stage fails when one is missing, without it it only lists them.
 #   --tier-from DIR build the pipeline tier from a run's archive directory (its pcache-manifest.txt) instead
 #   --jobs N        compile jobs, 1-3 (default 3)
 #   --only A,B      run only these stages, even if done; --from A: A and every later stage
 #   --redo          run the selected stages even if done
+#   --no-optional   skip the stages no default overlay depends on (ov-a64, ov-ednk, ov-edni, rehash)
 #   --dry-run       print each stage, its state, its measured time and disk cost here, and its commands
 #   --sample N      every stage on N shaders (plus one from each list) into this checkout's build/, to prove the
 #                   commands; refuses when build/ holds outputs it did not make (use a fresh clone)
@@ -26,7 +29,11 @@ T="$port/shaders_vk/translator/tools"
 S="$port/shaderc_msl/tools"
 D="$port/d3d12_metal/tools"
 
-STAGES="preflight binaries corpus bcpack store-pairs store-fit store-batch store-routes ov-mspeed ov-rectvs ov-mop ov-tmem ov-mcc ov-overrides ov-uintps ov-psni ov-csov ov-sstruct ov-a64 ov-ednk ov-edni catalog tier rehash defaults-check config"
+STAGES="preflight binaries corpus bcpack store-pairs store-fit store-batch store-routes ov-mspeed ov-rectvs ov-mop ov-tmem ov-mcc ov-overrides ov-uintps ov-psni ov-csov ov-sstruct ov-a64 ov-ednk ov-edni catalog tier tier-csov tier-psni tier-sstruct rehash defaults-check config"
+
+# no default overlay or tier reads their outputs: a64 and ednk are rows waiting to become default (edni is their code-size
+# rebuild), rehash runs only when the defaults manifest has an fmix32-overlay line
+OPTIONAL="ov-a64 ov-ednk ov-edni rehash"
 
 # stage|time measured or inferred on the M4 Pro 24 GB this was written on|disk|basis
 COSTS='preflight|under 1 s|0|M
@@ -52,13 +59,16 @@ ov-ednk|5-10 min at 2 jobs|60 MiB|M disk, I time
 ov-edni|1-3 min at 3 jobs (163 job-seconds)|50 MiB|M
 catalog|seconds|70 MiB|M
 tier|1.5-3 h cold at 3 jobs (2,121 world pipelines took 70 min)|3.1 GiB|M part, I total
+tier-csov|about 30 min at 3 jobs (299 pipelines took 30.6 min)|0.9 GiB|M
+tier-psni|10-15 min at 3 jobs (1,668 pipelines; 9.3 min with 877 already built)|0.6 GiB|M part, I total
+tier-sstruct|2-5 min at 3 jobs (75 pipelines)|0.05 GiB|I
 rehash|about 1 h 40 min at 3 jobs (libraries 49 min + pipelines 52 min, estimated from a measured sample)|3-5 GiB|M sample, I total
 defaults-check|under 1 s|0|M
 config|under 1 s|0|M'
 
-usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-64}"; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-64}"; }
 
-package=""; exe=""; data=""; lists=""; tier_from=""; jobs=3; only=""; from=""; redo=0; dry=0; sample=0
+package=""; exe=""; data=""; lists=""; tier_from=""; jobs=3; only=""; from=""; redo=0; dry=0; sample=0; no_optional=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --package) package="$2"; shift ;;
@@ -71,6 +81,7 @@ while [ $# -gt 0 ]; do
         --from) from="$2"; shift ;;
         --redo) redo=1 ;;
         --dry-run) dry=1 ;;
+        --no-optional) no_optional=1 ;;
         --sample) sample="$2"; shift ;;
         --stages) echo "$STAGES" | tr ' ' '\n'; exit 0 ;;
         -h|--help) usage 0 ;;
@@ -100,8 +111,6 @@ spirv="$work/shaders/spirv"
 store="$port/build/shaderc_msl"
 bin="$port/build/metal-play-x86_64/bin/gta6rt"
 prep="$port/build/setup-cache-x86_64/prepare_shaders"
-OVERLAYS="mspeed-x86_64 expo-x86_64 gpass-x86_64 tmem-x86_64 mcc-x86_64 d3d12_metal-msl-overrides uintps-x86_64"
-LINKED="shaderc_msl $OVERLAYS wired2-x86_64 sstruct-x86_64 speckle-x86_64 stencil-x86_64 edni-x86_64 rehash-fmix32 pc7 setup-tgpack"
 defaults="$port/d3d12_metal/tools/default_overlays.txt"
 
 find_py() {
@@ -135,16 +144,32 @@ run() {
 }
 note() { [ "$dry" = 1 ] && echo "    # $*" || echo "  $*"; }
 list() { [ -n "$lists" ] && [ -s "$lists/$1" ] && echo "$lists/$1"; }
+manifest_raw() { awk -v k="$1" '$1 == k && NF == 2 {print $2}' "$defaults"; }
+absolute() { case "$1" in /*) echo "$1" ;; *) echo "$port/$1" ;; esac; }
+manifest_paths() { manifest_raw "$1" | while read -r o; do absolute "$o"; done; }
+manifest_pick() { local o; o="$(manifest_raw "$1" | grep -F -- "$2" | head -1)"; [ -n "$o" ] && absolute "$o"; }
+build_dirs() {
+    local k o
+    for k in overlay tier fmix32-overlay fmix32-tier; do
+        manifest_raw "$k" | while read -r o; do case "$o" in build/*) o="${o#build/}"; echo "${o%%/*}" ;; esac; done
+    done | sort -u | tr '\n' ' '
+}
+LINKED="shaderc_msl speckle-x86_64 stencil-x86_64 edni-x86_64 pc7 setup-tgpack $(build_dirs)"
 cost() { echo "$COSTS" | awk -F'|' -v s="$1" '$1 == s {print "time " $2 "; disk " $3 " (" $4 ")"}'; }
 free_gib() { df -k "$1" | awk 'NR == 2 {print int($4 / 1048576)}'; }
 
 link_out() { :; }
+
+link_corpus() {
+    [ -e "$port/build/corpus" ] || [ -L "$port/build/corpus" ] || ln -s "$corpus" "$port/build/corpus" || die "could not link $port/build/corpus to $corpus"
+}
 
 place_build() {
     [ "$data" = "$port/build" ] && return 0
     local real="$data/build"
     if [ -L "$port/build" ]; then
         [ "$(readlink "$port/build")" = "$real" ] || die "$port/build links to $(readlink "$port/build"), not $real"
+        link_corpus
         return 0
     fi
     mkdir -p "$data"
@@ -156,6 +181,7 @@ place_build() {
         mkdir -p "$real"
     fi
     ln -s "$real" "$port/build" || die "could not link $port/build to $real"
+    link_corpus
 }
 
 sample_names() { echo "$state/sample.names"; }
@@ -193,12 +219,12 @@ st_preflight() {
     chk "the game executable ($exe)" '[ -n "$exe" ] && [ -f "$exe" ]'
     chk "shaderc_msl/tools/soft_f64.metal (needed by the store build; gitignored in older checkouts)" '[ -f "$S/soft_f64.metal" ]'
     local fg; fg=$(free_gib "$data")
-    say "  free on $(df -k "$data" | awk 'NR == 2 {print $NF}'): $fg GiB (setup writes about 32 GiB; keep some free besides)"
+    say "  free on $(df -k "$data" | awk 'NR == 2 {print $NF}'): $fg GiB (setup writes about 36 GiB; keep some free besides)"
     [ "$fg" -lt 40 ] && { say "  MISSING disk: under 40 GiB free"; bad=1; }
     if [ -n "$lists" ]; then
         say "  lists: $lists ($(ls "$lists"/*.names 2>/dev/null | wc -l | tr -d ' ') name lists$([ -f "$lists/world-tier.txt" ] && echo ', world tier list'))"
     else
-        say "  lists: none (overlays that need names and the pipeline tier will be skipped; README.md, Setup)"
+        say "  lists: none (optional: the overlays that need names, the pipeline tiers and the fmix32 rebuild are skipped; the game then starts with the overlays that exist, slower, and the world stays dark for a minute or more; README.md, Setup)"
     fi
     [ "$dry" = 1 ] && return 0
     [ "$bad" = 0 ] || die "preflight failed (above)"
@@ -489,12 +515,6 @@ st_ov_uintps() {
     fi
 }
 
-manifest_paths() {
-    awk -v k="$1" '$1 == k && NF == 2 {print $2}' "$defaults" | while read -r o; do
-        case "$o" in /*) echo "$o" ;; *) echo "$port/$o" ;; esac
-    done
-}
-
 overlay_files() {
     local o
     manifest_paths overlay | tail -r | while read -r o; do
@@ -502,16 +522,14 @@ overlay_files() {
     done
 }
 
-# The overlays the stages before ov-psni build: what the code-size and fork overlays are resolved through (the
-# workspace built them that way), as a defaults manifest of their own.
+# The manifest's overlays except the ones built by the stages that resolve through the others (ov-psni, ov-csov,
+# ov-sstruct): what those stages resolve their shaders through (the workspace built them that way), as a defaults
+# manifest of their own.
 base_defaults() {
     local f="$state/base-overlays.txt" o
     [ "$dry" = 1 ] && { echo "$f"; return 0; }
     : >"$f"
-    for o in mspeed-x86_64/overlay.tsv expo-x86_64/rectvs/manifest.tsv gpass-x86_64/mop/overlay.tsv tmem-x86_64/overlay.tsv \
-             mcc-x86_64/overlay.tsv d3d12_metal-msl-overrides/manifest.tsv uintps-x86_64/overlay.tsv; do
-        echo "overlay build/$o" >>"$f"
-    done
+    manifest_raw overlay | grep -v -e psni -e csov -e sstruct | while read -r o; do echo "overlay $o"; done >>"$f"
     echo "$f"
 }
 
@@ -620,7 +638,7 @@ st_tier() {
     elif [ -n "$(list world-tier.txt)" ]; then
         src="$lists/world-tier.txt"
     else
-        skip "no world-tier.txt in --lists and no --tier-from: the first runs compile the world's pipelines while they play (dark world for a minute or more); afterwards: tools/setup.sh --only tier --tier-from <run dir>/metal-archive"
+        skip "no world-tier.txt in --lists and no --tier-from: the first runs compile the world's pipelines while they play (dark world for a minute or more); afterwards: tools/setup.sh --from tier --tier-from <run dir>/metal-archive"
         return 0
     fi
     local a="$port/build/pc7/arch-world" m="$src"
@@ -639,8 +657,30 @@ EOF
     fi
     run "$prep" --manifest "$m" --catalog "$port/build/pc7/catalog-setup.tsv" --archive-dir "$a" --jobs "$jobs" --title-jobs 1
     run cp "$m" "$a/pcache-tier.txt"
-    note "the catalog has every overlay of the defaults manifest, so this tier holds the pipelines its other tier lines add in a workspace"
+    note "the catalog has every overlay of the defaults manifest, so this tier already holds the pipelines the overlay tiers after it (tier-csov, tier-psni, tier-sstruct) list again"
 }
+
+tier_of() {
+    local key="$1" ov a src="$port/build/pc7/arch-world/pcache-tier.txt" w="$state/tier-$1"
+    ov="$(manifest_pick overlay "$key")"; a="$(manifest_pick tier "$key")"
+    [ -n "$ov" ] && [ -n "$a" ] || { skip "the defaults manifest names no $key overlay and tier"; return 0; }
+    [ "$dry" = 1 ] || [ -f "$ov" ] || { skip "no $ov (stage ov-$key)"; return 0; }
+    [ "$dry" = 1 ] || [ -f "$src" ] || { skip "no world tier (stage tier) to take the pipelines from"; return 0; }
+    run mkdir -p "$w"
+    run "$py" -I "$S/wired2_rebuild.py" prebuild "$ov" --out "$w/prebuild.manifest.txt" --sources "$src"
+    if [ "$dry" = 0 ] && ! grep -qv '^#' "$w/prebuild.manifest.txt"; then
+        skip "no pipeline of the world tier uses a shader of $ov"
+        return 0
+    fi
+    run mkdir -p "$a"
+    run "$prep" --manifest "$w/prebuild.manifest.txt" --catalog "$port/build/pc7/catalog-setup.tsv" --archive-dir "$a" --jobs "$jobs" --title-jobs 1
+    run cp "$w/prebuild.manifest.txt" "$a/pcache-tier.txt"
+    note "the pipelines of the world tier that use a $key shader, built with the catalog of every overlay (stage catalog)"
+}
+
+st_tier_csov() { tier_of csov; }
+st_tier_psni() { tier_of psni; }
+st_tier_sstruct() { tier_of sstruct; }
 
 st_rehash() {
     local o
@@ -653,7 +693,15 @@ st_rehash() {
 }
 
 st_defaults_check() {
-    run "$py" -I "$S/overlay_names.py" check "$defaults"
+    if [ "$dry" = 1 ]; then
+        run "$py" -I "$S/overlay_names.py" check "$defaults"
+        note "with --lists a missing overlay or the first tier fails this stage; without, it only lists them"
+        return 0
+    fi
+    echo "  + $(q "$py" -I "$S/overlay_names.py" check "$defaults")" >>"$state/setup.log"
+    if nice -n "$nicelvl" "$py" -I "$S/overlay_names.py" check "$defaults"; then return 0; fi
+    [ -n "$lists" ] || { note "no --lists: the MISSING paths above are skipped by the game (a slower, playable configuration; --lists builds them)"; return 0; }
+    die "a default overlay or the first tier is missing (above); stage ov-* or tier did not produce it"
 }
 
 st_config() {
@@ -682,8 +730,11 @@ outputs_kib() {
     du -sk "$data/" 2>/dev/null | awk '{print $1 + 0}'
 }
 
+is_optional() { case " $OPTIONAL " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
 selected() {
     local s="$1"
+    [ "$no_optional" = 1 ] && [ -z "$only" ] && is_optional "$s" && return 1
     if [ -n "$only" ]; then case ",$only," in *",$s,"*) return 0 ;; *) return 1 ;; esac; fi
     if [ -n "$from" ]; then
         local hit=0 x
@@ -704,7 +755,7 @@ if [ "$dry" = 1 ]; then
     say "setup.sh --dry-run: $port"
     say "  package $package; executable $exe"
     say "  data $data$([ "$data" != "$port/build" ] && echo " (build/ moves to $data/build and becomes a link)"); lists ${lists:-none}; jobs $jobs$([ "$sample" -gt 0 ] && echo "; sample $sample")"
-    say "  measured on an M4 Pro, 24 GB, macOS 27.0.1 (M = measured, I = inferred); total about 10-12 h and 32 GiB"
+    say "  measured on an M4 Pro, 24 GB, macOS 27.0.1 (M = measured, I = inferred); total about 16 h and 36 GiB (with every list; rehash, when the manifest has an fmix32 line, adds about 1.7 h and 3-5 GiB)"
 fi
 for s in $STAGES; do
     selected "$s" || continue
@@ -712,7 +763,7 @@ for s in $STAGES; do
     if [ "$dry" = 1 ]; then
         st="todo"; [ -f "$state/done/$s" ] && st="done $(cat "$state/done/$s")"
         say ""
-        say "[$s] $st; $(cost "$s")"
+        say "[$s] $st$(is_optional "$s" && echo " (optional)"); $(cost "$s")"
         "$fn"
         continue
     fi

@@ -2,7 +2,12 @@
 #   shims/d3d12_metal_device.cpp  overlays, when GTA6RT_METAL_SHADER_OVERLAY is unset (the first listed wins a shader)
 #   cache/src/pcache.cpp          tiers, when GTA6RT_METAL_ARCHIVE_TIERS is unset
 #   src/metal_bindless.cpp        the descriptor hash, when GTA6RT_METAL_TABLE_HASH is unset (fmix32 lines below)
-#   d3d12_metal/tools/rehash_world.py, tools/setup.sh (setup builds every path named here)
+#   d3d12_metal/tools/rehash_world.py, shaderc_msl/tools/port_defaults.py (speckle_msl.py, wired2_rlist.py), tools/setup.sh
+# tools/setup.sh builds the paths named here from its --lists (overlays: stages ov-*, the first tier: stage tier, the
+# other tiers: stages tier-csov, tier-psni, tier-sstruct, the fmix32 lines: stage rehash); without --lists the ones that
+# need names are skipped, and the game starts with the paths that exist. setup.sh tells the sstruct, psni and csov
+# overlays by those words in their path (they are resolved through the other overlay lines, and their tiers are named
+# the same way): no other overlay or tier path may contain them.
 # GTA6RT_METAL_DEFAULTS=<file> reads another list ("off": no default overlays or tiers).
 # Lines: "overlay PATH" | "tier DIR" | "fmix32-overlay PATH" | "fmix32-tier DIR"; PATH relative to the port root; a
 # path that does not exist is skipped. fmix32-*: every library of the overlays above rebuilt with fnv1a_fmix32 lookups

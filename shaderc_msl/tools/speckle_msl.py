@@ -34,15 +34,14 @@ import mesh_tg_pack as P  # noqa: E402
 import msl_instrument as MI  # noqa: E402
 import mspeed  # noqa: E402
 import mspeed_passes as MP  # noqa: E402
+import port_defaults as PD  # noqa: E402
 import shaderc_msl as R  # noqa: E402
 
 VERSION = "speckle 1"
-WORK = os.path.join(ROOT, "spike", "s2-make-game", "work", "shaders")
+WORK = PD.shader_work()
+P.SPIRV = PD.spirv_dir()
 FSSM = os.path.join(WORK, "dxbc", "fssm")
 TIER = os.path.join(PORT, "build", "pc7", "arch-world", "pcache-tier.txt")
-DEFAULT_OVERLAYS = ["mspeed-x86_64/overlay.tsv", "expo-x86_64/rectvs/manifest.tsv", "gpass-x86_64/mop/overlay.tsv",
-                    "tmem-x86_64/overlay.tsv", "mcc-x86_64/overlay.tsv", "d3d12_metal-msl-overrides/manifest.tsv",
-                    "uintps-x86_64/overlay.tsv"]
 MARK = {"1554098974u": "atomic_max", "1554098973u": "atomic_min"}
 MARK2 = "1688666460u"
 DB_DEPTH_BEFORE_SHADER = 1 << 12
@@ -51,6 +50,8 @@ DB_Z_EXPORT = 1
 
 def db_shader_control(name):
     p = os.path.join(FSSM, name + ".fssm")
+    if not os.path.isdir(FSSM):
+        raise SystemExit("no FSSM folder %s (the corpus: GTA6RT_SHADER_WORK)" % FSSM)
     if not os.path.exists(p):
         return None
     d = open(p, "rb").read()
@@ -66,8 +67,9 @@ def effective_rows(names):
     """The row the title loads for each name today: the first default overlay that lists it, else the store's."""
     head, store = P.manifest_rows()
     out = {}
-    for rel in DEFAULT_OVERLAYS:
-        for line in open(os.path.join(PORT, "build", rel)):
+    for path in PD.overlays(existing=True):
+        rel = os.path.relpath(path, PORT)
+        for line in open(path):
             if line.startswith("#"):
                 continue
             f = line.rstrip("\n").split("\t")

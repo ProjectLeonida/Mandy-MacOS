@@ -99,7 +99,17 @@ MetalShaders::Library MetalShaders::load_locked(const std::string& path, std::st
         path.size() > 9 && path.compare(path.size() - 9, 9, ".metallib") == 0 ? path.substr(0, path.size() - 9) + ".msl" : "";
     if (!msl_path.empty() && exists(msl_path)) {
         std::ifstream msl_in(msl_path, std::ios::binary);
-        const std::string source((std::istreambuf_iterator<char>(msl_in)), std::istreambuf_iterator<char>());
+        std::string source;
+        if (msl_in) {
+            msl_in.seekg(0, std::ios::end);
+            const std::streamoff size = msl_in.tellg();
+            if (size > 0) {
+                source.resize(static_cast<std::size_t>(size));
+                msl_in.seekg(0, std::ios::beg);
+                msl_in.read(source.data(), size);
+                source.resize(static_cast<std::size_t>(msl_in.gcount()));
+            }
+        }
         gpu::MslOptions o;
         o.language_major = 3;
         o.language_minor = 1;

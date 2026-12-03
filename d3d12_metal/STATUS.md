@@ -1,5 +1,81 @@
 # port/d3d12_metal status (round 7)
 
+## Round 16 (Dec 3), hash worker: the fmix32 overlay is complete (0 failed), the stamp split from it; title-copy eviction written behind switches (OFF); no tier and no world run (machine guard / machine check)
+
+M = measured, I = inferred; offline only (machine wired 4.4-5.6 GiB + compressor 9.3-10.2 GiB from desktop apps).
+- The 406 failures of the previous rebuild were one error in the draft use-stamp pass (a table already passed as a
+  non-const reference). Fixed, and the stamp is now its own option per rebuild (`REHASH_STAMP=1`), not implied by
+  fmix32. fmix32-only rebuild: 2,325 of 2,325 libraries ok, 1,843 overlay rows (M); a stamped twin likewise (M).
+- `rehash_world.py probetest`: the CPU table (fnv1a_fmix32) against every lookup function of the rebuilt MSL,
+  executed as Python: 0 of 150,000 lookups differ; the bare-FNV control misses (M). `coverage` against recent runs:
+  2 used shaders were missing from the plan, now added (M).
+- Pipeline tier NOT prepared: prepare_shaders ended twice on the machine guard (15.58 GiB, the machine alone ~14).
+- Switches, all OFF: `GTA6RT_METAL_DESC_STAMP=1` (read GPU use stamps; needs the fmix32 table; stamp bytes exist only
+  in fmix32 table buffers, so the fnv1a default is unchanged), `GTA6RT_METAL_TITLE_EVICT_FRAMES=<n>` (needs the
+  stamp): a title copy unstamped for n presents and with no T# in a console heap slot is released and re-backed by
+  the fallback at the same indices, refilled from title memory on its next stamp; census field "title copies evicted".
+- Owed: the two tiers (~2.5-2.9 GiB each, I) and same-binary world A/Bs (fmix32 vs default; stamp; eviction); env
+  lines in the requests file. Default hash and stamp unchanged.
+
+## Round 16 (Dec 3), planes worker: depth-stencil UAV planes finished behind `GTA6RT_METAL_DEPTH_UAV_PLANES` (still OFF: no world run allowed today); copies proven bit-exact offline; planes made at the first UAV descriptor, copied only when needed, idle planes parked
+
+M = measured, I = inferred. Offline only: the machine check (wired < 3,500 MiB, wired + compressor < 6,000) failed at
+every look (wired 3.9-5.1 GiB, compressor 1.8-8.6 GiB). gpuEvent-gta6rt 13 before and after every GPU test.
+- **port/metal `copy_plane` (the draft, kept):** a depth or stencil plane to/from a colour texture of the same size
+  and layers through the queue's scratch buffer (Metal blits depth/stencil only to and from buffers), float depth <->
+  R16_UNORM by two builtin kernels. `tests/test_plane.cpp` (finished): each direction checked on its own, bit-exact
+  for D16 <-> R16 (6 layers, 1536^2), D32 / D32S8 depth <-> R32F (3 layers), unorm16 -> float depth -> unorm16, the
+  stencil byte (D24S8 / D32S8, 1280x720 too), single-layer copies leave other layers alone, the two planes of one
+  texture leave each other alone, and one-list ordering; float -> unorm16 = rint(saturate(d) * 65535) for every texel
+  (M, PASS, also under Metal API validation). So no render pass writing frag depth is needed. Cost 0.14-0.22 ms a
+  screen-size copy, 0.03-0.04 ms a 256x256x6 cube (M, offline, load 8-9.6).
+- **Device shim / replay (fixed):** no plane at texture creation any more (the draft made all of them, ~187 MiB,
+  even for textures whose UAV is never written into a heap); a plane is made, zeroed, at the FIRST UAV descriptor of
+  that plane, which the shadow maps need: they start in UNORDERED_ACCESS and are written before any barrier. Per layer
+  and plane: an entry copies the texture in only if it changed since they were last equal (any barrier leaving a
+  non-read-only layout/state, UNDEFINED or DISCARD marks it); an exit copies the plane out only if a draw, dispatch or
+  clear was recorded since the entry; a DISCARD / UNDEFINED-after exit copies nothing. Mips > 1 refused loudly (the
+  title has none). `GTA6RT_METAL_DEPTH_UAV_COPY_ALWAYS=1` restores copy-at-every-transition for bisection.
+- **Memory:** 187.0 MiB if all 317 planes were live (M, census, Metal sizes); the 312 shadow planes ~169 MiB (I). A
+  plane whose texture has been out of UAV in every layer for `GTA6RT_METAL_DEPTH_UAV_PARK_S` (default 3 s, 0 = never)
+  gives its Metal texture back and is made again (views rebound) at the next entry; the shadow maps leave UAV once at
+  load, so the world should hold ~18 MiB of planes (I, census line "live ... MiB (peak ...)" to confirm).
+- **Earlier evidence (M, round-15 runs, only the 3 screen-size planes made):** the lot's unlit blue-black share
+  41-59% (2 runs, 5 presents) planes off vs 12-33% (2 comparable runs, 5 presents) on; the deck floor is lit in the on
+  frames. Few runs, intermittent faults: a candidate, not a verdict. Shadow maps and the dark block: untested.
+- **Owed (default stays OFF until then):** same-binary world A/B, two runs a leg, planes off vs
+  `GTA6RT_METAL_DEPTH_UAV_PLANES=1`, both with `GTA6RT_METAL_PRESENT_CHECK=1` and a present dump; read the census line,
+  the lot / lower-frame dark measures, shadows on the ground, the dark block, GPU ms a frame and game wired.
+- Files: `shims/d3d12_metal_device.cpp` (`depth_uav` namespace, `Resource::enable_depth_stencil_uav`,
+  `note_uav_plane`, `ensure_plane_thunk`, `park_plane`, `uav_step`, `park_idle_planes`, `UavPlanes`,
+  `depth_uav_step` / sweep / census), `src/metal_replay.cpp` (`depth_uav_transition`, the two barrier records),
+  port/metal (`Encoder::copy_plane` log, `tests/test_plane.cpp`).
+
+## Round 16 (Dec 3), scene worker: list-memory gates open on a timeout in every world frame and break the title's cross-queue order (measured); the leading suspect for the broken scene; a fix behind two switches, off, NOT A/B'd (no world run allowed today)
+
+M = measured, I = inferred. Offline only: the machine check (wired < 3,500 MiB, wired + compressor < 6,000) failed at
+every look (wired 4.1-5.6 GiB, compressor 1.9-8.5 GiB). gpuEvent-gta6rt count 13, unchanged.
+- **What breaks (M, existing logs):** in every world run, clean or broken, 76-94% of the list-memory gates open on their
+  timeout (200 ms, then the pump's 4 ms short timeout), not on their value; every logged one waits for a per-frame job
+  counter (64-bit, >=, reference = the frame number) whose value for this frame has not landed. The work held behind
+  such a gate is then replayed and committed with no ordering against its producer, which the console's queue wait
+  guarantees. Per frame alignment with the band is not in the old logs (per-gate lines are capped); per run the
+  timeout share does not separate clean from broken runs.
+- **Pipeline placement (M, the GPU-budget worker's timing data):** the depth pyramid (occluder pre-pass + CPU-occlusion
+  init) runs on the direct queue, a 7-kernel culling chain on the compute queue, the G-buffer on direct; in two of five
+  world-entry frames the G-buffer ran before the compute chain of its frame (I: an order the title's waits forbid if
+  the chain feeds that G-buffer).
+- **Fix, opt-in (code, offline test passes):** a Metal copy of the list-value pump (identical with the switches off).
+  `GTA6RT_METAL_WAIT_WRITER=1|<cap ms>`: a gate past its timeout stays shut while a list write is known to store its
+  value (in flight, or one landed at that address before), up to a 3 s cap that logs loudly; addresses no list write
+  ever stored keep the old timeouts. `GTA6RT_METAL_WAIT_RELAY=1` in addition: once the writer's Signal is submitted to
+  Metal the consumer's held work also waits on the writer's fence (GPU-side order, encoded ahead), and the gate opens.
+  Diagnostics in both legs: gates opened unmet by class (writer in flight / known but not submitted / none) and queue,
+  per world present on the present-check line and every 10 s; `GTA6RT_METAL_WAIT_LOG=N` per gate.
+- **Not done:** the copy is compiled only where the module's overlay names it (one line in `d3d12_metal.cmake`, the
+  lead's); the world A/B (three legs, two runs each, band score + culled groups + frame time) and 10 clean entries are
+  owed; the pyramid / culling-output dump of step 3 was not needed yet and not built.
+
 ## Round 16, wired-memory worker 2 (2026-11-27 17:05-19:30, 22:49-00:10): code-size overlays default (-0.2 GiB game wired, measured); the target (-1.5 GiB) and the ten-minute run are not reached; a census of where the game's wired memory is; the pool mirror draws again but changes the G-buffer
 
 Details, tables and the census: the worker's spike folder (r14-wired). M = measured, I = inferred. Same-binary pairs,

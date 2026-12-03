@@ -8,6 +8,8 @@ placed first, plus the prebuild manifest + catalog for prepare_shaders.
   WIRED2_RECIPE_OPTS=merge_typed_reads ...                                 (recipe options added to SPIR-V rows)
   wired2_rebuild.py overlay WORK
   wired2_rebuild.py manifest WORK
+  wired2_rebuild.py prebuild OVERLAY --out FILE --sources PCACHE_MANIFEST...   the pipelines of those manifests that use a
+                                                                              shader OVERLAY has a row for (one tier)
 
 Sources: a library's kept MSL (<key>.metal.gz / <key>.msl), else the corpus SPIR-V rebuilt with the options its result
 row records (the row's key is recomputed first; a mismatch fails the job loudly), with the passes applied after the
@@ -26,9 +28,11 @@ PORT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(PORT, "d3d12_metal", "tools"))
 import rehash_world as RW  # noqa: E402
+import port_defaults as PD  # noqa: E402
 import wired2_passes as W  # noqa: E402
 
 R = RW.R
+RW.SPIRV = PD.spirv_dir()
 _orig_fixups = R.msl_fixups
 PASSES = [p for p in os.environ.get("WIRED2_PASSES", "hash_noinline").split(",") if p]
 
@@ -200,8 +204,10 @@ def overlay(work):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["plan", "build", "overlay", "manifest"])
-    ap.add_argument("work")
+    ap.add_argument("cmd", choices=["plan", "build", "overlay", "manifest", "prebuild"])
+    ap.add_argument("work", help="the work folder (prebuild: the overlay.tsv)")
+    ap.add_argument("--out", help="prebuild: the manifest to write")
+    ap.add_argument("--sources", nargs="+", help="prebuild: pcache manifests to take the pipelines from")
     ap.add_argument("--stages", default="")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--top", type=int, default=0)
@@ -217,6 +223,11 @@ def main():
         return 1 if rep["libraries_not_done"] else 0
     elif a.cmd == "manifest":
         RW.manifest(a.work)
+    elif a.cmd == "prebuild":
+        if not a.out or not a.sources:
+            ap.error("prebuild needs --out and --sources")
+        n, rows = RW.prebuild_manifest(a.out, a.work, a.sources)
+        print("prebuild manifest: %d pipelines for %d rows -> %s" % (n, rows, a.out))
     return 0
 
 

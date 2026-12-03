@@ -7,6 +7,7 @@
 #include "test_util.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -338,6 +339,33 @@ void one_list(Device& dev, Queue& q, Shape s) {
     CHECK(!n, "one list: upload -> colour -> depth -> colour -> readback: %zu bytes differ", n);
 }
 
+// Wall time of 20 plane copies in one command list (each joins the work before and after it), per copy: what a UAV
+// entry or exit of the title's screen-size depths costs, an upper bound with the submission included.
+void timing(Device& dev, Queue& q, const char* name, std::uint32_t depth_format, std::uint32_t colour_format,
+            PlaneCopyKind kind, Shape s) {
+    auto depth = make_depth(dev, depth_format, s);
+    auto colour = make_plane(dev, colour_format, s);
+    if (!depth || !colour) return;
+    const auto once = [&](int copies) {
+        auto list = dev.create_command_list(QueueType::direct);
+        for (int i = 0; i < copies; ++i) {
+            PlaneCopy k;
+            k.depth = depth.get();
+            k.colour = colour.get();
+            k.kind = kind;
+            k.to_colour = i % 2 == 0;
+            list->copy_plane(k);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = run(q, *list);
+        return ok ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() : -1.0;
+    };
+    once(2);
+    const double one = once(1), twenty = once(21);
+    std::printf("timing %s: %.3f ms a copy (21 in one list: %.2f ms; one alone: %.3f ms)\n", name,
+                (twenty - one) / 20.0, twenty, one);
+}
+
 }  // namespace
 
 int main() {
@@ -358,6 +386,16 @@ int main() {
     stencil(*dev, *q, "D32S8 stencil <-> R8Uint, 2 layers", format::d32_float_s8x24_uint, {61, 37, 2});
     stencil(*dev, *q, "D24S8 stencil <-> R8Uint, 1280x720", format::d24_unorm_s8_uint, {1280, 720, 1});
     one_list(*dev, *q, odd);
+    timing(*dev, *q, "1280x720 D32S8 <-> R32Float", format::d32_float_s8x24_uint, format::r32_float, PlaneCopyKind::depth,
+           {1280, 720, 1});
+    timing(*dev, *q, "1920x1080 D32 <-> R32Float", format::d32_float, format::r32_float, PlaneCopyKind::depth,
+           {1920, 1080, 1});
+    timing(*dev, *q, "1280x720 D24S8 <-> R16Unorm", format::d24_unorm_s8_uint, format::r16_unorm,
+           PlaneCopyKind::depth_unorm16, {1280, 720, 1});
+    timing(*dev, *q, "1280x720 D24S8 stencil <-> R8Uint", format::d24_unorm_s8_uint, format::r8_uint, PlaneCopyKind::stencil,
+           {1280, 720, 1});
+    timing(*dev, *q, "256x256x6 D16 <-> R16Unorm", format::d16_unorm, format::r16_unorm, PlaneCopyKind::depth,
+           {256, 256, 6});
     test::print_stats(dev->stats());
     return test::finish("metal_test_plane");
 }

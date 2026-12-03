@@ -60,7 +60,7 @@ Networking is offline by design: sockets are loopback-only and nothing leaves th
 - Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain` if `xcrun metal` is missing).
 - Homebrew: `brew install cmake ninja python llvm spirv-cross spirv-tools`.
 - Rust with the x86_64 target: `rustup target add x86_64-apple-darwin`.
-- About 35 GiB of free disk for setup, plus room to spare.
+- About 40 GiB of free disk for setup (it writes about 36 GiB; the preflight refuses below 40).
 - Your own copy of the game's Xbox Series package (version 1.0.2.1) and its executable.
 
 ## Build
@@ -87,17 +87,26 @@ tools/setup.sh --package /path/to/package --exe /path/to/game.exe
 ```
 
 It runs, in order: a check of the tools above, the binaries, shader extraction and translation (about 3 h, 22 GiB),
-the Metal shader store (about 5 h, 5.4 GiB), the overlays (about 1 h, 1 GiB), the world pipeline cache (1.5-3 h,
-3.1 GiB, specific to your Mac and macOS build), and a small config file for the launcher. Expect 10-12 hours and
-about 32 GiB on an M4 Pro; the times are partly measured, partly estimated (the dry run says which). It can be
-stopped and started again: finished stages are skipped and the long ones resume. `--data DIR` puts the large outputs
-on another disk. Your game files are only read, never copied.
+the Metal shader store (about 5 h, 5.4 GiB), the overlays (about 3.5 h, 2.5 GiB), the world pipeline cache and the
+smaller pipeline caches of the code-size and mesh overlays (2.5-4 h, 4.7 GiB; specific to your Mac and macOS build), a
+check of the result, and a small config file for the launcher. Expect about 16 hours and 36 GiB on an M4 Pro; the times
+are partly measured, partly estimated (the dry run says which). It can be stopped and started again: finished stages
+are skipped and the long ones resume. `--data DIR` puts the large outputs on another disk. Your game files are only
+read, never copied.
 
-Some overlays and the pipeline cache are built from lists of shader names and pipelines recorded while the game ran
-(`--lists DIR`). Those lists come from the game and are not in this repository. Without them setup builds the base
-store and the overlays it can find by itself; the first runs are then slower and the world stays dark for a minute or
-more while its pipelines compile. After a run, `tools/setup.sh --only tier --tier-from run/play/metal-archive`
-builds the cache from what that run recorded.
+The overlays and caches setup builds are the ones `d3d12_metal/tools/default_overlays.txt` names: the game reads the same
+file at start and skips a path that does not exist (`GTA6RT_METAL_DEFAULTS=<file>` reads another). The last stage checks
+them. Three stages (`ov-a64`, `ov-ednk`, `ov-edni`) build rows that are not default yet, and the `rehash` stage runs only
+when that file has an fmix32 line; `--no-optional` skips those four. The tools find the translated shaders through
+`GTA6RT_SHADER_WORK` (default: `build/corpus/work/shaders`, where setup puts them).
+
+Most overlays and the pipeline caches are built from lists of shader names and pipelines recorded while the game ran
+(`--lists DIR`). Those lists come from the game and are not in this repository, so `--lists` is optional: without it
+setup builds the base store and the two overlays that find their shaders by themselves (`ov-mcc`, `ov-overrides`), skips
+the rest, finishes, and writes the config; the check at the end only lists what is missing. The game then starts with
+the overlays that exist: it runs, slower and with more memory, and the world stays dark for a minute or more while its
+pipelines compile (`tools/play.sh` says how many overlays are missing). After such a run,
+`tools/setup.sh --from tier --tier-from run/play/metal-archive` builds the pipeline caches from what that run recorded.
 
 ## Run
 

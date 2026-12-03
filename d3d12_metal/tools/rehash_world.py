@@ -9,7 +9,7 @@ every library a world run loads, as one overlay placed first.
   rehash_world.py overlay WORK                         WORK/overlay.tsv (rows whose libraries changed) + WORK/report.json
   rehash_world.py manifest WORK                        WORK/prebuild.manifest.txt + WORK/catalog.tsv for prepare_shaders
   rehash_world.py coverage WORK PCACHE_MANIFEST ...    shaders those runs used that the rebuild does not cover
-  rehash_world.py probetest WORK [--keys N]            the CPU table (descriptor_table.h, fnv1a_fmix32) against every
+  rehash_world.py probetest WORK [--keys N] [--spirv-sample N]  the CPU table (descriptor_table.h, fnv1a_fmix32) against every
                                                        distinct lookup function of WORK's rebuilt MSL, run as Python
 
 The overlay and tier lists are the defaults manifest's (d3d12_metal/tools/default_overlays.txt, or GTA6RT_METAL_DEFAULTS);
@@ -38,10 +38,11 @@ PORT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ROOT = os.path.dirname(PORT)
 sys.path.insert(0, os.path.join(PORT, "shaderc_msl", "tools"))
 import shaderc_msl as R  # noqa: E402
+import port_defaults as PD  # noqa: E402
 
 TIER = os.path.join(PORT, "build", "pc7", "arch-world", "pcache-tier.txt")
 MAIN = os.path.join(PORT, "build", "shaderc_msl", "runs", "main", "manifest.tsv")
-SPIRV = os.path.join(ROOT, "spike", "s2-make-game", "work", "shaders", "spirv")
+SPIRV = PD.spirv_dir()
 DEFAULTS = os.environ.get("GTA6RT_METAL_DEFAULTS") or os.path.join(PORT, "d3d12_metal", "tools", "default_overlays.txt")
 
 
@@ -627,13 +628,34 @@ def lookup_functions(text):
     return fns
 
 
-def probetest(work, keys_n):
+def spirv_row_msl(r, cas, tmp):
+    """The MSL a SPIR-V row of the rebuild compiles from (compile_one again with keep_msl, into CAS)."""
+    stem = r["lib"][:-9]
+    meta = json.load(open(stem + ".json"))
+    spv_path = spv_of(meta, r["names"])
+    opts = opts_of(meta)
+    if "output_variants" in opts:
+        import out_types
+        opts["output_signature"] = out_types.dxbc_targets(R.dxbc_of(spv_path))
+    raw = open(spv_path, "rb").read()
+    words = list(R.spv.struct.unpack("<%dI" % (len(raw) // 4), raw))
+    _, passes, extra = R.prepare(words, meta["stage"], opts)
+    translator = next(R.translator_id(d) for d in (SPIRV, os.path.dirname(spv_path))
+                      if R.cache_key(raw, R.translator_id(d), passes, extra) == meta["key"])
+    opts["hash_kind"] = "fnv1a_fmix32"
+    opts["desc_stamp"] = bool(r.get("stamp_sites"))
+    nr = R.compile_one(spv_path, meta["stage"], cas, translator, opts, tmp=tmp, keep_msl=True)
+    return gzip.open(os.path.join(cas, nr["key"][:2], nr["key"] + ".metal.gz"), "rt").read()
+
+
+def probetest(work, keys_n, spirv_sample=0):
+    import random
     import subprocess
     import struct
     import tempfile
     shapes = {}
-    seen_libs = 0
-    for f in os.listdir(os.path.join(work, "done")):
+    seen_libs, spirv_rows = 0, []
+    for f in sorted(os.listdir(os.path.join(work, "done"))):
         r = json.load(open(os.path.join(work, "done", f)))
         if not r.get("sites") or not r.get("new_lib"):
             continue
@@ -643,12 +665,18 @@ def probetest(work, keys_n):
         elif r["source"] == "msl":
             text = open(r["new_lib"][:-9] + ".msl").read()
         else:
+            spirv_rows.append(r)
             continue
         seen_libs += 1
         for fn in lookup_functions(text):
             norm = re.sub(r"\b_\d+(_mspeed)?\b", "_", fn)
             shapes.setdefault(norm, fn)
     with tempfile.TemporaryDirectory() as tmp:
+        for r in random.Random(16).sample(spirv_rows, min(spirv_sample, len(spirv_rows))):
+            text = spirv_row_msl(r, os.path.join(tmp, "cas"), os.path.join(tmp, "build"))
+            seen_libs += 1
+            for fn in lookup_functions(text):
+                shapes.setdefault(re.sub(r"\b_\d+(_mspeed)?\b", "_", fn), fn)
         open(os.path.join(tmp, "t.cpp"), "w").write(PROBE_CPP)
         subprocess.run(["clang++", "-std=c++20", "-O1", "-I" + os.path.join(PORT, "portable", "src"),
                         os.path.join(tmp, "t.cpp"), "-o", os.path.join(tmp, "t")], check=True)
@@ -701,6 +729,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--names-from", action="append", default=[])
     ap.add_argument("--keys", type=int, default=40000)
+    ap.add_argument("--spirv-sample", type=int, default=0)
     a = ap.parse_args()
     if a.cmd == "plan":
         plan(a.work, a.limit, a.sample, a.names_from, os.environ.get("REHASH_STAMP") == "1")
@@ -717,7 +746,7 @@ def main():
     elif a.cmd == "count":
         count(a.work)
     elif a.cmd == "probetest":
-        return probetest(a.work, a.keys)
+        return probetest(a.work, a.keys, a.spirv_sample)
     return 0
 
 

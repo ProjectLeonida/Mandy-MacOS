@@ -79,6 +79,13 @@ Nothing derived from the game goes into the repository: no shader binaries or li
 with title data, saves, or name lists. `tools/setup.sh` writes everything it makes under `build/` (or `--data`), and
 the launcher writes under `run/`. Both are gitignored. Keep file names generic (no release-group or package names).
 
+The default shader overlays and pipeline-archive tiers are one list, `d3d12_metal/tools/default_overlays.txt`, read by
+`d3d12_metal/shims/d3d12_metal_device.cpp`, `d3d12_metal/cache/src/pcache.cpp`, `d3d12_metal/src/metal_bindless.cpp`,
+`d3d12_metal/tools/rehash_world.py`, `shaderc_msl/tools/port_defaults.py` (what `speckle_msl.py` and `wired2_rlist.py`
+use) and `tools/setup.sh`; a path that does not exist is skipped (`GTA6RT_METAL_DEFAULTS=<file>` reads another list).
+Adding an overlay means a line there and a stage in `tools/setup.sh` that builds it. Tools find the shader corpus
+through `GTA6RT_SHADER_WORK` (`port_defaults.shader_work()`: `build/corpus/work/shaders`, else the older workspace's).
+
 ## Rules for shared files
 
 1. **Your module directory is yours.** Edit only `<your module>/` (and your own `build/<module>-*`).
@@ -109,6 +116,3 @@ the launcher writes under `run/`. Both are gitignored. Keep file names generic (
   are not in the repository: 19 Metal unit tests and the store's Float64 shaders fail in a fresh clone.
 - x86_64 linking against Homebrew libraries (SDL3, Vulkan loader/driver) is not possible: Homebrew is arm64-only.
   The Vulkan path loads an x86_64 MoltenVK dylib named by `GTA6RT_VK_DRIVER`.
-- The overlay locations are compiled into `d3d12_metal/shims/d3d12_metal_device.cpp` as `build/<worker>-x86_64`
-  paths; `tools/setup.sh` writes the overlays at those paths (proposal for one manifest file:
-  `run/requests/d3d12_metal.md`).

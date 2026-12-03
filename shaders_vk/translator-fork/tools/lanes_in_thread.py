@@ -5,14 +5,16 @@ wave), then rewritten here: invocation t (SIMD group t / 32, SIMD lane t % 32) h
 L0 = t % 32 and L1 = L0 + 32 of wave t / 32, so a wave is one 32-wide SIMD group and every cross-lane operation is a
 SIMD-group operation. Nothing goes through threadgroup memory and there is no round scheduler.
 
-On the SSA form (spirv-opt scalar replacement + SSA rewrite):
+On the SSA form (spirv-opt scalar replacement + SSA rewrite + dead-code elimination):
 - a lane-uniform value (scalars, wave votes, ballots, first-lane reads) is computed once; a lane-varying value twice,
   slot 0 under its own id, slot 1 under "<id>_p1";
 - a selection construct whose condition varies by lane runs twice in sequence (slot 0's, then slot 1's), each copy
   specialised to its slot; its merge phis get one version per slot;
-- Any/All over (slot 0, slot 1); Ballot = (SIMD ballot of slot 0, of slot 1); BallotFindLSB on those 64 bits;
+- Any/All over (slot 0, slot 1); Ballot = (SIMD ballot of slot 0, of slot 1); BallotFindLSB / BallotBitExtract on
+  those 64 bits;
   Shuffle reads lane i from slot i / 32 of SIMD lane i % 32; BroadcastFirst reads lane 0 (every lane is on at
-  uniform control flow, the only place the native form has subgroup operations);
+  uniform control flow, the only place the native form has subgroup operations); over a lane-uniform operand each of
+  them is that operand (Ballot: all 64 bits or none);
 - LocalInvocationIndex / SubgroupLocalInvocationId become the slot's console index / lane.
 Refused (Unsupported, never a silent fallback): a varying loop or switch, a subgroup operation, barrier, return or
 mesh-output count under lane-varying control, workgroup memory other than the mesh-count word, or a workgroup barrier
@@ -79,8 +81,8 @@ def rewrite_file(spv):
     d = os.path.dirname(os.path.abspath(spv))
     with tempfile.TemporaryDirectory(prefix=".lit-", dir=d) as tmp:
         ssa = os.path.join(tmp, "ssa.spv")
-        _run(["spirv-opt", "--target-env=vulkan1.2", "--skip-validation", "--scalar-replacement=0", "--ssa-rewrite",
-              spv, "-o", ssa])
+        _run(["spirv-opt", "--target-env=vulkan1.2", "--skip-validation", "--preserve-interface", "--preserve-bindings",
+              "--scalar-replacement=0", "--ssa-rewrite", "--eliminate-dead-code-aggressive", spv, "-o", ssa])
         text = _run(["spirv-dis", "--raw-id", ssa]).stdout
         out = transform(text)
         sa = os.path.join(tmp, "lit.spvasm")
@@ -153,6 +155,15 @@ def transform(text):
            for k in M.builtin.values()):
         raise Refused("another invocation builtin is used")
     blocks, order = M.blocks, M.order
+    inputs = [l.split()[0] for l in M.lines[:M.first_fn] if re.match(r"^%[\w.]+ = OpVariable %[\w.]+ Input$", l)]
+    known = ("LocalInvocationIndex", "SubgroupLocalInvocationId", "WorkgroupId", "NumWorkgroups")
+    loaded = {_ID.findall(l)[2] for b in order for l in blocks[b] if " = OpLoad " in l and len(_ID.findall(l)) > 2}
+    for v in inputs:
+        if v in loaded and M.builtin.get(v) not in known:
+            raise Refused("input %s (%s) is read" % (v, M.builtin.get(v, "not a builtin")))
+    for i, l in enumerate(M.lines[M.first_fn:M.a] + M.lines[M.z + 1:]):
+        if " = OpLoad " in l and len(_ID.findall(l)) > 2 and _ID.findall(l)[2] in lane_vars:
+            raise Refused("a helper function reads the invocation index")
     defs = {}
     for b in order:
         for l in blocks[b]:
@@ -187,12 +198,14 @@ def transform(text):
                     elif op in ("OpGroupNonUniformAny", "OpGroupNonUniformAll", "OpGroupNonUniformBallot",
                                 "OpGroupNonUniformBallotFindLSB", "OpGroupNonUniformBroadcastFirst"):
                         v = False
-                    elif op == "OpGroupNonUniformShuffle":
+                    elif op in ("OpGroupNonUniformShuffle", "OpGroupNonUniformBallotBitExtract"):
                         v = toks[-1] in V
                     elif op == "OpPhi":
                         v = b in vmerge or any(t in V for t in toks[1::2])
                     elif op == "OpVariable":
                         v = False
+                    elif op.startswith("OpAtomic") and op != "OpAtomicLoad":
+                        v = True
                     else:
                         v = any(t in V for t in toks[1:])
                     if v:
@@ -263,6 +276,24 @@ def transform(text):
     lb, li = barriers[-1]
     if lb in region or not any(l.startswith("OpSetMeshOutputsEXT") for l in blocks[lb][li:]):
         raise Refused("the last barrier is not the one before the mesh outputs")
+    seen, work = set(), [order[0]]
+    while work:
+        x = work.pop()
+        if x in seen or x == lb:
+            continue
+        seen.add(x)
+        if blocks[x][-1].split()[0] in ("OpReturn", "OpReturnValue", "OpKill", "OpTerminateInvocation", "OpUnreachable"):
+            raise Refused("a path reaches the end without the barrier before the mesh outputs")
+        work += _succ(blocks[x][-1])
+    seen, work = set(), list(_succ(blocks[lb][-1]))
+    while work:
+        x = work.pop()
+        if x == lb:
+            raise Refused("the barrier before the mesh outputs is inside a loop")
+        if x in seen:
+            continue
+        seen.add(x)
+        work += _succ(blocks[x][-1])
     if len(M.workgroup_vars) > 1:
         raise Refused("workgroup variables %s" % M.workgroup_vars)
     wg = set(M.workgroup_vars)
@@ -350,17 +381,22 @@ def _emit(M, V, region, outer, vmerge, fvars, base, lane_vars, last_barrier, thr
             if b in V:
                 t = tmp()
                 o.append("%s = %s %s %s %s" % (t, "OpLogicalOr" if op.endswith("Any") else "OpLogicalAnd", boolt, b, m1(b)))
-                b = t
-            o.append("%s = %s %s %s %s" % (r, op, ty, scope, b))
+                o.append("%s = %s %s %s %s" % (r, op, ty, scope, t))
+            else:
+                o.append("%s = OpCopyObject %s %s" % (r, ty, b))
         elif op == "OpGroupNonUniformBallot":
             b = toks[2]
-            b0, b1 = b, (m1(b) if b in V else b)
-            w0, w1, x0, x1 = tmp(), tmp(), tmp(), tmp()
-            o += ["%s = OpGroupNonUniformBallot %s %s %s" % (w0, ty, scope, b0),
-                  "%s = OpGroupNonUniformBallot %s %s %s" % (w1, ty, scope, b1),
-                  "%s = OpCompositeExtract %s %s 0" % (x0, uint, w0),
-                  "%s = OpCompositeExtract %s %s 0" % (x1, uint, w1),
-                  "%s = OpCompositeConstruct %s %s %s %s %s" % (r, ty, x0, x1, cu(0), cu(0))]
+            if b in V:
+                w0, w1, x0, x1 = tmp(), tmp(), tmp(), tmp()
+                o += ["%s = OpGroupNonUniformBallot %s %s %s" % (w0, ty, scope, b),
+                      "%s = OpGroupNonUniformBallot %s %s %s" % (w1, ty, scope, m1(b)),
+                      "%s = OpCompositeExtract %s %s 0" % (x0, uint, w0),
+                      "%s = OpCompositeExtract %s %s 0" % (x1, uint, w1),
+                      "%s = OpCompositeConstruct %s %s %s %s %s" % (r, ty, x0, x1, cu(0), cu(0))]
+            else:
+                x = tmp()
+                o += ["%s = OpSelect %s %s %s %s" % (x, uint, b, cu(0xFFFFFFFF), cu(0)),
+                      "%s = OpCompositeConstruct %s %s %s %s %s" % (r, ty, x, x, cu(0), cu(0))]
         elif op == "OpGroupNonUniformBallotFindLSB":
             bal = toks[2]
             if bal in V:
@@ -372,11 +408,33 @@ def _emit(M, V, region, outer, vmerge, fvars, base, lane_vars, last_barrier, thr
                   "%s = OpIAdd %s %s %s" % (hy, uint, ly, cu(32)),
                   "%s = OpINotEqual %s %s %s" % (nz, boolt, x, cu(0)),
                   "%s = OpSelect %s %s %s %s" % (r, ty, nz, lx, hy)]
+        elif op == "OpGroupNonUniformBallotBitExtract":
+            bal, idx = toks[2], toks[3]
+            if bal in V:
+                raise Refused("varying ballot in BallotBitExtract")
+            x, y = tmp(), tmp()
+            o += ["%s = OpCompositeExtract %s %s 0" % (x, uint, bal), "%s = OpCompositeExtract %s %s 1" % (y, uint, bal)]
+            for k in ((0,) if idx not in V else (0, 1)):
+                ik = ver(idx, k)
+                rk = r if k == 0 else m1(r)
+                lo, w, i5, sh, bit = tmp(), tmp(), tmp(), tmp(), tmp()
+                o += ["%s = OpULessThan %s %s %s" % (lo, boolt, ik, cu(32)),
+                      "%s = OpSelect %s %s %s %s" % (w, uint, lo, x, y),
+                      "%s = OpBitwiseAnd %s %s %s" % (i5, uint, ik, cu(31)),
+                      "%s = OpShiftRightLogical %s %s %s" % (sh, uint, w, i5),
+                      "%s = OpBitwiseAnd %s %s %s" % (bit, uint, sh, cu(1)),
+                      "%s = OpINotEqual %s %s %s" % (rk, ty, bit, cu(0))]
         elif op == "OpGroupNonUniformBroadcastFirst":
-            o.append(l)
+            x = toks[2]
+            o.append(l if x in V else "%s = OpCopyObject %s %s" % (r, ty, x))
         elif op == "OpGroupNonUniformShuffle":
             v, idx = toks[2], toks[3]
             v1 = m1(v) if v in V else v
+            if v not in V:
+                o.append("%s = OpCopyObject %s %s" % (r, ty, v))
+                if idx in V:
+                    o.append("%s = OpCopyObject %s %s" % (m1(r), ty, v))
+                return o
             for k in ((0,) if idx not in V else (0, 1)):
                 ik = ver(idx, k)
                 rk = r if k == 0 else m1(r)
