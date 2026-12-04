@@ -33,6 +33,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -73,23 +75,101 @@ static bool append_tile_regions(const D3D12_TILED_RESOURCE_COORDINATE* start, co
     return true;
 }
 
+namespace {
+
+bool switch_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v == '1';
+}
+
+bool note_fast_on() {
+    static const bool on = switch_on("GTA6RT_METAL_NOTE_FAST");
+    return on;
+}
+
+bool table_dedup_on() {
+    static const bool on = switch_on("GTA6RT_METAL_TABLE_DEDUP");
+    return on;
+}
+
+bool hold_index_on() {
+    static const bool on = switch_on("GTA6RT_METAL_HOLD_INDEX");
+    return on;
+}
+
+bool view_blocks_on() {
+    static const bool on = switch_on("GTA6RT_METAL_VIEW_BLOCKS");
+    return on;
+}
+
+class SeenLiterals {
+public:
+    bool has(const char* p) const {
+        std::size_t i = index(p);
+        for (std::size_t n = 0; n < kProbe; ++n, i = (i + 1) & (kSize - 1)) {
+            const Entry* at = slots_[i].load(std::memory_order_acquire);
+            if (!at) return false;
+            if (at->pointer == p) return std::strcmp(p, at->text->c_str()) == 0;
+        }
+        return false;
+    }
+    void add(const char* p, const std::string* text) {
+        std::size_t i = index(p);
+        for (std::size_t n = 0; n < kProbe; ++n, i = (i + 1) & (kSize - 1)) {
+            const Entry* at = slots_[i].load(std::memory_order_acquire);
+            if (at && at->pointer == p) return;
+            if (at) continue;
+            auto* entry = new Entry{p, text};
+            if (slots_[i].compare_exchange_strong(at, entry, std::memory_order_acq_rel)) return;
+            delete entry;
+            if (at->pointer == p) return;
+        }
+    }
+
+private:
+    struct Entry {
+        const char* pointer;
+        const std::string* text;
+    };
+    static constexpr std::size_t kSize = 1024, kProbe = 16;
+    static std::size_t index(const char* p) {
+        std::uint64_t k = reinterpret_cast<std::uintptr_t>(p);
+        k ^= k >> 17;
+        k *= 0x9E3779B97F4A7C15ull;
+        return std::size_t(k >> 54) & (kSize - 1);
+    }
+    std::array<std::atomic<const Entry*>, kSize> slots_{};
+};
+
+void report_once(SeenLiterals& fast, std::mutex& mutex, std::set<std::string>& seen, const char* format,
+                 const char* what) {
+    const bool on = note_fast_on();
+    if (on && fast.has(what)) return;
+    std::lock_guard lock(mutex);
+    const auto [it, added] = seen.insert(what);
+    if (added) std::fprintf(stderr, format, what);
+    if (on) fast.add(what, &*it);
+}
+
+}  // namespace
+
 void stub(const char* method) {
     // Generated API stubs pass a bare method name; explanatory diagnostics are not separate calls.
     if (!std::strchr(method, '(')) d3d12_trace::record(method, "unsupported");
+    static SeenLiterals fast;
     static std::mutex mutex;
     static std::set<std::string> seen;
-    std::lock_guard lock(mutex);
-    if (seen.insert(method).second) std::fprintf(stderr, "[rt] d3d12: unimplemented %s\n", method);
+    report_once(fast, mutex, seen, "[rt] d3d12: unimplemented %s\n", method);
 }
 
 namespace {
 
 // Reports a deliberate simplification once (unlike stub, which reports a method not implemented).
 void note_once(const char* what) {
+    static SeenLiterals fast;
     static std::mutex mutex;
     static std::set<std::string> seen;
-    std::lock_guard lock(mutex);
-    if (seen.insert(what).second) std::fprintf(stderr, "[rt] d3d12: %s\n", what);
+    report_once(fast, mutex, seen, "[rt] d3d12: %s\n", what);
 }
 
 const char* name(leonida::ReplayResult result) {
@@ -272,6 +352,7 @@ public:
         invalid_ = false;
         calls_.clear();
         tables_.clear();
+        table_index_.clear();
         directly_indexed_ = false;
         release_held();  // what the old recording used: it was replayed at ExecuteCommandLists
         reset_state(state);  // Reset returns every list state to its default
@@ -337,6 +418,7 @@ public:
         ID3D12DescriptorHeap* smp = nullptr;
         D3D12_GPU_VIRTUAL_ADDRESS cbv_base = 0;
         D3D12_GPU_VIRTUAL_ADDRESS smp_base = 0;
+        UINT cbv_count = 0;
         IUnknown* const owner = this->attached_device();
         for (UINT i = 0; i < num; ++i) {
             ID3D12DescriptorHeap* raw = heaps[i];
@@ -351,6 +433,7 @@ public:
                 if (cbv) return check(false);
                 cbv = raw;
                 cbv_base = base;
+                cbv_count = desc.NumDescriptors;
             } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
                 if (smp) return check(false);
                 smp = raw;
@@ -363,6 +446,7 @@ public:
         hold(smp);
         if (defer([=](GraphicsCommandList& l) { l.verify_bundle_descriptor_heaps(cbv, smp); })) return;
         set_descriptor_heaps(cbv, cbv_base, smp, smp_base);
+        cbv_srv_uav_count_ = cbv_count;
     }
 
     void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT index, UINT value, UINT offset) override {
@@ -1606,11 +1690,13 @@ private:
     ID3D12DescriptorHeap* sampler_heap_ = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS cbv_srv_uav_base_ = 0;
     D3D12_GPU_VIRTUAL_ADDRESS sampler_base_ = 0;
+    UINT cbv_srv_uav_count_ = 0;
     std::uint32_t topology_ = 0;  // D3D_PRIMITIVE_TOPOLOGY_UNDEFINED
     std::array<leonida::VertexBufferView, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_{};
     leonida::IndexBufferView index_{};
     // SetGraphicsRootDescriptorTable / SetComputeRootDescriptorTable: VA, CBV/SRV/UAV slots the signature declares
     std::vector<std::pair<std::uint64_t, std::uint32_t>> tables_;
+    std::unordered_map<std::uint64_t, std::uint32_t> table_index_;
     bool directly_indexed_ = false;
     // The span a root view may read: D3D12's largest constant buffer (4096 x 16 bytes).
     static constexpr std::uint64_t kRootViewBytes = 65536;
@@ -1628,6 +1714,14 @@ private:
     // run of draws does not allocate per draw.
     std::shared_ptr<const leonida::DrawViews> draw_views_;
     bool draw_views_stale_ = true;
+    struct ViewBlock {
+        std::shared_ptr<leonida::DrawViews> block;
+        std::uint64_t hash;
+    };
+    static constexpr std::size_t kViewPool = 256;
+    std::vector<ViewBlock> view_pool_;
+    std::unordered_map<std::uint64_t, std::uint32_t> view_index_;
+    std::size_t view_cursor_ = 0;
     leonida::TargetView depth_{};
     std::array<float, 4> blend_factor_{1, 1, 1, 1};
 
@@ -1636,6 +1730,7 @@ private:
     // layout it reads and the pipeline ExecuteCommandLists looks up still exist. (Keeping them alive while the GPU
     // runs the submission stays the application's job, as in D3D12.)
     std::vector<IUnknown*> held_;
+    std::unordered_set<IUnknown*> held_index_;
 
     // A bundle keeps its state calls and draws instead of applying them: it has no render targets, viewport or root
     // signature of its own to resolve them against, and what it sets belongs to the list that executes it.
@@ -1663,7 +1758,12 @@ private:
     }
 
     void hold(IUnknown* object) {
-        if (!object || std::find(held_.begin(), held_.end(), object) != held_.end()) return;
+        if (!object) return;
+        if (hold_index_on()) {
+            if (!held_index_.insert(object).second) return;
+        } else if (std::find(held_.begin(), held_.end(), object) != held_.end()) {
+            return;
+        }
         object->AddRef();
         held_.push_back(object);
     }
@@ -1671,6 +1771,7 @@ private:
     void release_held() {
         for (IUnknown* object : held_) object->Release();
         held_.clear();
+        held_index_.clear();
     }
 
     void set_pipeline(ID3D12PipelineState* state) {
@@ -1702,8 +1803,18 @@ private:
     void remember_table(uint64_t base, uint32_t slots) {
         if (!tables_.empty() && tables_.back().first == base)
             tables_.back().second = std::max(tables_.back().second, slots);
+        else if (table_dedup_on())
+            remember_table_indexed(base, slots);
         else
             tables_.emplace_back(base, slots);
+    }
+
+    void remember_table_indexed(uint64_t base, uint32_t slots) {
+        const auto [it, added] = table_index_.try_emplace(base, std::uint32_t(tables_.size()));
+        if (added)
+            tables_.emplace_back(base, slots);
+        else
+            tables_[it->second].second = std::max(tables_[it->second].second, slots);
     }
 
     void note_direct_heap_indexing(const RootArgumentLayout* layout) {
@@ -1712,7 +1823,8 @@ private:
             if (!cbv_srv_uav_heap_)
                 note_once("draw/dispatch uses CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED with no CBV/SRV/UAV heap bound");
             else {
-                remember_table(cbv_srv_uav_base_, cbv_srv_uav_heap_->GetDesc().NumDescriptors);
+                remember_table(cbv_srv_uav_base_, note_fast_on() ? cbv_srv_uav_count_
+                                                                 : cbv_srv_uav_heap_->GetDesc().NumDescriptors);
                 note_once("CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED heap base tracked on list");
             }
         }
@@ -1732,6 +1844,7 @@ private:
         sampler_heap_ = nullptr;
         cbv_srv_uav_base_ = 0;
         sampler_base_ = 0;
+        cbv_srv_uav_count_ = 0;
         topology_ = 0;
         vertex_buffers_ = {};
         index_ = {};
@@ -1926,7 +2039,9 @@ private:
 
     // The views block a draw records. Rebuilt only when the render targets or the bound vertex buffers change.
     const std::shared_ptr<const leonida::DrawViews>& draw_views() {
-        if (draw_views_stale_ || !draw_views_) {
+        if ((draw_views_stale_ || !draw_views_) && view_blocks_on()) {
+            pooled_views();
+        } else if (draw_views_stale_ || !draw_views_) {
             auto views = std::make_shared<leonida::DrawViews>();
             views->render_targets = render_targets_;
             views->vertex_buffers = vertex_buffers_;
@@ -1935,6 +2050,70 @@ private:
             draw_views_stale_ = false;
         }
         return draw_views_;
+    }
+
+    static_assert(sizeof(leonida::TargetView) == 24 && sizeof(leonida::VertexBufferView) == 16);
+    bool views_match(const leonida::DrawViews& v) const {
+        return v.render_target_count == render_target_count_ &&
+               std::memcmp(v.vertex_buffers.data(), vertex_buffers_.data(), sizeof(vertex_buffers_)) == 0 &&
+               std::memcmp(v.render_targets.data(), render_targets_.data(), sizeof(render_targets_)) == 0;
+    }
+    std::uint64_t views_hash() const {
+        std::uint64_t lane[4] = {0x9E3779B97F4A7C15ull ^ render_target_count_, 0xC2B2AE3D27D4EB4Full,
+                                 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
+        const auto feed = [&lane](const void* data, std::size_t bytes) {
+            const auto* p = static_cast<const unsigned char*>(data);
+            for (std::size_t i = 0; i + 32 <= bytes; i += 32) {
+                for (int k = 0; k < 4; ++k) {
+                    std::uint64_t w;
+                    std::memcpy(&w, p + i + 8 * k, 8);
+                    lane[k] = (lane[k] ^ w) * 0xff51afd7ed558ccdull;
+                }
+            }
+        };
+        feed(render_targets_.data(), sizeof(render_targets_));
+        feed(vertex_buffers_.data(), sizeof(vertex_buffers_));
+        std::uint64_t h = lane[0] ^ (lane[1] >> 17) ^ (lane[2] << 13) ^ (lane[3] >> 29);
+        return h ^ (h >> 32);
+    }
+    void pooled_views() {
+        draw_views_stale_ = false;
+        if (draw_views_ && views_match(*draw_views_)) return;
+        const std::uint64_t h = views_hash();
+        if (const auto it = view_index_.find(h); it != view_index_.end() && views_match(*view_pool_[it->second].block)) {
+            draw_views_ = view_pool_[it->second].block;
+            return;
+        }
+        std::size_t slot = view_pool_.size();
+        for (std::size_t n = 0; n < view_pool_.size(); ++n) {
+            const std::size_t i = (view_cursor_ + n) % view_pool_.size();
+            if (view_pool_[i].block.use_count() == 1) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == view_pool_.size()) {
+            if (view_pool_.size() >= kViewPool) {
+                auto views = std::make_shared<leonida::DrawViews>();
+                views->render_targets = render_targets_;
+                views->vertex_buffers = vertex_buffers_;
+                views->render_target_count = render_target_count_;
+                draw_views_ = std::move(views);
+                return;
+            }
+            view_pool_.push_back({std::make_shared<leonida::DrawViews>(), 0});
+        } else if (const auto old = view_index_.find(view_pool_[slot].hash);
+                   old != view_index_.end() && old->second == slot) {
+            view_index_.erase(old);
+        }
+        ViewBlock& b = view_pool_[slot];
+        b.block->render_targets = render_targets_;
+        b.block->vertex_buffers = vertex_buffers_;
+        b.block->render_target_count = render_target_count_;
+        b.hash = h;
+        view_index_[h] = std::uint32_t(slot);
+        view_cursor_ = slot + 1;
+        draw_views_ = b.block;
     }
 
     bool any_nonempty_viewport() const {
@@ -2221,6 +2400,33 @@ public:
         return objects;
     }
 
+    static std::vector<std::pair<std::uint64_t, std::uint32_t>> submission_tables(
+        const std::vector<const GraphicsCommandList*>& lists) {
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> out;
+        if (!table_dedup_on()) {
+            std::map<std::uint64_t, std::uint32_t> tables;
+            for (const GraphicsCommandList* list : lists)
+                for (const auto& [table, descriptors] : list->tables())
+                    tables[table] = std::max(tables[table], descriptors);
+            out.assign(tables.begin(), tables.end());
+            return out;
+        }
+        std::size_t total = 0;
+        for (const GraphicsCommandList* list : lists) total += list->tables().size();
+        out.reserve(total);
+        for (const GraphicsCommandList* list : lists) out.insert(out.end(), list->tables().begin(), list->tables().end());
+        std::sort(out.begin(), out.end());
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            if (kept && out[kept - 1].first == out[i].first)
+                out[kept - 1].second = std::max(out[kept - 1].second, out[i].second);
+            else
+                out[kept++] = out[i];
+        }
+        out.resize(kept);
+        return out;
+    }
+
     static leonida::MetalQueue::PinFn fence_pin(ID3D12Fence* fence) {
         return [fence]() -> std::shared_ptr<void> {
             fence->AddRef();
@@ -2298,10 +2504,7 @@ public:
             return;
         }
         {
-            std::map<std::uint64_t, std::uint32_t> tables;
-            for (const GraphicsCommandList* list : graphics)
-                for (const auto& [table, descriptors] : list->tables())
-                    tables[table] = std::max(tables[table], descriptors);
+            const auto tables = submission_tables(graphics);
             if (!tables.empty()) {
                 const auto start = std::chrono::steady_clock::now();
                 for (const auto& [table, descriptors] : tables) {
@@ -2318,6 +2521,8 @@ public:
                         .count()));
             }
         }
+        std::unordered_set<leonida::ResourceId> prepared;
+        const bool dedup = table_dedup_on();
         for (const auto* list : graphics) {
             for (const auto& command : list->commands().commands()) {
                 leonida::ResourceId resource = 0;
@@ -2327,12 +2532,14 @@ public:
                 } else if (const auto* b = std::get_if<leonida::TextureBarrier>(&command)) {
                     if (b->access_after & D3D12_BARRIER_ACCESS_SHADER_RESOURCE) resource = b->resource;
                 }
+                if (resource && dedup && !prepared.insert(resource).second) continue;
                 if (resource && !context_.prepare_sample_table(resource, 0)) {
                     last_result_ = leonida::ReplayResult::unresolved_resource;
                     d3d12_trace::record(method, "failed");
                     return;
                 }
             }
+            if (list->needs_all_sampled_views() && dedup && !prepared.insert(0).second) continue;
             if (list->needs_all_sampled_views() && !context_.prepare_sample_table(0, 0)) {
                 last_result_ = leonida::ReplayResult::unresolved_resource;
                 d3d12_trace::record(method, "failed");

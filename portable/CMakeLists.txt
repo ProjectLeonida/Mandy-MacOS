@@ -29,3 +29,13 @@ target_link_libraries(gta6rt_d3d12_portable PUBLIC gta6rt_portable gta6rt_dxhead
 
 add_executable(portable_link_check tests/portable_link_check.cpp)
 target_link_libraries(portable_link_check PRIVATE gta6rt_d3d12_portable gta6rt_dxguids)
+
+enable_testing()
+add_executable(descriptor_table_opt_test tests/descriptor_table_opt_test.cpp)
+target_link_libraries(descriptor_table_opt_test PRIVATE gta6rt_portable)
+add_test(NAME portable_descriptor_table_opt COMMAND descriptor_table_opt_test)
+set_tests_properties(portable_descriptor_table_opt PROPERTIES TIMEOUT 120)
+add_executable(shader_index_cache_test tests/shader_index_cache_test.cpp)
+target_link_libraries(shader_index_cache_test PRIVATE gta6rt_portable)
+add_test(NAME portable_shader_index_cache COMMAND shader_index_cache_test)
+set_tests_properties(portable_shader_index_cache PROPERTIES TIMEOUT 120)

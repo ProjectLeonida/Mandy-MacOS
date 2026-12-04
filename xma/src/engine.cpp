@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -37,6 +38,10 @@ constexpr uint32_t kCmdEnableXmas = 6;
 constexpr uint32_t kCmdDisableXma = 7;
 constexpr uint32_t kCmdDisableXmas = 8;
 constexpr uint32_t kCmdAdvanceXmaRead = 18;
+
+constexpr uint64_t kPollNs = 2'000'000;
+constexpr uint64_t kConsumerPollNs = 8'000'000;
+constexpr uint32_t kMaxWorkers = 8;
 
 uint64_t now_ns() {
     return static_cast<uint64_t>(
@@ -111,6 +116,46 @@ void copy_bits(uint8_t* dst, uint32_t dbit, const uint8_t* src, uint32_t sbit, u
     }
 }
 
+uint32_t peek_bits(const uint8_t* p, uint32_t bit, uint32_t n) {
+    const uint32_t first = bit >> 3, last = (bit + n - 1) >> 3;
+    uint32_t v = 0;
+    for (uint32_t i = first; i <= last; ++i) v = (v << 8) | p[i];
+    return (v >> ((last - first + 1) * 8 - (bit & 7) - n)) & ((1u << n) - 1u);
+}
+
+void put_bits(uint8_t* dst, uint32_t dbit, uint32_t v, uint32_t n) {
+    const uint32_t used = dbit & 7, room = 8 - used - n;
+    const uint32_t keep = used ? (dst[dbit >> 3] & (0xFF00u >> used)) : 0u;
+    dst[dbit >> 3] = static_cast<uint8_t>(keep | (v << room) | ((1u << room) - 1u));
+}
+
+void append_bits(uint8_t* dst, uint32_t dbit, const uint8_t* src, uint32_t sbit, uint32_t n) {
+    if (n && (dbit & 7)) {
+        const uint32_t k = std::min(n, 8 - (dbit & 7));
+        put_bits(dst, dbit, peek_bits(src, sbit, k), k);
+        dbit += k, sbit += k, n -= k;
+    }
+    const uint32_t shift = sbit & 7;
+    const uint8_t* s = src + (sbit >> 3);
+    uint8_t* d = dst + (dbit >> 3);
+    while (n >= 64) {
+        uint64_t w;
+        std::memcpy(&w, s, 8);
+        w = __builtin_bswap64(w);
+        if (shift) w = (w << shift) | (s[8] >> (8 - shift));
+        w = __builtin_bswap64(w);
+        std::memcpy(d, &w, 8);
+        s += 8, d += 8, n -= 64;
+    }
+    while (n >= 8) {
+        const uint32_t hi = s[0];
+        const uint32_t lo = shift ? s[1] : 0;
+        *d = static_cast<uint8_t>(((hi << shift) | (lo >> (8 - shift))) & 0xFFu);
+        ++s, ++d, n -= 8;
+    }
+    if (n) put_bits(d, 0, peek_bits(s, shift, n), n);
+}
+
 struct DecoderFree {
     void operator()(Gta6rtXmaDecoder* d) const noexcept { gta6rt_xma_decoder_destroy(d); }
 };
@@ -158,6 +203,27 @@ struct Stats {
     std::atomic<uint32_t> active{0}, peak_active{0}, workers{0};
 };
 
+struct alignas(64) Cell {
+    std::atomic<uint64_t> frames{0}, samples_out{0}, decode_ns{0};
+};
+
+struct alignas(64) Lane {
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    bool kick = false;
+    std::atomic<bool> asleep{false};
+    std::atomic<uint32_t> active{0};
+    std::unique_ptr<std::atomic<uint64_t>[]> dirty;
+    uint32_t words = 0;
+};
+
+enum class Wait { Consumer, Title };
+
+void bump(std::atomic<uint64_t>& shared, std::atomic<uint64_t>* own, uint64_t n) {
+    if (own) own->store(own->load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+    else shared.fetch_add(n);
+}
+
 class Engine {
 public:
     ~Engine() { unbind(); }
@@ -178,8 +244,24 @@ public:
         snaps_.swap(snaps);
         gens_.swap(gens);
         bind_ns_ = now_ns();
+        fast_ = env_int("GTA6RT_AUDIO_XMA_FAST", 0) == 1;
+        wake_ = env_int("GTA6RT_AUDIO_XMA_WAKE", 0) == 1;
+        gta6rt_xma_decoder_set_fast(fast_ ? 1 : 0);
+        lane_count_ = wake_ ? static_cast<uint32_t>(worker_count()) : 0;
+        for (uint32_t k = 0; k < lane_count_; ++k) {
+            Lane& lane = lanes_[k];
+            lane.words = ((count + lane_count_ - 1) / lane_count_ + 63) / 64;
+            lane.dirty = std::make_unique<std::atomic<uint64_t>[]>(lane.words);
+            lane.active.store(0);
+            lane.asleep.store(false);
+            lane.kick = false;
+        }
         logf("decoding SHAPE XMA on the host: %u contexts, %d workers on demand, activity log %s", count,
              worker_count(), log_enabled() ? "on" : "off (GTA6RT_XMA_LOG=1)");
+        if (fast_ || wake_) {
+            logf("frame path %s, workers woken %s", fast_ ? "word bit reader" : "byte bit reader",
+                 wake_ ? "per voice" : "all on every ADVANCE");
+        }
         return 0;
     }
 
@@ -233,13 +315,13 @@ public:
         out->enables = stats_.enables.load();
         out->disables = stats_.disables.load();
         out->advances = stats_.advances.load();
-        out->frames = stats_.frames.load();
-        out->samples_out = stats_.samples_out.load();
+        out->frames = total(&Cell::frames, stats_.frames);
+        out->samples_out = total(&Cell::samples_out, stats_.samples_out);
         out->loops = stats_.loops.load();
         out->decode_errors = stats_.decode_errors.load();
         out->state_imports = stats_.state_imports.load();
         out->starved = stats_.starved.load();
-        out->decode_ns = stats_.decode_ns.load();
+        out->decode_ns = total(&Cell::decode_ns, stats_.decode_ns);
         out->active = stats_.active.load();
         out->peak_active = stats_.peak_active.load();
         out->workers = stats_.workers.load();
@@ -251,6 +333,31 @@ private:
     Ctx ctx_locked(uint32_t i) const { return (words_ && i < count_) ? Ctx{words_ + 16u * i} : Ctx{}; }
 
     uint8_t* span(uint32_t apu, std::size_t len) const { return span_ ? span_(user_, apu, len) : nullptr; }
+
+    uint64_t total(std::atomic<uint64_t> Cell::* own, const std::atomic<uint64_t>& shared) const {
+        uint64_t n = shared.load();
+        for (const Cell& c : cells_) n += (c.*own).load(std::memory_order_relaxed);
+        return n;
+    }
+
+    bool lane_dirty(const Lane& lane) const {
+        for (uint32_t w = 0; w < lane.words; ++w) {
+            if (lane.dirty[w].load()) return true;
+        }
+        return false;
+    }
+
+    void mark(uint32_t i) {
+        Lane& lane = lanes_[i % lane_count_];
+        const uint32_t r = i / lane_count_;
+        lane.dirty[r >> 6].fetch_or(1ull << (r & 63));
+        if (!lane.asleep.exchange(false)) return;
+        {
+            std::lock_guard lock(lane.mutex);
+            lane.kick = true;
+        }
+        lane.cv.notify_one();
+    }
 
     void enable(uint32_t i) {
         std::shared_lock table(table_);
@@ -273,6 +380,8 @@ private:
                 uint32_t peak = stats_.peak_active.load();
                 while (n > peak && !stats_.peak_active.compare_exchange_weak(peak, n)) {}
                 slots_[i]->active.store(true);
+                if (wake_) lanes_[i % lane_count_].active.fetch_add(1);
+                if (fast_) v->pcm.reserve(8192);
             } else if (v->format != format) {
                 v->format = format;
                 v->decoder.reset();
@@ -293,6 +402,11 @@ private:
                      ctx.field(3, 0, 26), ctx.field(4, 0, 26), ctx.field(1, 12, 2), ctx.field(1, 17, 3),
                      ctx.field(0, 22, 5), ctx.get(7), (now_ns() - bind_ns_) / 1e9);
             }
+        }
+        if (wake_) {
+            start_workers();
+            mark(i);
+            return;
         }
         start_workers_and_wake();
     }
@@ -315,6 +429,7 @@ private:
         v.reset();
         slots_[i]->active.store(false);
         stats_.active.fetch_sub(1);
+        if (wake_) lanes_[i % lane_count_].active.fetch_sub(1);
     }
 
     void advance(uint32_t i, uint32_t blocks) {
@@ -329,7 +444,9 @@ private:
             ctx.set_field(9, 0, 5, (ctx.field(9, 0, 5) + blocks % size) % size);
             if (blocks > 0) ctx.set_field(1, 31, 1, 1);
         }
-        if (slots_[i]->active.load()) wake_workers();
+        if (!slots_[i]->active.load()) return;
+        if (wake_) mark(i);
+        else wake_workers();
     }
 
     struct Input {
@@ -408,6 +525,15 @@ private:
 
     void publish_state(uint32_t i, Voice& v) {
         if (!v.decoder || v.state.empty()) return;
+        if (fast_) {
+            Snapshot& s = *snaps_[i];
+            std::lock_guard lock(s.mutex);
+            s.state.resize(v.state.size());
+            if (gta6rt_xma_decoder_export(v.decoder.get(), s.state.data(), s.state.size()) != GTA6RT_XMA_OK) return;
+            s.generation = v.generation;
+            s.format = v.format;
+            return;
+        }
         if (gta6rt_xma_decoder_export(v.decoder.get(), v.state.data(), v.state.size()) != GTA6RT_XMA_OK) return;
         Snapshot& s = *snaps_[i];
         std::lock_guard lock(s.mutex);
@@ -418,7 +544,7 @@ private:
 
     // Decodes the frame at the context's read offset and queues the subframes the context selects. Returns false
     // when nothing can progress until the title changes the context (input ran dry, or a frame waits for data).
-    bool step(uint32_t i, Ctx ctx, Voice& v) {
+    bool step(uint32_t i, Ctx ctx, Voice& v, Cell* cell) {
         for (int guard = 0; guard < 8; ++guard) {
             const uint32_t valid = ctx.field(0, 20, 2);
             if (v.ended) {
@@ -463,7 +589,7 @@ private:
             uint32_t rel = std::max(offset % kPacketBits, first);
             uint32_t pos = first, index = 0;
             while (index < fc && pos < rel) {
-                const uint32_t len = read_bits(pkt, pos, 15);
+                const uint32_t len = fast_ ? peek_bits(pkt, pos, 15) : read_bits(pkt, pos, 15);
                 if (len == 0 || len == 0x7FFFu) break;
                 pos += len;
                 ++index;
@@ -490,23 +616,33 @@ private:
                 return true;
             };
             uint8_t synth[kPacketBytes];
-            std::memset(synth, 0xFF, sizeof(synth));
-            auto gather = [&](uint32_t n) {
+            if (!fast_) std::memset(synth, 0xFF, sizeof(synth));
+            auto gather = [&](uint32_t n, auto copy) {
                 uint32_t dst = kHeaderBits, s = 0, from = seg_from[0];
                 while (n) {
                     const uint32_t take = std::min(n, kPacketBits - from);
-                    copy_bits(synth, dst, segs[s], from, take);
+                    copy(synth, dst, segs[s], from, take);
                     dst += take, n -= take;
                     if (n) from = seg_from[++s];
                 }
+            };
+            auto head = [&]() {
+                uint32_t value = 0, n = 15, s = 0, from = seg_from[0];
+                while (n) {
+                    const uint32_t take = std::min(n, kPacketBits - from);
+                    value = (value << take) | peek_bits(segs[s], from, take);
+                    n -= take;
+                    if (n) from = seg_from[++s];
+                }
+                return value;
             };
             if (avail < 15 && !extend()) {
                 v.starved = true;
                 stats_.starved.fetch_add(1);
                 return false;
             }
-            gather(15);
-            const uint32_t len = read_bits(synth, kHeaderBits, 15);
+            if (!fast_) gather(15, copy_bits);
+            const uint32_t len = fast_ ? head() : read_bits(synth, kHeaderBits, 15);
             if (len < 16 || len > kMaxFrameBits) {
                 voice_error(i, v, "frame length %u at bit %u of packet %u: moved to the next packet", len, rel, p);
                 move_to_packet(next_packet);
@@ -524,7 +660,8 @@ private:
             synth[1] = 0;
             synth[2] = 1;
             synth[3] = 0;
-            gather(len);
+            if (fast_) gather(len, append_bits);
+            else gather(len, copy_bits);
 
             const uint32_t loops = ctx.field(0, 12, 8);
             const bool loop_end = loops > 0 && offset == std::max(kHeaderBits, ctx.field(4, 0, 26));
@@ -535,7 +672,7 @@ private:
             if (ensure_decoder(i, ctx, v)) {
                 const uint64_t t0 = now_ns();
                 st = gta6rt_xma_decoder_packet(v.decoder.get(), synth, frame, kFrameSamples * ch, &frames);
-                stats_.decode_ns.fetch_add(now_ns() - t0);
+                bump(stats_.decode_ns, cell ? &cell->decode_ns : nullptr, now_ns() - t0);
             }
             if (st != GTA6RT_XMA_OK || frames != 1) {
                 if (v.decoder) {
@@ -548,7 +685,7 @@ private:
                 publish_state(i, v);
             }
             ++v.frames;
-            stats_.frames.fetch_add(1);
+            bump(stats_.frames, cell ? &cell->frames : nullptr, 1);
 
             uint32_t begin = 0, end = 4;
             if (v.initial_pending) {
@@ -583,23 +720,25 @@ private:
         return false;
     }
 
-    void pump(uint32_t i, Ctx ctx, Voice& v, std::mutex& ring_lock) {
+    Wait pump(uint32_t i, Ctx ctx, Voice& v, std::mutex& ring_lock, Cell* cell) {
         const uint32_t size = ctx.field(0, 22, 5);
-        if (size == 0 || ctx.field(1, 31, 1) == 0) return;
+        if (size == 0) return Wait::Title;
+        if (ctx.field(1, 31, 1) == 0) return Wait::Consumer;
         uint8_t* ring = span(ctx.get(7), std::size_t(size) * kBlockBytes);
         if (!ring) {
             voice_error(i, v, "output ring %08x (%u blocks) is not APU memory: no output", ctx.get(7), size);
-            return;
+            return Wait::Title;
         }
-        for (uint32_t n = 0; n < size && ctx.field(1, 31, 1) == 1; ++n) {
+        bool open = true;
+        for (uint32_t n = 0; n < size && (open = ctx.field(1, 31, 1) == 1); ++n) {
             int guard = 0;
             while (v.queued() < kBlockSamples && guard++ < 64) {
-                if (!step(i, ctx, v)) break;
+                if (!step(i, ctx, v, cell)) break;
             }
-            if (v.queued() == 0) return;
-            if (v.queued() < kBlockSamples && !v.ended) return;
+            if (v.queued() == 0) return Wait::Title;
+            if (v.queued() < kBlockSamples && !v.ended) return Wait::Title;
             std::lock_guard rl(ring_lock);
-            if (ctx.field(1, 31, 1) == 0) return;
+            if (ctx.field(1, 31, 1) == 0) return Wait::Consumer;
             const uint32_t write = ctx.field(0, 27, 5) % size;
             uint8_t* out = ring + std::size_t(write) * kBlockBytes;
             const std::size_t take = std::min<std::size_t>(kBlockSamples, v.queued());
@@ -607,7 +746,7 @@ private:
             if (take < kBlockSamples) std::memset(out + take * 2, 0, (kBlockSamples - take) * 2);
             v.pcm_read += take;
             v.samples += take;
-            stats_.samples_out.fetch_add(take);
+            bump(stats_.samples_out, cell ? &cell->samples_out : nullptr, take);
             if (v.pcm_read > 4096) {
                 v.pcm.erase(v.pcm.begin(), v.pcm.begin() + static_cast<std::ptrdiff_t>(v.pcm_read));
                 v.pcm_read = 0;
@@ -616,26 +755,59 @@ private:
             ctx.set_field(0, 27, 5, next);
             if (next == ctx.field(9, 0, 5) % size) ctx.set_field(1, 31, 1, 0);
         }
+        return open ? Wait::Title : Wait::Consumer;
+    }
+
+    Wait pump_slot(uint32_t i, Cell* cell) {
+        if (!slots_[i]->active.load(std::memory_order_relaxed)) return Wait::Consumer;
+        std::lock_guard lock(slots_[i]->mutex);
+        auto& v = slots_[i]->voice;
+        if (!v) return Wait::Consumer;
+        try {
+            return pump(i, ctx_locked(i), *v, slots_[i]->ring, cell);
+        } catch (const std::bad_alloc&) {
+            voice_error(i, *v, "out of memory: voice retired");
+            v.reset();
+            slots_[i]->active.store(false);
+            stats_.active.fetch_sub(1);
+            if (wake_) lanes_[i % lane_count_].active.fetch_sub(1);
+            ctx_locked(i).set_field(2, 26, 6, kErrorInputInvalid | 32u);
+        }
+        return Wait::Consumer;
     }
 
     void pump_share(uint32_t k, uint32_t n) {
         std::shared_lock table(table_);
         if (!words_) return;
-        for (uint32_t i = k; i < count_; i += n) {
-            if (!slots_[i]->active.load(std::memory_order_relaxed)) continue;
-            std::lock_guard lock(slots_[i]->mutex);
-            auto& v = slots_[i]->voice;
-            if (!v) continue;
-            try {
-                pump(i, ctx_locked(i), *v, slots_[i]->ring);
-            } catch (const std::bad_alloc&) {
-                voice_error(i, *v, "out of memory: voice retired");
-                v.reset();
-                slots_[i]->active.store(false);
-                stats_.active.fetch_sub(1);
-                ctx_locked(i).set_field(2, 26, 6, kErrorInputInvalid | 32u);
+        Cell* cell = fast_ ? &cells_[k] : nullptr;
+        for (uint32_t i = k; i < count_; i += n) pump_slot(i, cell);
+    }
+
+    Wait pump_lane(uint32_t k, uint32_t n, bool scan) {
+        std::shared_lock table(table_);
+        if (!words_) return Wait::Consumer;
+        Lane& lane = lanes_[k];
+        Cell* cell = fast_ ? &cells_[k] : nullptr;
+        Wait need = Wait::Consumer;
+        if (scan) {
+            for (uint32_t w = 0; w < lane.words; ++w) {
+                if (lane.dirty[w].load(std::memory_order_relaxed)) lane.dirty[w].exchange(0);
+            }
+            for (uint32_t i = k; i < count_; i += n) {
+                if (pump_slot(i, cell) == Wait::Title) need = Wait::Title;
+            }
+            return need;
+        }
+        for (uint32_t w = 0; w < lane.words; ++w) {
+            if (!lane.dirty[w].load(std::memory_order_relaxed)) continue;
+            uint64_t bits = lane.dirty[w].exchange(0);
+            while (bits) {
+                const uint32_t i = k + (w * 64 + static_cast<uint32_t>(std::countr_zero(bits))) * n;
+                bits &= bits - 1;
+                if (i < count_ && pump_slot(i, cell) == Wait::Title) need = Wait::Title;
             }
         }
+        return need;
     }
 
     void summary(const char* why) const {
@@ -643,10 +815,23 @@ private:
              "imports %llu starved %llu errors %llu decode %.1f ms",
              why, (unsigned long long)stats_.enables.load(), (unsigned long long)stats_.disables.load(),
              (unsigned long long)stats_.advances.load(), stats_.active.load(), stats_.peak_active.load(),
-             (unsigned long long)stats_.frames.load(), (unsigned long long)stats_.samples_out.load(),
+             (unsigned long long)total(&Cell::frames, stats_.frames),
+             (unsigned long long)total(&Cell::samples_out, stats_.samples_out),
              (unsigned long long)stats_.loops.load(), (unsigned long long)stats_.state_imports.load(),
              (unsigned long long)stats_.starved.load(), (unsigned long long)stats_.decode_errors.load(),
-             stats_.decode_ns.load() / 1e6);
+             total(&Cell::decode_ns, stats_.decode_ns) / 1e6);
+    }
+
+    void start_workers() {
+        if (started_.load(std::memory_order_acquire)) return;
+        std::lock_guard lock(worker_mutex_);
+        if (!workers_.empty()) return;
+        const uint32_t n = lane_count_;
+        for (uint32_t k = 0; k < n; ++k) {
+            workers_.emplace_back([this, k, n](std::stop_token stop) { lane_worker(stop, k, n); });
+        }
+        stats_.workers.store(n);
+        started_.store(true, std::memory_order_release);
     }
 
     void start_workers_and_wake() {
@@ -678,10 +863,51 @@ private:
             std::lock_guard lock(worker_mutex_);
             for (auto& w : workers_) w.request_stop();
             join.swap(workers_);
+            started_.store(false, std::memory_order_release);
         }
         cv_.notify_all();
         join.clear();
         stats_.workers.store(0);
+    }
+
+    bool summary_due(uint64_t* next, uint64_t* last_frames, int interval) {
+        if (!log_enabled() || now_ns() < *next) return false;
+        *next = now_ns() + uint64_t(std::max(interval, 1)) * 1000000000ull;
+        const uint64_t frames = total(&Cell::frames, stats_.frames);
+        if (frames == *last_frames && !stats_.active.load()) return false;
+        *last_frames = frames;
+        return true;
+    }
+
+    void lane_worker(std::stop_token stop, uint32_t k, uint32_t n) {
+        Lane& lane = lanes_[k];
+        const int interval = env_int("GTA6RT_XMA_LOG_INTERVAL", 10);
+        uint64_t next_summary = now_ns() + uint64_t(std::max(interval, 1)) * 1000000000ull;
+        uint64_t last_frames = 0, next_scan = 0;
+        while (!stop.stop_requested()) {
+            const bool scan = now_ns() >= next_scan;
+            const Wait need = pump_lane(k, n, scan);
+            const uint64_t now = now_ns();
+            if (scan) next_scan = now + (need == Wait::Title ? kPollNs : kConsumerPollNs);
+            else if (need == Wait::Title) next_scan = std::min(next_scan, now + kPollNs);
+            if (k == 0 && summary_due(&next_summary, &last_frames, interval)) {
+                std::shared_lock table(table_);
+                summary("summary");
+            }
+            lane.asleep.store(true);
+            if (lane_dirty(lane)) {
+                lane.asleep.store(false);
+                continue;
+            }
+            std::unique_lock lock(lane.mutex);
+            if (lane.active.load() == 0) {
+                lane.cv.wait(lock, stop, [&] { return lane.kick; });
+            } else if (next_scan > now) {
+                lane.cv.wait_for(lock, stop, std::chrono::nanoseconds(next_scan - now), [&] { return lane.kick; });
+            }
+            lane.kick = false;
+            lane.asleep.store(false);
+        }
     }
 
     void worker(std::stop_token stop, uint32_t k, uint32_t n) {
@@ -692,8 +918,8 @@ private:
             pump_share(k, n);
             if (k == 0 && log_enabled() && now_ns() >= next_summary) {
                 next_summary = now_ns() + uint64_t(std::max(interval, 1)) * 1000000000ull;
-                if (stats_.frames.load() != last_frames || stats_.active.load()) {
-                    last_frames = stats_.frames.load();
+                if (total(&Cell::frames, stats_.frames) != last_frames || stats_.active.load()) {
+                    last_frames = total(&Cell::frames, stats_.frames);
                     std::shared_lock table(table_);
                     summary("summary");
                 }
@@ -727,6 +953,13 @@ private:
     std::condition_variable_any cv_;
     std::vector<std::jthread> workers_;
     uint64_t wake_seq_ = 0;
+
+    bool fast_ = false;
+    bool wake_ = false;
+    uint32_t lane_count_ = 0;
+    std::atomic<bool> started_{false};
+    Cell cells_[kMaxWorkers];
+    Lane lanes_[kMaxWorkers];
 };
 
 Engine& engine() {

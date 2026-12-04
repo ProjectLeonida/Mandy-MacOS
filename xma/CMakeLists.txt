@@ -74,7 +74,7 @@ target_compile_definitions(gta6rt_xma INTERFACE GTA6RT_HAVE_XMA=1)
 target_link_libraries(gta6rt_xma PUBLIC gta6rt_xma_decoder)
 
 if(GTA6RT_XMA_TESTS)
-  foreach(_t xma_engine_test)
+  foreach(_t xma_engine_test xma_opt_test xma_opt_bench)
     add_executable(${_t} tests/${_t}.cpp)
     target_include_directories(${_t} PRIVATE tests)
     target_link_libraries(${_t} PRIVATE gta6rt_xma)

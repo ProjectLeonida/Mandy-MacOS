@@ -175,15 +175,28 @@ bool expand_rect_vertices(std::span<const std::uint8_t> src, std::uint32_t strid
     out.vertices.assign(std::size_t(rects) * 4 * stride, 0);
     out.indices.clear();
     out.corners.clear();
+    out.indices.reserve(std::size_t(rects) * 6);
+    out.corners.reserve(rects);
+    struct Float {
+        std::uint32_t offset;
+        Kind kind;
+        int count;
+    };
+    std::vector<Float> floats;
+    floats.reserve(elements.size());
     int position = -1;
+    Kind position_kind = Kind::f32;
     for (std::size_t i = 0; i < elements.size(); ++i) {
         int n;
         Kind k;
-        if (components(elements[i].format, n, k) && (k == Kind::f32 || k == Kind::f16) && n >= 2 &&
+        if (!components(elements[i].format, n, k)) continue;
+        if (position < 0 && (k == Kind::f32 || k == Kind::f16) && n >= 2 &&
             elements[i].offset + 2 * bytes_of(k) <= stride) {
             position = int(i);
-            break;
+            position_kind = k;
         }
+        const int inside = int((stride > elements[i].offset ? stride - elements[i].offset : 0) / bytes_of(k));
+        floats.push_back({elements[i].offset, k, std::min(n, inside)});
     }
     for (std::uint32_t r = 0; r < rects; ++r) {
         const std::uint8_t* v[3];
@@ -194,12 +207,9 @@ bool expand_rect_vertices(std::span<const std::uint8_t> src, std::uint32_t strid
         }
         int corner = 1;
         if (position >= 0) {
-            int n;
-            Kind k;
-            components(elements[position].format, n, k);
             std::array<std::array<float, 2>, 3> xy{};
             for (int j = 0; j < 3; ++j)
-                for (int c = 0; c < 2; ++c) xy[j][c] = read_comp(v[j] + elements[position].offset, k, c);
+                for (int c = 0; c < 2; ++c) xy[j][c] = read_comp(v[j] + elements[position].offset, position_kind, c);
             corner = right_angle(xy);
         }
         const int a = (corner + 2) % 3, b = (corner + 1) % 3;
@@ -207,15 +217,11 @@ bool expand_rect_vertices(std::span<const std::uint8_t> src, std::uint32_t strid
         for (int j = 0; j < 3; ++j) std::memcpy(dst + j * stride, v[j], stride);
         std::uint8_t* fourth = dst + 3 * stride;
         std::memcpy(fourth, v[a], stride);
-        for (const CpuElement& e : elements) {
-            int n;
-            Kind k;
-            if (!components(e.format, n, k)) continue;
-            const int inside = int((stride > e.offset ? stride - e.offset : 0) / bytes_of(k));
-            for (int c = 0; c < std::min(n, inside); ++c) {
-                const float value = read_comp(v[a] + e.offset, k, c) + read_comp(v[b] + e.offset, k, c) -
-                                    read_comp(v[corner] + e.offset, k, c);
-                write_comp(fourth + e.offset, k, c, value);
+        for (const Float& e : floats) {
+            for (int c = 0; c < e.count; ++c) {
+                const float value = read_comp(v[a] + e.offset, e.kind, c) + read_comp(v[b] + e.offset, e.kind, c) -
+                                    read_comp(v[corner] + e.offset, e.kind, c);
+                write_comp(fourth + e.offset, e.kind, c, value);
             }
         }
         for (std::uint8_t t : triangle_corners(corner)) out.indices.push_back(r * 4 + t);
@@ -241,6 +247,7 @@ bool members_of(const std::string& src, const std::string& name, std::vector<Mem
 bool fetch_expr(std::uint32_t format, const std::string& member_type, const std::string& ptr, std::string& out) {
     const std::string bt = base_type(member_type);
     const int n = vector_size(member_type);
+    if (n < 1 || n > 4) return false;
     std::string v4;
     if (bt == "float" || bt == "half") {
         switch (format) {

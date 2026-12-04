@@ -47,6 +47,7 @@ import wround_halves  # noqa: E402  (translator-fork)
 import lanes_in_thread  # noqa: E402  (translator-fork)
 import lanes_cs  # noqa: E402  (translator-fork)
 import draw_index  # noqa: E402  (translator-fork)
+import lean_emit  # noqa: E402  (translator-fork)
 import wave64_halves  # noqa: E402
 import spirv_loop_guard  # noqa: E402
 
@@ -16837,6 +16838,7 @@ def assemble(gen):
     for (kind, r), p in gen.reg_ptrs.items():
         arr = "%vgpr" if kind == "vgpr" else "%sgpr"
         fn.append(f"{p} = OpAccessChain %_ptr_Function_uint {arr} {gen.cu(r)}")
+    fn += lean_emit.entry(gen)
     # Spill pointers last: a spilled value's type may be declared anywhere above.
     types += [f"{ptr} = OpTypePointer Function {t}" for t, ptr in gen.x_ptr_types.items()]
     helpers = (gen.desc_fn or []) + (gen.fmt_fn or []) + (gen.fmt_enc_fn or [])
@@ -18361,6 +18363,7 @@ def translate(path):
     else:
         check_printed_encodings(path, info)
     g = Gen(stage, hoist_reg_ptrs=True, cache_active=True)
+    lean_emit.install(g)
     g.vcc_scalar_pointer = any(i["op"].startswith("s_load_dword") and len(i["args"]) >= 2 and
                                i["args"][1].get("t") == "vcc" for i in insns)
     g.exec_static_true = not any(writes_exec(i) for i in insns)
@@ -18659,7 +18662,9 @@ def translate(path):
         g.fit_shared_memory()
         end = next((k for k, ins in enumerate(insns) if base_op(ins["op"]) == "s_endpgm"), len(insns))
         g.exec_changes = any(g.may_write_exec(ins) for ins in insns[:end])
+        lean_emit.begin(g)
         g.insns(insns[:end])
+        lean_emit.finish(g)
         translate.last_gen = g
         return finish_module(g)
 
@@ -18898,6 +18903,7 @@ def translate(path):
         g.desc_cache.clear()
         g._active_ssa = None            # a cached lookup is only good inside the block that made it
         g.sgpr_imm.clear()
+        lean_emit.begin(g)
         cur = n
         while True:
             term, body = None, blocks[cur]
@@ -18985,6 +18991,7 @@ def translate(path):
             if plan is not None and n in plan["sync_free_blocks"]:
                 assert not any("OpControlBarrier" in l for l in g.body), \
                     "wave64 emulation: unexpected OpControlBarrier in sync-free multi-wave block"
+        lean_emit.finish(g)
         lines = [l.strip() for l in g.body]
         if g.x_marks:
             cuts = [0] + [i for i, _ in g.x_marks] + [len(lines)]
@@ -19010,6 +19017,7 @@ _DEF = re.compile(r"(%\w+) = (Op\w+)(?: (%\w+))?")
 
 def finish_module(g):
     text = assemble(g)
+    lean_emit.survey(g, text)
     if OPT_SPIRV:
         import spirv_opt
         text = spirv_opt.optimize(text)
@@ -19971,6 +19979,7 @@ def main():
     lanes_in_thread.add_arguments(ap)
     lanes_cs.add_arguments(ap)
     draw_index.add_arguments(ap)
+    lean_emit.add_arguments(ap)
     ap.add_argument("--uniform-votes", action="store_true",
                     help="translator-fork: under --wave64-emulate, in workgroups of whole waves, a vote over a lane mask "
                          "whose bit is the same in all 64 lanes and a v_readfirstlane/v_readlane of a VGPR that is the "
@@ -20065,6 +20074,7 @@ def main():
     lanes_in_thread.configure(a)
     lanes_cs.configure(a)
     draw_index.configure(a)
+    lean_emit.configure(a)
     wave64_emulate_opt.BARRIER_TAIL = a.barrier_tail
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback
@@ -20146,7 +20156,7 @@ def main():
     for i, p in enumerate(files, 1):
         name = os.path.splitext(os.path.basename(p))[0]
         try:
-            asm = translate(p)
+            asm = lean_emit.twice(translate, p)
         except FileNotFoundError as e:
             # Optional inputs have fallbacks in translate(). A failed required read must also
             # retire this shader's previous module and index entry on a retry.

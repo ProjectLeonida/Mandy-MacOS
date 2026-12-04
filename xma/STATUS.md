@@ -181,8 +181,8 @@ the 151 vehicle-engine banks above.
 ### Decoder
 
 `third_party/xma` is the crate leonida's `runtime/xma_decoder` uses (omonkeyz/xbox-emulator@27122f7, a Rust port of
-FFmpeg's wmaprodec, LGPL-2.1+), fetched once and vendored. I added three accessor methods for the inter-frame state;
-see `third_party/xma/LOCAL_CHANGES.md`. `rust/` is a new C ABI over it:
+FFmpeg's wmaprodec, LGPL-2.1+), fetched once and vendored. I added three accessor methods for the inter-frame state
+and a single-load path in `Bits::peek`; see `third_party/xma/LOCAL_CHANGES.md`. `rust/` is a new C ABI over it:
 
 - one decoder per context;
 - one 2048-byte packet per call into a caller buffer;
@@ -231,6 +231,9 @@ Further behaviour:
   - 4 workers by default (`GTA6RT_XMA_THREADS`, 1-8), started at the first ENABLE;
   - contexts are split by index;
   - a pass runs every 2 ms while voices are active, and also on ENABLE/ADVANCE;
+  - with `GTA6RT_AUDIO_XMA_WAKE=1` (default 0) ENABLE/ADVANCE wake only the worker that owns the context, which pumps
+    only that context; each worker still scans its contexts every 2 ms, or every 8 ms while all of them wait for the
+    title to take blocks, and sleeps without a timer while it owns no enabled context;
   - the decoder is created on the worker, not in the title's SubmitCommand.
 - **Locking:** ADVANCE takes only a per-context ring lock (one index update), so it never waits for a decode.
   ENABLE and DISABLE take that voice's lock and can wait for the decode pass in progress on it (at most the frames
@@ -265,7 +268,9 @@ Further behaviour:
 
 ### Module tests (`tests/xma_engine_test`)
 
-15 of 15 pass on arm64 and on x86_64 under Rosetta; `tests/run_tests.sh <build> 90` runs them. They use synthetic
+15 of 15 pass on arm64 and on x86_64 under Rosetta; `tests/run_tests.sh <build> 90` runs them, and then
+`tests/xma_opt_test` (5 of 5: `GTA6RT_AUDIO_XMA_FAST` and `GTA6RT_AUDIO_XMA_WAKE` against both off, sample for sample
+and settled context record for record). They use synthetic
 XMA2 streams whose frames spill across packets, driven through `tests/title_driver.h`. That driver re-implements
 exe+0x785d0, 0x43a7440, 0x55cbd10, 0x78120 and 0x925e0 as listed in section 2.
 
@@ -348,6 +353,10 @@ under load average 24-67 from other workers.
 | whole process CPU per voice per second of audio (16-350 voices) | 0.78-1.17 ms | 0.74-1.23 ms |
 | 350 voices, aggregate decode throughput | 1,090-2,191× real time | 774-1,999× real time |
 
+- The table was measured without `GTA6RT_AUDIO_XMA_FAST`. With the switch the decoder gets the same padded
+  2048-byte packet and only the bit reader and the sample conversion change. On the synthetic test streams
+  (`tests/xma_opt_bench`, 64 voices mono 32 kHz, 2026-12-04) it takes the decoder call from 9.1 to 8.6 µs per frame
+  on arm64; Rosetta and real streams were not re-measured.
 - **Worst case for this title:** 350 contexts × 32 kHz mono, about 1 ms per voice-second, so about 0.35 of one core,
   natively or under Rosetta.
 - **Real-time playback** (consumer tick every 5 ms, 10 s) with 4 workers:
@@ -412,7 +421,8 @@ From `port/`:
 - `CMakeLists.txt`, `include/gta6rt/xma.h`, `src/engine.cpp`, `rust/` (Cargo.toml, Cargo.lock, src/lib.rs).
 - `third_party/xma/`: vendored crate, `LOCAL_CHANGES.md`, `UPSTREAM.sha256`.
 - `ORIGIN.md`.
-- `tests/`: `xma_engine_test.cpp`, `title_driver.h`, `synth_xma.h`, `run_tests.sh`.
+- `tests/`: `xma_engine_test.cpp`, `xma_opt_test.cpp`, `xma_opt_bench.cpp`, `title_driver.h`, `synth_xma.h`,
+  `run_tests.sh`.
 - `tools/`:
   - `awc_census.py`, `bink_audio_census.py`;
   - `xma_extract.py`, `xma_proof.py`;

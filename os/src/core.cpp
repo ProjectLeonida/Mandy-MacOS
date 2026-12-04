@@ -236,13 +236,133 @@ uint64_t monotonic_ns() {
     mach_timebase_info_data_t tb = timebase();
     uint64_t t = mach_absolute_time();
     if (tb.numer == tb.denom) return t;
-    return (uint64_t)((unsigned __int128)t * tb.numer / tb.denom);
+    return t / tb.denom * tb.numer + t % tb.denom * tb.numer / tb.denom;
 }
 
 uint64_t deadline_from_timeout(uint64_t timeout_ns) {
     if (timeout_ns == GTA6RT_WAIT_INFINITE) return UINT64_MAX;
     uint64_t now = monotonic_ns();
     return timeout_ns > UINT64_MAX - now - 1 ? UINT64_MAX - 1 : now + timeout_ns;
+}
+
+bool timer_slack() {
+    static const bool on = [] {
+        const char* e = getenv("GTA6RT_OS_TIMER_TRIM");
+        return !e || atoi(e) == 0;
+    }();
+    return on;
+}
+
+uint64_t trim_sync_ns(uint64_t ns) {
+    if (ns < 50000 || timer_slack()) return ns;
+    const uint64_t cut = ns / 9;
+    return ns - (cut < 1000000 ? cut : 1000000);
+}
+
+uint64_t trim_cond_ns(uint64_t ns) {
+    if (ns < 50000 || timer_slack()) return ns;
+    return ns - ns / 5;
+}
+
+bool env_flag(const char* name) {
+    const char* e = getenv(name);
+    return e && atoi(e) != 0;
+}
+
+namespace {
+
+struct Slack {
+    uint32_t ask[2][8];
+    uint32_t over[2][8];
+    bool seeded;
+};
+
+thread_local Slack t_slack[2];
+
+bool timer_adapt() {
+    static const bool on = env_flag("GTA6RT_OS_TIMER_ADAPT") && !timer_slack();
+    return on;
+}
+
+int slack_bucket(uint64_t ns) {
+    int b = 0;
+    for (uint64_t v = ns / 1000000; v && b < 7; v >>= 1) b++;
+    return b;
+}
+
+void slack_seed(int kind, Slack& s) {
+    for (int b = 0; b < 8; b++) {
+        const uint64_t mid = 750000ull << b;
+        const uint64_t ask = kind ? trim_cond_ns(mid) : trim_sync_ns(mid);
+        s.ask[0][b] = s.ask[1][b] = (uint32_t)ask;
+        s.over[0][b] = s.over[1][b] = (uint32_t)(mid - ask);
+    }
+    s.seeded = true;
+}
+
+} // namespace
+
+uint64_t timed_ask(int kind, uint64_t ns, uint64_t* t0) {
+    *t0 = 0;
+    if (timer_slack()) return ns;
+    if (!timer_adapt()) return kind ? trim_cond_ns(ns) : trim_sync_ns(ns);
+    if (ns < 50000) return ns;
+    Slack& s = t_slack[kind];
+    if (!s.seeded) slack_seed(kind, s);
+    const int b = slack_bucket(ns);
+    const int pick = (uint64_t)s.over[0][b] * s.ask[1][b] >= (uint64_t)s.over[1][b] * s.ask[0][b] ? 0 : 1;
+    const uint64_t a0 = s.ask[pick][b], o0 = s.over[pick][b];
+    uint64_t ask = (uint64_t)((unsigned __int128)ns * a0 / (a0 + o0));
+    if (ask < a0) ask = ns > o0 ? ns - o0 : 0;
+    if (ask < ns / 4) ask = ns / 4;
+    ask -= ask >> 9;
+    *t0 = monotonic_ns();
+    return ask;
+}
+
+void timed_done(int kind, uint64_t ns, uint64_t ask, uint64_t t0, bool expired) {
+    if (!t0 || !expired || ask < 500000 || ask > 0xffffffffull) return;
+    const uint64_t took = monotonic_ns() - t0;
+    const uint64_t over = took > ask ? took - ask : 0;
+    if (over > 50000000) return;
+    Slack& s = t_slack[kind];
+    const int b = slack_bucket(ns);
+    s.ask[1][b] = s.ask[0][b];
+    s.over[1][b] = s.over[0][b];
+    s.ask[0][b] = (uint32_t)ask;
+    s.over[0][b] = (uint32_t)over;
+}
+
+int cond_wait_ns(pthread_cond_t* cv, pthread_mutex_t* mx, uint64_t ns) {
+    uint64_t t0;
+    const uint64_t d = timed_ask(1, ns, &t0);
+    struct timespec ts = {(time_t)(d / 1000000000ull), (long)(d % 1000000000ull)};
+    const int rc = pthread_cond_timedwait_relative_np(cv, mx, &ts);
+    timed_done(1, ns, d, t0, rc == ETIMEDOUT);
+    return rc;
+}
+
+uint64_t env_num(const char* name, uint64_t def) {
+    const char* e = getenv(name);
+    return e && *e ? strtoull(e, nullptr, 0) : def;
+}
+
+uint32_t relax_per_us() {
+    static const uint32_t per_us = [] {
+        uint64_t best = UINT64_MAX;
+        for (int r = 0; r < 5; r++) {
+            const uint64_t t0 = monotonic_ns();
+            for (int i = 0; i < 2048; i++) cpu_relax();
+            const uint64_t d = monotonic_ns() - t0;
+            if (d < best) best = d;
+        }
+        if (best == 0) best = 1;
+        uint64_t n = 2048ull * 1000 / best;
+        if (n < 4) n = 4;
+        if (n > 4096) n = 4096;
+        return (uint32_t)n;
+    }();
+    return per_us;
 }
 
 uint64_t ms_to_ns(DWORD ms) { return ms == INFINITE ? GTA6RT_WAIT_INFINITE : (uint64_t)ms * 1000000ull; }

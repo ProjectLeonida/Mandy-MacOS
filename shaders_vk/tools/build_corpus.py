@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TRANSLATOR = os.path.join(os.path.dirname(HERE), "translator", "tools", "rdna2spirv.py")
+if os.environ.get("LEONIDA_TRANSLATOR"):
+    TRANSLATOR = os.path.abspath(os.environ["LEONIDA_TRANSLATOR"])
+    if os.path.isdir(TRANSLATOR):
+        TRANSLATOR = os.path.join(TRANSLATOR, "rdna2spirv.py")
+EXTRA_FLAGS = [f for f in re.split(r"[,\s]+", os.environ.get("LEONIDA_TRANSLATOR_FLAGS", "")) if f]
 BASE_FLAGS = ["--wave64-emulate", "--f16-interp-fallback"]
 APPLE_FLAGS = ["--apple-float-controls", "--vs-lane-from-ballot"]
 PARTS = {
@@ -44,9 +50,20 @@ def translator_digest():
     return h.hexdigest()
 
 
-def run_shards(src, out, jobs, flags, log):
+def run_shards(src, out, jobs, flags, log, over=1):
     os.makedirs(out, exist_ok=True)
     py = sys.executable
+    if over > 1:
+        import shard_pool
+        r = shard_pool.translate(TRANSLATOR, src, out, jobs, flags, log, over)
+        if r["bad"]:
+            log("  failed shards: " + ", ".join("%d (%s)" % b for b in r["bad"]))
+            return False
+        log(f"  {r['files']} files in {r['count']} shards, at most {r['peak']} at once; merge rc={r['merge_rc']} {r['merge_out']}")
+        if r["merge_rc"] != 0:
+            log(r["merge_err"])
+            return False
+        return True
     procs = []
     for i in range(jobs):
         lf = open(os.path.join(out, f"translate.shard{i}.log"), "w")
@@ -129,11 +146,21 @@ def main():
     ap.add_argument("--names", help="file with program names to translate (sub-parts as part/name)")
     ap.add_argument("--seed", help="older corpus to hard-link into an empty --out first")
     ap.add_argument("--jobs", type=int, default=3)
+    ap.add_argument("--over", type=int, default=1,
+                    help="shards per job, handed out as jobs finish (1: one fixed shard per job; 0: pick for this machine)")
     ap.add_argument("--no-apple", action="store_true", help="translate with make_game's flags only")
     ap.add_argument("--descriptor-hash", choices=("fnv1a", "fnv1a_fmix32"), default="fnv1a",
                     help="bindless descriptor table hash the modules probe with (the runtime reads it from the index)")
     a = ap.parse_args()
-    if a.jobs > 3:
+    if a.over == 1 and os.environ.get("LEONIDA_FAST_SETUP") == "1" and "--over" not in sys.argv:
+        a.over = 0
+    if a.over != 1:
+        sys.path.insert(0, HERE)
+        import shard_pool
+        a.over = max(1, a.over or shard_pool.default_over())
+        if a.over > 1 and a.jobs <= 0:
+            a.jobs = shard_pool.default_jobs()
+    if a.jobs > 3 and a.over == 1:
         ap.error("at most 3 jobs on this machine")
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
@@ -146,7 +173,7 @@ def main():
         logf.flush()
 
     flags_extra = ([] if a.no_apple else list(APPLE_FLAGS)) + \
-        ([] if a.descriptor_hash == "fnv1a" else ["--descriptor-hash", a.descriptor_hash])
+        ([] if a.descriptor_hash == "fnv1a" else ["--descriptor-hash", a.descriptor_hash]) + EXTRA_FLAGS
     digest = translator_digest()
     manifest_path = os.path.join(out, "shaders_vk.json")
     try:
@@ -193,13 +220,13 @@ def main():
                 log(f"{part}: {len(missing)} names have no disassembly: {missing[:5]}")
             staged = os.path.join(stage, "spv")
             log(f"{part}: translating {len(names) - len(missing)} named programs with {' '.join(flags)}")
-            ok = run_shards(disasm, staged, min(a.jobs, max(1, len(names) // 8)), flags, log)
+            ok = run_shards(disasm, staged, min(a.jobs, max(1, len(names) // 8)), flags, log, a.over)
             n = merge_into(out_part, staged, done) if os.path.isfile(os.path.join(staged, "index.json")) else 0
             shutil.rmtree(stage, ignore_errors=True)
         else:
             log(f"{part}: translating {src} with {' '.join(flags)}")
             staged = os.path.join(out, ".stage", part + "-all")
-            ok = run_shards(src, staged, a.jobs, flags, log)
+            ok = run_shards(src, staged, a.jobs, flags, log, a.over)
             n = merge_into(out_part, staged, done, move=True) if os.path.isfile(os.path.join(staged, "index.json")) else 0
             for f in os.listdir(staged):
                 if f.endswith(".log"):

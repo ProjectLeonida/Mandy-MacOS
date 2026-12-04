@@ -40,7 +40,7 @@ def main():
     a = ap.parse_args()
     A, wa = load(a.a)
     B, wb = load(a.b) if a.b else ({}, 0)
-    fa = a.frames or a.per_window * wa
+    fa = a.frames or a.per_window * max(wa, 1)
     fb = a.frames or a.per_window * max(wb, 1)
     us = lambda x: x["geo"] * 1e3 / x["groups"] if x["groups"] else 0.0
     print("A %s: %d windows; B %s: %d windows (per frame: windows x 3)" % (a.a, wa, a.b, wb))

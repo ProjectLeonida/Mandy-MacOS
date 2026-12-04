@@ -7,15 +7,19 @@ t / 32 when t < size / 2; invocations at or past the half return at once (whole 
 console LocalInvocationId / LocalInvocationIndex / SubgroupLocalInvocationId. Lane-uniform values once, varying values
 and varying-condition selections once per slot, Any/All/Ballot/FindLSB/BitExtract/BroadcastFirst/Shuffle and
 BitwiseOr reductions as SIMD-group operations over both slots (lanes_in_thread's rules), atomics per slot.
-Refused: workgroup (LDS) memory, a barrier on a path that is not lane-uniform, a varying loop or switch, a subgroup
-operation, return or store to non-function memory under lane-varying control, scans, a workgroup that is not whole
-waves, GlobalInvocationId and other builtins (Refused fails the shader loudly).
+Not handled by this rewrite: workgroup (LDS) memory, a barrier on a path that is not lane-uniform, a varying loop or
+switch, a subgroup operation, return or store to non-function memory under lane-varying control, scans, a workgroup
+that is not whole waves, GlobalInvocationId and other builtins. A kernel this rewrite takes keeps its output; one it
+does not take fails the shader loudly (Refused), or with RDNA_LANES_WIDE=1 goes to lanes_wide.py (masked loops,
+returns, switches and subgroup operations, workgroup memory that stays in the lane's wave, partial waves), and what
+that refuses too fails the shader. RDNA_LANES_DUMP=<dir> keeps the SSA text each kernel was rewritten from.
 """
 import os
 import re
 import tempfile
 
 import lanes_in_thread as LIT
+import lanes_wide
 from lanes_in_thread import Refused, _succ, _RES, _ID, SUFFIX
 
 ON = False
@@ -51,11 +55,18 @@ def rewrite_file(spv):
                   "--preserve-bindings", "--scalar-replacement=0", "--ssa-rewrite", "--eliminate-dead-code-aggressive",
                   spv, "-o", ssa])
         text = LIT._run(["spirv-dis", "--raw-id", ssa]).stdout
+        dump = os.environ.get("RDNA_LANES_DUMP")
+        if dump:
+            os.makedirs(dump, exist_ok=True)
+            with open(os.path.join(dump, os.path.splitext(os.path.basename(spv))[0] + ".ssa.spvasm"), "w") as f:
+                f.write(text)
         out = transform(text)
         sa = os.path.join(tmp, "lit.spvasm")
         open(sa, "w").write(out)
         lit = os.path.join(tmp, "lit.spv")
         LIT._run(["spirv-as", "--target-env", "vulkan1.2", sa, "-o", lit])
+        if out.startswith(lanes_wide.MARK):
+            lit = lanes_wide.finish(tmp, lit)
         LIT._run(["spirv-val", "--target-env", "vulkan1.2", "--allow-offset-texture-operand", lit])
         os.replace(lit, spv)
     return True
@@ -103,6 +114,19 @@ LANE_KINDS = ("LocalInvocationIndex", "SubgroupLocalInvocationId", "LocalInvocat
 
 
 def transform(text):
+    try:
+        return narrow(text)
+    except Refused as e:
+        if not lanes_wide.enabled():
+            raise
+        first = str(e)
+    try:
+        return lanes_wide.transform(Module(text))
+    except Refused as e:
+        raise Refused("%s (first: %s)" % (e, first[:80]))
+
+
+def narrow(text):
     M = Module(text)
     uint = M.types.get("OpTypeInt 32 0")
     boolt = M.types.get("OpTypeBool")

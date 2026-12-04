@@ -29,6 +29,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import lane_masks as LM  # noqa: E402
+import wave64_halves as WH  # noqa: E402
 
 BRANCHES = {"s_branch", "s_cbranch_scc0", "s_cbranch_scc1", "s_cbranch_vccz", "s_cbranch_vccnz",
             "s_cbranch_execz", "s_cbranch_execnz"}
@@ -40,6 +41,8 @@ TWO_DEST = ("v_add_co_u32", "v_sub_co_u32", "v_subrev_co_u32", "v_add_co_ci_u32"
 NOT_UNIFORM_VALU = ("v_mbcnt", "v_readlane", "v_readfirstlane", "v_writelane", "v_permlane", "v_movrel", "v_swap",
                     "v_interp", "v_mov_b32_dpp", "v_div_fmas", "v_div_fixup_f64")
 LOADS = ("buffer_", "tbuffer_", "global_", "flat_", "scratch_", "image_", "ds_")
+NO_SCC = WH.SCC_LESS + ("s_memtime", "s_memrealtime")
+SCC_IN = ("s_cmov_b32", "s_cmov_b64", "s_cmovk_i32", "s_addc_u32", "s_subb_u32")
 NO_DEST = ("s_cmp", "s_bitcmp", "v_cmpx", "s_set", "s_store", "s_buffer_store", "s_dcache", "s_icache", "s_sendmsg",
            "s_branch", "s_cbranch", "s_waitcnt", "s_nop", "s_sleep", "s_barrier", "s_endpgm", "exp", "buffer_store",
            "tbuffer_store", "global_store", "flat_store", "scratch_store", "image_store", "ds_write", "s_inst_prefetch",
@@ -255,10 +258,13 @@ class Analysis:
             d = _sregs(a[0])
             if "_saveexec_b" in op:
                 kind = op.split("_")[1]
+                src_full = self.mask_full(st, ins, src) if WH.ANALYSIS_FIXES else None
                 self.set_mask(st, d, exec_lu, exec_full)
+                if src_full is None:
+                    src_full = self.mask_full(st, ins, src)
                 new_lu = exec_lu and src_lu
-                new_full = (exec_full and self.mask_full(st, ins, src)) if kind == "and" else \
-                    (exec_full or self.mask_full(st, ins, src)) if kind == "or" else False
+                new_full = (exec_full and src_full) if kind == "and" else \
+                    (exec_full or src_full) if kind == "or" else False
             else:
                 new_lu = exec_lu and src_lu
                 new_full = False
@@ -290,7 +296,7 @@ class Analysis:
                     full = False
                 half = a[0].get("k") == "special" and a[0].get("t") in ("exec_lo", "exec_hi", "vcc_lo", "vcc_hi")
                 if half:
-                    lu = lu and dst[0] in st.lu
+                    lu = False if WH.ANALYSIS_FIXES else lu and dst[0] in st.lu
                 self.set_mask(st, dst if dst != ["exec"] else [], lu, full)
                 if dst == ["exec"] or (a[0].get("k") == "special" and a[0].get("t", "").startswith("exec")):
                     (st.lu.add if lu else st.lu.discard)("exec")
@@ -299,6 +305,8 @@ class Analysis:
                     st.ns.discard("scc")
                 return
             u = all(self.val_u(st, ins, x) for x in srcs)
+            if WH.ANALYSIS_FIXES and op.startswith("s_cselect_b"):
+                u = u and "scc" not in st.ns
             self.set_scalar(st, dst, u)
             if not op.startswith(("s_mov_b", "s_cselect_b")):
                 self.set_scalar(st, ["scc"], u)
@@ -324,7 +332,8 @@ class Analysis:
                 for r in range(128):
                     st.ns.add(r)
             self.set_scalar(st, dst, u)
-            self.set_scalar(st, ["scc"], u)
+            if not (WH.ANALYSIS_FIXES and op.startswith(NO_SCC)):
+                self.set_scalar(st, ["scc"], u)
             return
         if op.startswith("s_"):
             if op.startswith(NO_DEST):
@@ -339,12 +348,17 @@ class Analysis:
                 return
             dst = _sregs(a[0])
             u = all(self.val_u(st, ins, x) for x in a[1:])
+            if WH.ANALYSIS_FIXES and op in SCC_IN:
+                u = u and "scc" not in st.ns
+            if WH.ANALYSIS_FIXES and op in WH.RMW_DEST:
+                u = u and self.val_u(st, ins, a[0])
             if dst and dst[0] == "exec":
                 st.lu.discard("exec")
                 st.full.discard("exec")
                 return
             self.set_scalar(st, dst, u)
-            self.set_scalar(st, ["scc"], u)
+            if not (WH.ANALYSIS_FIXES and op.startswith(NO_SCC)):
+                self.set_scalar(st, ["scc"], u)
             return
         if op.startswith(LOADS):
             for x in a[:1]:
@@ -374,6 +388,8 @@ class Analysis:
             if op.startswith("v_div_fmas"):
                 u = u and self.mask_lu(st, ins, {"k": "special", "t": "vcc"})
             if a[0].get("k") == "vgpr":
+                if WH.ANALYSIS_FIXES and WH._preserves_dst(ins, op, mods):
+                    u = u and all(r in st.uv for r in _vregs(a[0]))
                 self.set_vgprs(st, _vregs(a[0]), u)
             elif a[0].get("k") in ("sgpr", "special"):
                 self.set_scalar(st, _sregs(a[0]), False)

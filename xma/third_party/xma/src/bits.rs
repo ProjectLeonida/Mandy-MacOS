@@ -1,3 +1,15 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static FAST_PEEK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fast_peek(on: bool) {
+    FAST_PEEK.store(on, Ordering::Relaxed);
+}
+
+pub fn fast_peek() -> bool {
+    FAST_PEEK.load(Ordering::Relaxed)
+}
+
 #[derive(Default, Clone)]
 pub struct Bits {
     pub buf: Vec<u8>,
@@ -21,6 +33,25 @@ impl Bits {
     }
 
     pub fn peek(&self, n: u32) -> u32 {
+        if FAST_PEEK.load(Ordering::Relaxed) {
+            if let Some(v) = self.peek_word(n) {
+                return v;
+            }
+        }
+        self.peek_bytes(n)
+    }
+
+    #[inline]
+    pub fn peek_word(&self, n: u32) -> Option<u32> {
+        let byte = self.pos >> 3;
+        if n == 0 || n > 32 || self.pos + n as usize > self.size {
+            return None;
+        }
+        let w: [u8; 8] = self.buf.get(byte..byte + 8)?.try_into().ok()?;
+        Some(((u64::from_be_bytes(w) << (self.pos & 7)) >> (64 - n)) as u32)
+    }
+
+    pub fn peek_bytes(&self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }

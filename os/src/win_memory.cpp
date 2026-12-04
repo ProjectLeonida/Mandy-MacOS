@@ -26,6 +26,86 @@ DWORD vm_err(gta6rt_status st) {
 
 bool self_process(HANDLE h) { return H(h) == kPseudoProcess || !h; }
 
+constexpr size_t kHeapClasses = 256;
+
+struct HeapCache {
+    void* head[kHeapClasses + 1];
+    uint8_t count[kHeapClasses + 1];
+    uint16_t actual[kHeapClasses + 1];
+};
+
+pthread_key_t g_heap_key;
+thread_local HeapCache* t_heap;
+
+bool heap_cache_on() {
+    static const bool on = env_flag("GTA6RT_OS_HEAP_CACHE");
+    return on;
+}
+
+HeapCache* heap_dead() { return (HeapCache*)(uintptr_t)1; }
+
+void heap_cache_exit(void* p) {
+    HeapCache* c = (HeapCache*)p;
+    t_heap = heap_dead();
+    for (size_t i = 1; i <= kHeapClasses; i++)
+        for (void* b = c->head[i]; b;) {
+            void* next = *(void**)b;
+            free(b);
+            b = next;
+        }
+    free(c);
+}
+
+HeapCache* heap_cache() {
+    HeapCache* c = t_heap;
+    if (c) return c == heap_dead() ? nullptr : c;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { pthread_key_create(&g_heap_key, heap_cache_exit); });
+    c = (HeapCache*)calloc(1, sizeof(HeapCache));
+    if (!c) return nullptr;
+    pthread_setspecific(g_heap_key, c);
+    t_heap = c;
+    return c;
+}
+
+uint8_t heap_class_cap(size_t cls) {
+    const size_t n = 4096 / (cls << 4);
+    return (uint8_t)(n < 2 ? 2 : n > 32 ? 32 : n);
+}
+
+size_t heap_request_class(size_t n) { return n ? (n + 15) >> 4 : 1; }
+
+void heap_cache_learn(size_t n, size_t usable) {
+    HeapCache* c = heap_cache();
+    if (c && !(usable & 15) && (usable >> 4) <= kHeapClasses) c->actual[heap_request_class(n)] = (uint16_t)(usable >> 4);
+}
+
+void* heap_cache_take(DWORD flags, size_t n) {
+    HeapCache* c = heap_cache();
+    if (!c) return nullptr;
+    const size_t cls = c->actual[heap_request_class(n)];
+    void* p = c->head[cls];
+    if (!p) return nullptr;
+    c->head[cls] = *(void**)p;
+    c->count[cls]--;
+    const size_t usable = cls << 4;
+    if (flags & HEAP_ZERO_MEMORY) memset(p, 0, usable);
+    else if (usable > n) memset((char*)p + n, 0, usable - n);
+    return p;
+}
+
+bool heap_cache_give(void* p) {
+    const size_t usable = malloc_size(p);
+    const size_t cls = usable >> 4;
+    if (!usable || (usable & 15) || cls > kHeapClasses) return false;
+    HeapCache* c = heap_cache();
+    if (!c || c->count[cls] >= heap_class_cap(cls)) return false;
+    *(void**)p = c->head[cls];
+    c->head[cls] = p;
+    c->count[cls]++;
+    return true;
+}
+
 uint32_t vm_flags(DWORD type) {
     uint32_t f = 0;
     if (type & MEM_WRITE_WATCH) f |= GTA6RT_VM_WRITE_WATCH;
@@ -349,6 +429,11 @@ HANDLE WINAPI HeapCreate(DWORD, SIZE_T, SIZE_T) {
 BOOL WINAPI HeapDestroy(HANDLE) { return TRUE; }
 
 static void* heap_alloc(DWORD dwFlags, SIZE_T n, uint32_t api, const void* caller) {
+    if (n <= kHeapClasses * 16 && heap_cache_on())
+        if (void* hit = heap_cache_take(dwFlags, n)) {
+            gta6rt_os_heap_census_alloc(hit, n, api, caller);
+            return hit;
+        }
     void* p = (dwFlags & HEAP_ZERO_MEMORY) ? calloc(1, n ? n : 1) : malloc(n ? n : 1);
     if (!p) {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -357,6 +442,7 @@ static void* heap_alloc(DWORD dwFlags, SIZE_T n, uint32_t api, const void* calle
     // HeapReAlloc(HEAP_ZERO_MEMORY) zeroes from the old usable size, so the slack past n must start zeroed.
     size_t usable = malloc_size(p);
     if (usable > n) memset((char*)p + n, 0, usable - n);
+    if (n <= kHeapClasses * 16 && heap_cache_on()) heap_cache_learn(n, usable);
     gta6rt_os_heap_census_alloc(p, n, api, caller);
     return p;
 }
@@ -386,6 +472,7 @@ LPVOID WINAPI HeapReAlloc(HANDLE, DWORD dwFlags, LPVOID p, SIZE_T n) {
 
 BOOL WINAPI HeapFree(HANDLE, DWORD, LPVOID p) {
     gta6rt_os_heap_census_free(p);
+    if (p && heap_cache_on() && heap_cache_give(p)) return TRUE;
     free(p);
     return TRUE;
 }

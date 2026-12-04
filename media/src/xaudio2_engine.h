@@ -89,6 +89,10 @@ struct Voice {
     // Buffers fully fetched but whose last frame has not been output yet (still counted in BuffersQueued).
     std::deque<uint64_t> finished_ctx;
     std::vector<Pending> deferred_events;
+    uint64_t fx_frac = 0;
+    uint32_t fx_phase = 0, fx_num = 0, fx_den = 0;
+    bool fx_live = false;
+    bool mix_clean = false, mix_touched = false;
 };
 
 // Event delivered to an IXAudio2VoiceCallback after a voice was mixed.
@@ -106,6 +110,18 @@ struct EngineStats {
     uint64_t pass_ns_min = ~0ull;
     uint64_t callbacks = 0;
 };
+
+struct Tuning {
+    bool simd = false;
+    bool block = false;
+    bool skip = false;
+    bool reuse = false;
+    bool split = false;
+    bool fixed_src = false;
+    bool qos = false;
+};
+Tuning default_tuning();
+void set_tuning_override(const Tuning* t);
 
 class Engine {
 public:
@@ -160,6 +176,7 @@ public:
     uint32_t master_channels() const { return master_ ? master_->channels : 0; }
     EngineStats stats();
     const AudioOutput* output() const { return output_.get(); }
+    const Tuning& tuning() const { return tune_; }
 
 private:
     void start_thread_locked();
@@ -175,6 +192,80 @@ private:
     void finish_buffer(Voice* v, std::vector<Voice::Pending>* attach);
     void release(Voice* v, std::vector<Voice::Pending>* evs, std::vector<VoiceEvent>* out);
     uint32_t bytes_required(Voice* v) const;
+
+    struct Seg {
+        const uint8_t* data;
+        uint32_t first, count;
+    };
+    struct SendSnap {
+        Voice* out;
+        uint32_t matrix;
+        bool finite;
+    };
+    struct Item {
+        Voice* v;
+        enum Kind : uint8_t { Block, Scratch, Submix, Master } kind;
+        bool unit, quiet, primed_in, fixed;
+        uint8_t pcm;
+        uint32_t ch, align, advances;
+        uint32_t seg_begin, seg_end, send_begin, send_end, gain;
+        uint32_t pops;
+        uint64_t played;
+        double frac, step;
+        uint64_t fx_frac;
+        uint32_t fx_phase, fx_num, fx_den;
+        float volume;
+    };
+    struct PhaseEnd {
+        double frac;
+        uint64_t fx_frac;
+        uint32_t fx_phase;
+    };
+    struct PhaseTable {
+        uint32_t num = 0, den = 0;
+        uint64_t used = 0;
+        std::vector<uint32_t> k;
+        std::vector<float> t;
+    };
+    struct Active {
+        Voice* v;
+        uint64_t cb;
+        uint32_t bytes;
+    };
+    void run_block(float* out, const std::vector<Active>& active, std::vector<VoiceEvent>* events,
+                   std::unique_lock<std::recursive_mutex>& lock);
+    void plan_source(Voice* v, std::vector<VoiceEvent>* events, bool phase);
+    void plan_mix(Voice* v);
+    void plan_sends(Voice* v, Item* it);
+    bool plan_fetch(Voice* v, std::vector<Voice::Pending>* attach, std::vector<VoiceEvent>* events);
+    void plan_release(Voice* v, std::vector<Voice::Pending>* evs, std::vector<VoiceEvent>* out, Item* it);
+    void push_seg(const uint8_t* data, uint32_t first, uint32_t count);
+    uint32_t phase_fill(const Item& it, bool write, PhaseEnd* end);
+    void fixed_setup(Voice* v);
+    const PhaseTable* phase_table(uint32_t num, uint32_t den);
+    void render_item(const Item& it, float* out, bool phased);
+    void route_planes(const Item& it, float* const* planes, const bool* fin);
+    void tail_frames(const Item& it, float* cur, float* nxt) const;
+    void commit_item(const Item& it);
+    void rebuild_stage_order();
+
+    Tuning tune_;
+    std::vector<uint64_t> pass_cbs_;
+    std::vector<Active> pass_active_;
+    std::vector<std::pair<uint64_t, Voice::Pending>> pass_early_;
+    std::vector<VoiceEvent> pass_events_;
+    std::vector<Voice*> stage_order_;
+    bool stage_dirty_ = true;
+    std::vector<Item> items_;
+    std::vector<Seg> segs_;
+    size_t seg_floor_ = 0;
+    std::vector<SendSnap> sends_snap_;
+    std::vector<float> floats_;
+    std::vector<float> in_planes_, out_planes_, acc_;
+    std::vector<uint32_t> kk_;
+    std::vector<float> tt_;
+    PhaseTable tables_[8];
+    uint64_t table_clock_ = 0;
 
     std::recursive_mutex mu_;
     std::condition_variable_any pass_cv_;

@@ -46,6 +46,8 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import lane_masks  # noqa: E402
 
+ANALYSIS_FIXES = os.environ.get("RDNA_ANALYSIS_FIXES") == "1"
+
 # taint bits
 CNT = 1         # number of lanes of a mask in the own half (s_bcnt1 of a lane mask)
 RNK = 2         # rank among the set lanes of a mask below this lane (v_mbcnt)
@@ -339,6 +341,7 @@ class Analysis:
         self.stale = set()
         self.voted = {}                              # block -> mask register key the terminating branch votes on
         self.branch_class = {}
+        self.either = None
         self.pure_spill_vgprs = self._find_pure_spill_vgprs()
 
     def _find_pure_spill_vgprs(self):
@@ -382,6 +385,45 @@ class Analysis:
         if movrel_min is not None:
             candidates = {vr for vr in candidates if vr < movrel_min}
         return frozenset(candidates - disqualified)
+
+    MASK_IN = ("v_cndmask_b32", "v_cndmask_b16", "v_addc_co_u32", "v_subb_co_u32", "v_subbrev_co_u32",
+               "v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32", "v_addc_u32", "v_subb_u32",
+               "v_div_fmas_f32", "v_div_fmas_f64")
+
+    def mask_state(self, ins):
+        if self.either is None:
+            self.either = lane_masks.analyse(self.blocks, self.succ, include_either=True)[2]
+        state = dict(self.masks.get(id(ins), {}))
+        for r in self.either.get(id(ins), ()):
+            state.setdefault(r, lane_masks.EITHER)
+        return state
+
+    def lane_indexed(self, ins, op, a, dests, srcs, st):
+        reads = []
+        if op in self.MASK_IN:
+            named = len(a) > 3 and a[-1].get("k") in ("sgpr", "special") and not op.startswith("v_div_fmas")
+            reads.append(a[-1] if named else {"k": "special", "t": "vcc"})
+        elif op.startswith(SAVEEXEC):
+            reads += srcs[:1]
+        elif op.startswith("s_") and not op.startswith(NO_DEST) and dests and _regs(dests[0]) == ["exec"]:
+            reads += [x for x in srcs if _regs(x) != ["exec"]]
+        half_vcc = any(_half(d) and d["t"].startswith("vcc") for d in dests)
+        if not reads and not half_vcc:
+            return []
+        out = []
+        state = self.mask_state(ins)
+        for x in reads:
+            regs = _regs(x)
+            tag = st["g"].get(regs[0]) if regs else None
+            if lane_masks.kind(state, x) is None and not (tag and tag[0] in ("mask", "uvote", "wfmask")):
+                out.append("lane-id")
+                break
+        if half_vcc:
+            after = dict(state)
+            lane_masks.step(after, ins)
+            if "vcc" in state or "vcc" in after:
+                out.append("mask-half")
+        return out
 
     # ---- helpers ----
     def is_mask(self, ins, a):
@@ -621,6 +663,10 @@ class Analysis:
         def idiom(name):
             if ev is not None:
                 ev["idioms"].add(name)
+
+        if ANALYSIS_FIXES:
+            for code in self.lane_indexed(ins, op, a, dests, srcs, st):
+                violation(code)
 
         def src_taint():
             t = 0

@@ -1,5 +1,8 @@
 #include "downmix.h"
 
+#include "kernels.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -160,9 +163,13 @@ Matrix build_matrix(const Layout& in, const Layout& out) {
     return mx;
 }
 
-void mix_add(const Matrix& mx, const float* in, const float* gains, float* out, uint32_t frames) {
+void mix_add(const Matrix& mx, const float* in, const float* gains, float* out, uint32_t frames, bool simd) {
     const uint32_t ic = mx.in, oc = mx.out;
     if (mx.identity) {
+        if (simd) {
+            dsp::mix_gain(out, in, gains, ic, frames, true);
+            return;
+        }
         for (uint32_t f = 0; f < frames; ++f)
             for (uint32_t c = 0; c < ic; ++c) out[f * oc + c] += in[f * ic + c] * gains[c];
         return;
@@ -170,6 +177,10 @@ void mix_add(const Matrix& mx, const float* in, const float* gains, float* out, 
     float g[kMaxChannels][kMaxChannels];
     for (uint32_t o = 0; o < oc; ++o)
         for (uint32_t i = 0; i < ic; ++i) g[o][i] = mx.m[o][i] * gains[i];
+    if (simd) {
+        dsp::mix_matrix(out, oc, in, ic, &g[0][0], kMaxChannels, frames, true);
+        return;
+    }
     for (uint32_t f = 0; f < frames; ++f) {
         const float* src = in + f * ic;
         float* dst = out + f * oc;
@@ -181,15 +192,58 @@ void mix_add(const Matrix& mx, const float* in, const float* gains, float* out, 
     }
 }
 
+void mix_ring(const Matrix& mx, const float* ring, uint32_t capacity, uint32_t at, uint32_t take, uint32_t frames,
+              const float* gains, float* out, float* scratch, bool direct) {
+    const uint32_t ch = mx.in;
+    const uint32_t first = std::min(take, capacity - at);
+    if (direct) {
+        bool tame = true;
+        for (uint32_t c = 0; c < ch; ++c) tame = tame && std::isfinite(gains[c]);
+        if (tame) {
+            mix_add(mx, ring + static_cast<size_t>(at) * ch, gains, out, first, true);
+            if (take > first) mix_add(mx, ring, gains, out + static_cast<size_t>(first) * mx.out, take - first, true);
+            return;
+        }
+    }
+    std::memcpy(scratch, ring + static_cast<size_t>(at) * ch, sizeof(float) * first * ch);
+    if (take > first) std::memcpy(scratch + first * ch, ring, sizeof(float) * (take - first) * ch);
+    if (take < frames) std::memset(scratch + take * ch, 0, sizeof(float) * (frames - take) * ch);
+    mix_add(mx, scratch, gains, out, frames, direct);
+}
+
+void tap_copy(float* ring, uint32_t capacity, uint32_t tap_channels, uint64_t at, const float* frames, uint32_t count,
+              uint32_t channels, bool block) {
+    if (block && tap_channels == channels) {
+        const uint32_t pos = static_cast<uint32_t>(at % capacity);
+        const uint32_t first = std::min(count, capacity - pos);
+        std::memcpy(ring + static_cast<size_t>(pos) * channels, frames, sizeof(float) * first * channels);
+        if (count > first)
+            std::memcpy(ring, frames + static_cast<size_t>(first) * channels, sizeof(float) * (count - first) * channels);
+        return;
+    }
+    for (uint32_t f = 0; f < count; ++f) {
+        float* dst = ring + ((at + f) % capacity) * tap_channels;
+        for (uint32_t c = 0; c < tap_channels; ++c) dst[c] = c < channels ? frames[f * channels + c] : 0.0f;
+    }
+}
+
 void Limiter::configure(float threshold, uint32_t rate) {
     threshold_ = threshold;
     release_ = 1.0f - std::exp(-1.0f / (0.05f * static_cast<float>(rate ? rate : 48000)));
     env_ = 1.0f;
 }
 
-uint32_t Limiter::process(float* frames, uint32_t count, uint32_t channels) {
+uint32_t Limiter::process(float* frames, uint32_t count, uint32_t channels, bool block) {
     uint32_t limited = 0;
-    for (uint32_t f = 0; f < count; ++f) {
+    uint32_t f = 0;
+    while (block && f < count && env_ == 1.0f) {
+        const uint32_t n = std::min<uint32_t>(count - f, 64);
+        if (!dsp::block_quiet(frames + static_cast<size_t>(f) * channels, static_cast<size_t>(n) * channels, threshold_,
+                              true))
+            break;
+        f += n;
+    }
+    for (; f < count; ++f) {
         float* x = frames + f * channels;
         float peak = 0.0f;
         bool finite = true;

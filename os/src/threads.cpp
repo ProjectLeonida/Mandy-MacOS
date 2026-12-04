@@ -10,6 +10,7 @@
 #include <ctime>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -53,6 +54,10 @@ struct gta6rt_thread {
     gta6rt_gva win_start = 0;
     uint64_t win_param = 0;
     uint64_t create_ft = 0;
+    std::atomic<uint32_t> qos_want{0};
+    uint32_t qos_have = 0;
+    std::atomic<bool> qos_low{false};
+    pthread_override_t qos_boost = nullptr;
     void* tls[kTlsSlots] = {};
     void* fls[kFlsSlots] = {};
 };
@@ -72,6 +77,69 @@ pthread_mutex_t g_tls_mx = PTHREAD_MUTEX_INITIALIZER;
 uint8_t g_tls_used[kTlsSlots];
 uint8_t g_fls_used[kFlsSlots];
 gta6rt_gva g_fls_cb[kFlsSlots];
+
+int qos_mode() {
+    static const int mode = (int)env_num("GTA6RT_OS_THREAD_QOS", 0);
+    return mode;
+}
+
+uint32_t qos_pack(qos_class_t cls, int rel) { return ((uint32_t)cls << 8) | (uint32_t)(-rel); }
+
+uint32_t qos_of(int p) {
+    if (p == 0x10000) return qos_pack(QOS_CLASS_UTILITY, -10);
+    if (p == 0x20000) p = THREAD_PRIORITY_NORMAL;
+    if (p >= THREAD_PRIORITY_TIME_CRITICAL) return qos_pack(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (p >= THREAD_PRIORITY_HIGHEST) return qos_pack(QOS_CLASS_USER_INTERACTIVE, -4);
+    if (p == THREAD_PRIORITY_ABOVE_NORMAL) return qos_pack(QOS_CLASS_USER_INITIATED, 0);
+    if (p == THREAD_PRIORITY_NORMAL)
+        return qos_mode() >= 2 ? qos_pack(QOS_CLASS_USER_INITIATED, -4) : qos_pack(QOS_CLASS_DEFAULT, 0);
+    if (p == THREAD_PRIORITY_BELOW_NORMAL) return qos_pack(QOS_CLASS_DEFAULT, -8);
+    if (p > THREAD_PRIORITY_IDLE) return qos_pack(QOS_CLASS_UTILITY, 0);
+    return qos_pack(QOS_CLASS_UTILITY, -10);
+}
+
+bool qos_above(uint32_t a, uint32_t b) {
+    if (!b) b = qos_pack(QOS_CLASS_DEFAULT, 0);
+    return (a >> 8) != (b >> 8) ? (a >> 8) > (b >> 8) : (a & 0xFF) < (b & 0xFF);
+}
+
+void qos_apply_self(gta6rt_thread* t, uint32_t want) {
+    if (!want || want == t->qos_have) return;
+    if (pthread_set_qos_class_self_np((qos_class_t)(want >> 8), -(int)(want & 0xFF)) != 0) {
+        OS_LOG(GTA6RT_LOG_DEBUG, "thread %#x: qos %#x not applied", t->tid, want);
+        t->qos_want.store(t->qos_have);
+        return;
+    }
+    t->qos_have = want;
+    t->qos_low.store((want >> 8) < QOS_CLASS_DEFAULT, std::memory_order_relaxed);
+}
+
+void qos_drop_boost(gta6rt_thread* t) {
+    pthread_mutex_lock(&g_wait_mx);
+    pthread_override_t o = t->qos_boost;
+    t->qos_boost = nullptr;
+    pthread_mutex_unlock(&g_wait_mx);
+    if (o) pthread_override_qos_class_end_np(o);
+}
+
+void qos_request(gta6rt_thread* t) {
+    if (!qos_mode()) return;
+    const uint32_t want = qos_of(t->priority);
+    t->qos_want.store(want);
+    if (t == t_self) {
+        qos_apply_self(t, want);
+        qos_drop_boost(t);
+        return;
+    }
+    pthread_override_t old = nullptr;
+    pthread_mutex_lock(&g_wait_mx);
+    old = t->qos_boost;
+    t->qos_boost = nullptr;
+    if (t->started && !t->finished && t->pt && qos_above(want, t->qos_have))
+        t->qos_boost = pthread_override_qos_class_start_np(t->pt, (qos_class_t)(want >> 8), -(int)(want & 0xFF));
+    pthread_mutex_unlock(&g_wait_mx);
+    if (old) pthread_override_qos_class_end_np(old);
+}
 
 uint64_t all_cpus_mask() {
     uint32_t n = num_cpus();
@@ -131,7 +199,10 @@ void finish(gta6rt_thread* t) {
     waitable_set_locked(t->done);
     Apc* a = t->apc_head;
     t->apc_head = t->apc_tail = nullptr;
+    pthread_override_t boost = t->qos_boost;
+    t->qos_boost = nullptr;
     pthread_mutex_unlock(&g_wait_mx);
+    if (boost) pthread_override_qos_class_end_np(boost);
     while (a) {
         Apc* n = a->next;
         delete a;
@@ -164,6 +235,14 @@ void* trampoline(void* p) {
     while (t->start_suspend > 0) pthread_cond_wait(&t->gate_cv, &g_wait_mx);
     t->started = true;
     pthread_mutex_unlock(&g_wait_mx);
+    if (const int mode = qos_mode()) {
+        uint32_t want = t->qos_want.load();
+        if (!want && mode >= 2 && t->guest) {
+            want = qos_of(t->priority);
+            t->qos_want.store(want);
+        }
+        qos_apply_self(t, want);
+    }
     // Names set while the thread was suspended, or the guest start address for unnamed title threads (profiling).
     char start_name[24];
     if (!t->name[0] && t->guest && t->win_start) {
@@ -217,6 +296,27 @@ void thread_retain(gta6rt_thread* t) {
 pthread_cond_t* thread_wait_cv(gta6rt_thread* t) { return &t->cv; }
 std::atomic<uint32_t>* thread_wake_word(gta6rt_thread* t) { return &t->wake_seq; }
 
+void thread_service_qos(Service s) {
+    const int mode = qos_mode();
+    if (!mode) return;
+    if (s == Service::Timer) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    else if (mode >= 2) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -8);
+}
+
+void thread_qos_sync() {
+    gta6rt_thread* t = t_self;
+    if (!t) return;
+    const uint32_t want = t->qos_want.load(std::memory_order_relaxed);
+    if (want == t->qos_have) return;
+    qos_apply_self(t, want);
+    qos_drop_boost(t);
+}
+
+bool thread_may_spin() {
+    gta6rt_thread* t = t_self;
+    return !t || !t->qos_low.load(std::memory_order_relaxed);
+}
+
 void wake_word(std::atomic<uint32_t>* w) {
     w->fetch_add(1);
     os_sync_wake_by_address_any(w, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
@@ -228,8 +328,13 @@ void sleep_on_word(std::atomic<uint32_t>* w, uint32_t seen, uint64_t timeout_ns)
         r = os_sync_wait_on_address(w, seen, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
     } else {
         // The timeout is in nanoseconds for OS_CLOCK_MACH_ABSOLUTE_TIME, not in mach ticks.
+        uint64_t t0;
+        const uint64_t ask = timed_ask(0, timeout_ns, &t0);
         r = os_sync_wait_on_address_with_timeout(w, seen, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                                                 OS_CLOCK_MACH_ABSOLUTE_TIME, timeout_ns ? timeout_ns : 1);
+                                                 OS_CLOCK_MACH_ABSOLUTE_TIME, ask ? ask : 1);
+        const int e = errno;
+        timed_done(0, timeout_ns, ask, t0, r < 0 && e == ETIMEDOUT);
+        errno = e;
     }
     if (r < 0 && errno != ETIMEDOUT && errno != EINTR) {
         static std::atomic<bool> logged{false};
@@ -422,6 +527,7 @@ gta6rt_status gta6rt_thread_set_name(gta6rt_thread* t, const char* name) {
 gta6rt_status gta6rt_thread_set_priority(gta6rt_thread* t, int win32_priority) {
     if (!t) return GTA6RT_E_INVALID_ARG;
     t->priority = win32_priority;
+    qos_request(t);
     return GTA6RT_OK;
 }
 
@@ -435,8 +541,19 @@ void gta6rt_sleep_ns(uint64_t ns) {
     if (ns == GTA6RT_WAIT_INFINITE) {
         for (;;) pause();
     }
-    struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
-    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    thread_qos_sync();
+    if (timer_slack()) {
+        struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+        }
+        return;
+    }
+    const uint64_t deadline = deadline_from_timeout(ns);
+    std::atomic<uint32_t> word{0};
+    for (;;) {
+        const uint64_t now = monotonic_ns();
+        if (now >= deadline) break;
+        sleep_on_word(&word, 0, deadline - now);
     }
 }
 
@@ -608,6 +725,7 @@ BOOL WINAPI SetThreadPriority(HANDLE hThread, int nPriority) {
     gta6rt_thread* t = resolve(hThread);
     if (!t) return FALSE;
     t->priority = nPriority;
+    qos_request(t);
     gta6rt_thread_release(t);
     return TRUE;
 }

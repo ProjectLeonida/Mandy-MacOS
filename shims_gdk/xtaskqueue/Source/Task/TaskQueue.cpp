@@ -6,6 +6,7 @@
 #include "XTaskQueuePriv.h"
 #include "TaskQueueP.h"
 #include "TaskQueueImpl.h"
+#include "gdk_env.h"
 
 #if defined(HC_ENABLE_UNNAMED_OBJECT_DIAGNOSTICS)
 namespace
@@ -391,6 +392,8 @@ HRESULT TaskQueuePortImpl::Initialize(
     _In_ XTaskQueueDispatchMode mode)
 {
     m_dispatchMode = mode;
+    m_elideSignals = rt::gdk::env_switch("GTA6RT_GDK_TQ_SIGNAL_ELIDE");
+    m_batchSerialized = rt::gdk::env_switch("GTA6RT_GDK_TQ_BATCH");
 
     m_queueList.reset(new (std::nothrow) LocklessQueue<QueueEntry>);
     RETURN_IF_NULL_ALLOC(m_queueList);
@@ -573,10 +576,12 @@ HRESULT TaskQueuePortImpl::RegisterWaitWithToken(ITaskQueuePortContext* portCont
         RETURN_HR_IF(E_OUTOFMEMORY, m_activeWaits == PORT_WAIT_MAX || m_nextWaitToken == UINT64_MAX);
         reg->token = ++m_nextWaitToken;
         m_waits.emplace(reg->token, reg);
+        m_waitCount.store(m_waits.size());
         // Termination must be able to deliver cancellation even under OOM.
         if (!m_queueList->reserve_node(reg->cancelNode))
         {
             m_waits.erase(reg->token);
+            m_waitCount.store(m_waits.size());
             return E_OUTOFMEMORY;
         }
         ++m_activeWaits;
@@ -804,13 +809,33 @@ bool __stdcall TaskQueuePortImpl::Dispatch(
     {
         found = DrainOneItem();
 
-        if (!found && !Wait(portContext, timeoutInMs))
+        if (!found)
         {
-            break;
+#ifdef GDK_TQ_HANDLE_WAITS
+            if (m_elideSignals && timeoutInMs == 0 && m_waitCount.load() == 0)
+            {
+                if (!PollReady(portContext))
+                {
+                    break;
+                }
+                continue;
+            }
+#endif
+            if (!Wait(portContext, timeoutInMs))
+            {
+                break;
+            }
         }
     }
 
     return found;
+}
+
+bool TaskQueuePortImpl::PollReady(
+    _In_ ITaskQueuePortContext* portContext)
+{
+    if (portContext->GetStatus() == TaskQueuePortStatus::Terminated) return false;
+    return !m_suspended && ((!ReadyQueueEmpty() && !m_queueList->empty()) || !TerminationListEmpty());
 }
 
 bool TaskQueuePortImpl::DrainOneItem()
@@ -887,6 +912,16 @@ bool TaskQueuePortImpl::Wait(
     _In_ uint32_t timeout)
 {
 #ifdef GDK_TQ_HANDLE_WAITS
+    struct WaiterCount
+    {
+        std::atomic<uint32_t>* count;
+        ~WaiterCount() { if (count) count->fetch_sub(1); }
+    } waiterCount{ m_elideSignals ? &m_waiters : nullptr };
+    if (m_elideSignals)
+    {
+        m_waiters.fetch_add(1);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     const ULONGLONG start = GetTickCount64();
     bool attempted = false;
     for (;;)
@@ -1810,11 +1845,29 @@ void TaskQueuePortImpl::ProcessThreadPoolCallback(_In_ OS::ThreadPoolActionStatu
     Release();
 }
 
+bool TaskQueuePortImpl::TryJoinSerializedDrain()
+{
+    uint32_t owners = m_processingSerializedTbCallback.load();
+    while (owners != 0)
+    {
+        if (m_processingSerializedTbCallback.compare_exchange_weak(owners, owners + 1))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TaskQueuePortImpl::SignalQueue()
 {
     if (!m_suspended)
     {
 #ifdef GDK_TQ_HANDLE_WAITS
+        if (m_elideSignals)
+        {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (m_waiters.load(std::memory_order_relaxed) == 0) return;
+        }
         SetEvent(m_queueEvent);
 #else
         std::unique_lock<std::mutex> lock(m_lock);
@@ -1839,6 +1892,10 @@ void TaskQueuePortImpl::NotifyItemQueued()
 
         case XTaskQueueDispatchMode::SerializedThreadPool:
         case XTaskQueueDispatchMode::ThreadPool:
+            if (m_batchSerialized && m_dispatchMode == XTaskQueueDispatchMode::SerializedThreadPool && TryJoinSerializedDrain())
+            {
+                break;
+            }
             // Addref before submitting to the thread pool in case we
             // are released while there there are outstanding threadpool
             // items. The threadpool does not cancel outstanding callbacks
@@ -2088,6 +2145,7 @@ void TaskQueuePortImpl::FinishRetirementLocked(WaitRegistration* reg)
         reg->publicRegistry.reset();
     }
     m_waits.erase(reg->token);
+    m_waitCount.store(m_waits.size());
 }
 
 void TaskQueuePortImpl::RetireWaitLocked(WaitRegistration* reg, WaitRegistration::State state)

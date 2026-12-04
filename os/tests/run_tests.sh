@@ -4,7 +4,7 @@
 tree=${1:?build tree}
 limit=${2:-120}
 shift 2 2>/dev/null
-tests=${*:-"vm sync threads files misc heapcensus"}
+tests=${*:-"vm sync threads files misc heapcensus wake fast"}
 logdir="$tree/os/test-logs"
 mkdir -p "$logdir"
 fail=0

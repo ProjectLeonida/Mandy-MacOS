@@ -10,6 +10,9 @@
 #include "metal_bindless.h"
 #include "metal_draw_index.h"
 #include "pcache.h"
+#include "barrier_batch.h"
+#include "replay_lookup_cache.h"
+#include "replay_state_shadow.h"
 #include "present_dump.h"
 #include "gfx10_descriptors.h"
 #include "rect_list_geometry.h"
@@ -146,7 +149,8 @@ class Replay {
 public:
     Replay(const CommandList& list, gpu::CommandList& out, MetalContext& context, gpu::QueueType queue,
            std::vector<label::Write>* labels, std::vector<std::unique_ptr<gpu::Buffer>>* temps)
-        : list_(list), out_(out), context_(context), queue_(queue), labels_(labels), temps_(temps) {}
+        : list_(list), out_(out), context_(context), queue_(queue), labels_(labels), temps_(temps),
+          lookups_(replay_lookup_cache_on() ? std::make_unique<Lookups>() : nullptr) {}
 
     ReplayResult run() {
         out_.set_root_layout(context_.root_layout());
@@ -158,6 +162,7 @@ public:
         if (mesh_nowait()) mesh_prestart();
         for (const Command& command : list_.commands()) {
             st.commands.fetch_add(1, std::memory_order_relaxed);
+            if (alias_watch || !barrier_command(command)) barriers_batch_.flush();
             if (alias_watch) note_alias_uses(command);
             if (context_.scene())
                 if (const auto* m = std::get_if<DebugMarker>(&command);
@@ -165,6 +170,7 @@ public:
                     scene_dispatch("gta6rt-upscale (host upscaler stage)", true);
             std::visit([this](const auto& c) { record(c); }, command);
         }
+        barriers_batch_.flush();
         if (event_depth_) {
             for (; event_depth_; --event_depth_) out_.end_event();
         }
@@ -214,7 +220,7 @@ private:
     bool va(std::uint64_t address, std::uint64_t bytes, Resolved& r, TitleVaAliases::Kind kind) {
         if (!address) return false;
         std::uint64_t n = bytes ? bytes : 1;
-        if (context_.buffer_at(address, n, r.buffer, r.offset) && n) {
+        if (buffer_at(address, n, r.buffer, r.offset) && n) {
             r.bytes = n;
             return true;
         }
@@ -223,12 +229,37 @@ private:
         const std::uint64_t alias = title_va_aliases().resolve(address, bytes ? bytes : 1, kind);
         if (alias != address) {
             n = bytes ? bytes : 1;
-            if (context_.buffer_at(alias, n, r.buffer, r.offset) && n) {
+            if (buffer_at(alias, n, r.buffer, r.offset) && n) {
                 r.bytes = n;
                 return true;
             }
         }
         return false;
+    }
+    bool buffer_at(std::uint64_t va, std::uint64_t& bytes, gpu::Buffer*& buffer, std::uint64_t& offset) {
+        if (!lookups_) return context_.buffer_at(va, bytes, buffer, offset);
+        return lookups_->vas.get(
+            va, bytes, buffer, offset, [this] { return context_.va_generation(); },
+            [this](std::uint64_t a, std::uint64_t& n, gpu::Buffer*& b, std::uint64_t& o) {
+                return context_.buffer_at(a, n, b, o);
+            });
+    }
+    bool graphics_pipeline(std::uintptr_t id, MetalGraphicsPipeline& p) {
+        if (!lookups_) return context_.graphics_pipeline(id, p);
+        return lookups_->graphics.get(
+            id, p, [this] { return context_.pipeline_generation(); },
+            [this](std::uint64_t k, MetalGraphicsPipeline& v) { return context_.graphics_pipeline(std::uintptr_t(k), v); });
+    }
+    bool compute_pipeline(std::uintptr_t id, MetalComputePipeline& p) {
+        if (!lookups_) return context_.compute_pipeline(id, p);
+        return lookups_->compute.get(
+            id, p, [this] { return context_.pipeline_generation(); },
+            [this](std::uint64_t k, MetalComputePipeline& v) { return context_.compute_pipeline(std::uintptr_t(k), v); });
+    }
+    static bool barrier_command(const Command& command) {
+        return std::holds_alternative<TransitionBarrier>(command) || std::holds_alternative<UavBarrier>(command) ||
+               std::holds_alternative<AliasingBarrier>(command) || std::holds_alternative<GlobalBarrier>(command) ||
+               std::holds_alternative<BufferBarrier>(command) || std::holds_alternative<TextureBarrier>(command);
     }
     void unsupported(const char* what) { context_.note_unsupported(what); }
 
@@ -338,7 +369,7 @@ private:
         b.resource = r;
         b.before = before;
         b.after = after;
-        out_.barrier({&b, 1});
+        barriers_batch_.add(b);
         context_.stats().barriers.fetch_add(1, std::memory_order_relaxed);
     }
     static bool writes(std::uint32_t access) {
@@ -425,6 +456,7 @@ private:
             k.layer_count = hi[p] - lo[p];
             k.kind = gpu::PlaneCopyKind(kinds[p]);
             k.to_colour = in;
+            barriers_batch_.flush();
             out_.copy_plane(k);
             depth_uav_note(in ? uav_copied_in : uav_copied_out, k.layer_count);
             depth_uav_note(uav_copied_bytes,
@@ -482,7 +514,7 @@ private:
         b.resource = resource(c.resource);
         b.before = c.before;
         b.after = c.after;
-        out_.barrier({&b, 1});
+        barriers_batch_.add(b);
         context_.stats().barriers.fetch_add(1, std::memory_order_relaxed);
         if (was && !now) depth_uav_transition(c.resource, depth_span(c.resource, c.subresource), step_leave, true);
     }
@@ -490,13 +522,13 @@ private:
         gpu::Barrier b;
         b.type = gpu::BarrierType::uav;
         b.resource = c.resource ? resource(c.resource) : nullptr;
-        out_.barrier({&b, 1});
+        barriers_batch_.add(b);
         context_.stats().barriers.fetch_add(1, std::memory_order_relaxed);
     }
     void record(const AliasingBarrier&) {
         gpu::Barrier b;
         b.type = gpu::BarrierType::aliasing;
-        out_.barrier({&b, 1});
+        barriers_batch_.add(b);
         context_.stats().barriers.fetch_add(1, std::memory_order_relaxed);
     }
     void record(const GlobalBarrier& c) { enhanced(c.access_before, c.access_after, 0); }
@@ -546,8 +578,10 @@ private:
         else if (!now && !was && changed)
             depth_uav_transition(c.resource, span, step_written | changed, false);
         if (discard)
-            if (const MetalBinding* b = binding(c.resource, false); b && b->texture)
+            if (const MetalBinding* b = binding(c.resource, false); b && b->texture) {
+                barriers_batch_.flush();
                 discard_texture(*b, discard_covers_all(*b, c.range), true);
+            }
         enhanced(c.access_before, c.access_after, c.resource);
         if (was && !now)
             depth_uav_transition(c.resource, span,
@@ -944,6 +978,7 @@ private:
         if (!metal_xdxr::enabled()) return unsupported(name);
         const char* why = metal_xdxr::record(context_, out_, temps_, c);
         bound_compute_ = nullptr;
+        state_.forget();
         if (why) {
             metal_xdxr::refused_replay(why);
             unsupported(why);
@@ -1091,7 +1126,7 @@ private:
         return false;
     }
     Fate compute(std::uintptr_t id, MetalComputePipeline& p, const char*& why) {
-        if (!context_.compute_pipeline(id, p)) {
+        if (!compute_pipeline(id, p)) {
             unsupported("Dispatch with an unknown compute pipeline");
             return Fate::pso_unknown;
         }
@@ -1100,7 +1135,7 @@ private:
             why = p.name;
             return Fate::pso_refused;
         }
-        if (!p.pipeline && p.ensure && p.ensure(p.owner)) context_.compute_pipeline(id, p);
+        if (!p.pipeline && p.ensure && p.ensure(p.owner)) compute_pipeline(id, p);
         if (p.refused) {
             why = p.name;
             return Fate::pso_refused;
@@ -1171,8 +1206,8 @@ private:
             out_.set_compute_pipeline(p.pipeline);
             bound_compute_ = p.pipeline;
         }
-        out_.set_user_data(0, user_data);
-        out_.set_code_base(p.code_base);
+        state_.user_data(user_data);
+        state_.code_base(p.code_base);
         draw_index_words(p.name, true, false, false, user_data, p.code_base);
     }
     // GTA6RT_METAL_DRAW_INDEX=1 (metal_draw_index.h): the bound pipeline's draw-index words from its user data.
@@ -1846,7 +1881,7 @@ private:
     }
 
     Fate graphics(const Draw& draw, MetalGraphicsPipeline& p, const char*& why, bool may_wait = true) {
-        if (!context_.graphics_pipeline(draw.pipeline, p)) {
+        if (!graphics_pipeline(draw.pipeline, p)) {
             unsupported("draw with an unknown graphics pipeline");
             return Fate::pso_unknown;
         }
@@ -1859,7 +1894,7 @@ private:
                 why = known;
                 return Fate::metal_refused;
             }
-            if (p.ensure(p.owner)) context_.graphics_pipeline(draw.pipeline, p);
+            if (p.ensure(p.owner)) graphics_pipeline(draw.pipeline, p);
         }
         if (p.refused) {
             why = p.name;
@@ -1893,7 +1928,7 @@ private:
             if (std::find(seen, seen + n, d->pipeline) != seen + n) continue;
             if (n < std::size(seen)) seen[n++] = d->pipeline;
             MetalGraphicsPipeline p;
-            if (!context_.graphics_pipeline(d->pipeline, p) || p.refused || p.render || p.mesh || !p.ensure) continue;
+            if (!graphics_pipeline(d->pipeline, p) || p.refused || p.render || p.mesh || !p.ensure) continue;
             if (gta6rt::pcache::refused_reason(p.name)) continue;
             if (p.ensure(p.owner)) ++now;
         }
@@ -2022,14 +2057,14 @@ private:
             return Fate::target_unknown;
         }
         if (p.mesh) {
-            out_.set_mesh_pipeline(p.mesh);
+            state_.mesh_pipeline(p.mesh);
         } else {
             gpu::RenderPipeline* pipeline = p.render;
             if (draw.topology == gpu::topology::rect_list && p.topology_type != topology_type_rect_list) {
                 pipeline = p.rect;
                 if (!pipeline && p.ensure_rect && p.ensure_rect(p.owner)) {
                     MetalGraphicsPipeline again;
-                    if (context_.graphics_pipeline(draw.pipeline, again)) pipeline = again.rect;
+                    if (graphics_pipeline(draw.pipeline, again)) pipeline = again.rect;
                 }
                 if (!pipeline) {
                     unsupported("rect-list draw whose rectangle pipeline variant is not built");
@@ -2037,7 +2072,7 @@ private:
                 }
                 if (const Fate f = draw_fate(pipeline, p.name, why); f != Fate::recorded) return f;
             }
-            out_.set_pipeline(pipeline);
+            state_.pipeline(pipeline);
             // A rect-list draw the backend expands on the CPU reads slot 0's vertices (and the indices) through their
             // CPU pointers; without one the backend fails the encoder, and with it the whole held submission
             // (fcpu-a: 405 ExecuteCommandLists dropped, ~1 a frame). Such a draw is skipped alone instead
@@ -2092,7 +2127,7 @@ private:
                                  v.stride};
                     used = slot + 1;
                 }
-                if (used) out_.set_vertex_buffers(0, {vbs.data(), used});
+                if (used) state_.vertex_buffers({vbs.data(), used});
             }
             if (draw.indexed) {
                 gpu::IndexBufferView ib;
@@ -2110,22 +2145,22 @@ private:
                     ib.va = r.buffer->gpu_va() + r.offset;
                     ib.size = std::uint32_t(std::min<std::uint64_t>(draw.index.size, r.bytes));
                     ib.format = draw.index.format == 42 ? gpu::format::r32_uint : gpu::format::r16_uint;
-                    out_.set_index_buffer(ib);
+                    state_.index_buffer(ib);
                 } else {
                     unsupported("indexed draw without an index buffer");
                     return Fate::index_unknown;
                 }
             }
-            out_.set_topology(draw.topology);
+            state_.topology(draw.topology);
         }
-        out_.set_user_data(0, draw.user_data);
-        out_.set_code_base(p.code_base);
+        state_.user_data(draw.user_data);
+        state_.code_base(p.code_base);
         draw_index_words(p.name, false, p.mesh != nullptr, p.split, draw.user_data, p.code_base);
         const Viewport& v = draw.viewport;
-        out_.set_viewport({v.x, v.y, v.width, v.height, v.min_depth, v.max_depth});
-        out_.set_scissor({draw.scissor.left, draw.scissor.top, draw.scissor.right, draw.scissor.bottom});
-        out_.set_blend_factor(draw.blend_factor);
-        out_.set_stencil_refs(draw.stencil_front, draw.stencil_back);
+        state_.viewport({v.x, v.y, v.width, v.height, v.min_depth, v.max_depth});
+        state_.scissor({draw.scissor.left, draw.scissor.top, draw.scissor.right, draw.scissor.bottom});
+        state_.blend_factor(draw.blend_factor);
+        state_.stencil_refs(draw.stencil_front, draw.stencil_back);
         if (draw.viewports) unsupported("more than one viewport or scissor (the first is used)");
         return Fate::recorded;
     }
@@ -2655,8 +2690,16 @@ private:
         MetalBinding b;
         bool ok = false;
     };
+    struct Lookups {
+        GenCache<MetalGraphicsPipeline, 64> graphics;
+        GenCache<MetalComputePipeline, 64> compute;
+        BufferAtCache<gpu::Buffer, 256> vas;
+    };
     const CommandList& list_;
     gpu::CommandList& out_;
+    StateShadow<gpu::CommandList, gpu::VertexBufferView, gpu::IndexBufferView, gpu::Viewport, gpu::Rect> state_{
+        out_, state_dedup_on()};
+    BarrierBatch<gpu::CommandList, gpu::Barrier> barriers_batch_{out_, barrier_batch_on()};
     MetalContext& context_;
     gpu::QueueType queue_;
     std::vector<label::Write>* labels_;
@@ -2671,6 +2714,7 @@ private:
     std::uint32_t event_depth_ = 0;
     const char* list_unknown_producer_ = nullptr;
     std::string guard_why_;
+    std::unique_ptr<Lookups> lookups_;
 };
 
 }  // namespace

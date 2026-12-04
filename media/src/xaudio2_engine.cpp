@@ -1,5 +1,6 @@
 #include "xaudio2_engine.h"
 
+#include "kernels.h"
 #include "media_common.h"
 
 #include <pthread.h>
@@ -8,13 +9,31 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <string>
 
 namespace rt::xa2 {
 
 using namespace rt::media;
+namespace dsp = gta6rt::dsp;
 
 namespace {
+
+constexpr double kBlockMaxStep = 4.0;
+
+std::mutex g_tuning_mu;
+bool g_tuning_set = false;
+Tuning g_tuning;
+
+dsp::Pcm pcm_of(const SampleFormat& f) {
+    if (f.tag == kWaveFormatIeeeFloat) return dsp::Pcm::F32;
+    switch (f.container_bits) {
+    case 8: return dsp::Pcm::U8;
+    case 16: return dsp::Pcm::S16;
+    case 24: return dsp::Pcm::S24;
+    default: return dsp::Pcm::S32;
+    }
+}
 
 std::atomic<int> g_mode_override{-1};
 std::atomic<bool> g_logged_mode{false}, g_logged_device{false}, g_logged_effects{false}, g_logged_filter{false},
@@ -57,7 +76,30 @@ Engine::OutputMode default_output_mode() {
 
 void set_output_mode_override(int mode) { g_mode_override.store(mode); }
 
-Engine::Engine(uint32_t flags, uint32_t processor, OutputMode mode) : flags_(flags), mode_(mode) {
+Tuning default_tuning() {
+    {
+        std::lock_guard lock(g_tuning_mu);
+        if (g_tuning_set) return g_tuning;
+    }
+    Tuning t;
+    t.simd = dsp::env_switch("GTA6RT_AUDIO_SIMD");
+    t.block = dsp::env_switch("GTA6RT_AUDIO_BLOCK");
+    t.skip = dsp::env_switch("GTA6RT_AUDIO_SKIP");
+    t.reuse = dsp::env_switch("GTA6RT_AUDIO_REUSE");
+    t.split = dsp::env_switch("GTA6RT_AUDIO_SPLIT");
+    t.fixed_src = dsp::env_switch("GTA6RT_AUDIO_FIXED_SRC");
+    t.qos = dsp::env_switch("GTA6RT_AUDIO_QOS");
+    return t;
+}
+
+void set_tuning_override(const Tuning* t) {
+    std::lock_guard lock(g_tuning_mu);
+    g_tuning_set = t != nullptr;
+    if (t) g_tuning = *t;
+}
+
+Engine::Engine(uint32_t flags, uint32_t processor, OutputMode mode)
+    : tune_(default_tuning()), flags_(flags), mode_(mode) {
     (void)processor;
     if (flags & kXa21024Quantum) quantum_ = 1024;
 }
@@ -205,6 +247,11 @@ HRESULT Engine::create_mastering(uint32_t channels, uint32_t rate, uint32_t flag
     *out = v;
     MLOG(INFO, "xaudio2", "mastering voice: %u ch, %u Hz, quantum %u frames, output %s", channels, rate, quantum_,
          output_ ? output_->name() : "manual");
+    if (tune_.block || tune_.simd || tune_.skip || tune_.reuse || tune_.split || tune_.fixed_src || tune_.qos) {
+        MLOG(INFO, "xaudio2", "mixer paths: block %d, simd %d (%s), skip %d, reuse %d, split %d, fixed src %d, qos %d",
+             tune_.block, tune_.simd, dsp::simd_name(), tune_.skip, tune_.reuse, tune_.split, tune_.fixed_src,
+             tune_.qos);
+    }
     return kSOk;
 }
 
@@ -326,6 +373,7 @@ HRESULT Engine::create_submix(uint32_t channels, uint32_t rate, uint32_t flags, 
     }
     voices_.push_back(v);
     live_.insert(v);
+    stage_dirty_ = true;
     *out = v;
     return kSOk;
 }
@@ -347,6 +395,7 @@ void Engine::destroy_voice(Voice* v) {
     pass_cv_.wait(lock, [&] { return !in_pass_; });
     live_.erase(v);
     voices_.erase(std::remove(voices_.begin(), voices_.end(), v), voices_.end());
+    stage_dirty_ = true;
     const bool was_master = v == master_;
     if (was_master) master_ = nullptr;
     lock.unlock();
@@ -378,6 +427,12 @@ void Engine::stop_engine() {
     engine_running_ = false;
 }
 
+struct VoiceAdded {
+    uint64_t fx_frac;
+    uint32_t fx_phase, fx_num, fx_den;
+    bool fx_live, mix_clean, mix_touched;
+};
+
 void Engine::performance(XAudio2PerformanceData* out) {
     std::lock_guard lock(mu_);
     std::memset(out, 0, sizeof *out);
@@ -402,7 +457,8 @@ void Engine::performance(XAudio2PerformanceData* out) {
             ++out->ActiveSubmixVoiceCount;
         }
         out->ActiveMatrixMixCount += static_cast<uint32_t>(v->sends.size());
-        out->MemoryUsageInBytes += static_cast<uint32_t>(sizeof(Voice) + v->mix.size() * 4 + v->scratch.size() * 4);
+        out->MemoryUsageInBytes +=
+            static_cast<uint32_t>(sizeof(Voice) - sizeof(VoiceAdded) + v->mix.size() * 4 + v->scratch.size() * 4);
     }
 }
 
@@ -768,21 +824,535 @@ void Engine::route(Voice* v, const float* frames) {
     }
 }
 
+void Engine::rebuild_stage_order() {
+    stage_order_.clear();
+    for (Voice* v : voices_)
+        if (v->kind == Kind::Submix) stage_order_.push_back(v);
+    std::stable_sort(stage_order_.begin(), stage_order_.end(), [](Voice* a, Voice* b) { return a->stage < b->stage; });
+    stage_dirty_ = false;
+}
+
+void Engine::push_seg(const uint8_t* data, uint32_t first, uint32_t count) {
+    if (segs_.size() > seg_floor_) {
+        Seg& b = segs_.back();
+        if (b.data == data && (!data || b.first + b.count == first)) {
+            b.count += count;
+            return;
+        }
+    }
+    segs_.push_back({data, first, count});
+}
+
+bool Engine::plan_fetch(Voice* v, std::vector<Voice::Pending>* attach, std::vector<VoiceEvent>* events) {
+    if (v->queue.empty()) {
+        push_seg(nullptr, 0, 1);
+        return false;
+    }
+    QueuedBuffer& b = v->queue.front();
+    if (!b.started) {
+        b.started = true;
+        if (v->callback) events->push_back({VoiceEvent::BufferStart, v->callback, b.desc.pContext, 0});
+    }
+    push_seg(b.data, b.pos, 1);
+    ++b.pos;
+    if (b.loops_left > 0 && b.pos == b.loop_end) {
+        if (b.loops_left != kXa2LoopInfinite) --b.loops_left;
+        b.pos = b.loop_begin;
+        attach->push_back({VoiceEvent::LoopEnd, b.desc.pContext});
+    } else if (b.pos >= b.play_end) {
+        finish_buffer(v, attach);
+    }
+    return true;
+}
+
+void Engine::plan_release(Voice* v, std::vector<Voice::Pending>* evs, std::vector<VoiceEvent>* out, Item* it) {
+    for (const Voice::Pending& e : *evs) {
+        if (e.type == VoiceEvent::BufferEnd && v->finished_ctx.size() > it->pops) ++it->pops;
+        if (e.type == VoiceEvent::StreamEnd) it->played = 0;
+        if (v->callback) out->push_back({static_cast<VoiceEvent::Type>(e.type), v->callback, e.context, 0});
+    }
+    evs->clear();
+}
+
+void Engine::plan_sends(Voice* v, Item* it) {
+    it->send_begin = static_cast<uint32_t>(sends_snap_.size());
+    for (const Send& s : v->sends) {
+        SendSnap ss;
+        ss.out = s.out;
+        ss.matrix = static_cast<uint32_t>(floats_.size());
+        ss.finite = true;
+        for (float m : s.matrix) ss.finite = ss.finite && std::isfinite(m);
+        floats_.insert(floats_.end(), s.matrix.begin(), s.matrix.end());
+        sends_snap_.push_back(ss);
+    }
+    it->send_end = static_cast<uint32_t>(sends_snap_.size());
+}
+
+const Engine::PhaseTable* Engine::phase_table(uint32_t num, uint32_t den) {
+    PhaseTable* slot = &tables_[0];
+    for (PhaseTable& t : tables_) {
+        if (t.num == num && t.den == den) {
+            t.used = ++table_clock_;
+            return &t;
+        }
+        if (t.used < slot->used) slot = &t;
+    }
+    slot->num = num;
+    slot->den = den;
+    slot->used = ++table_clock_;
+    slot->k.resize(den + 1);
+    slot->t.resize(den);
+    for (uint32_t j = 0; j <= den; ++j) slot->k[j] = static_cast<uint32_t>(static_cast<uint64_t>(j) * num / den);
+    for (uint32_t j = 0; j < den; ++j)
+        slot->t[j] = static_cast<float>(static_cast<double>((static_cast<uint64_t>(j) * num) % den) / den);
+    return slot;
+}
+
+void Engine::fixed_setup(Voice* v) {
+    const double x = static_cast<double>(v->rate) * v->ratio;
+    uint32_t num = 0, den = 0;
+    if (x >= 1.0 && x <= 4.0e9 && x == std::floor(x)) {
+        const uint64_t n = static_cast<uint64_t>(x);
+        const uint64_t g = std::gcd(n, static_cast<uint64_t>(rate_));
+        if (rate_ / g > 1 && rate_ / g <= 4096) {
+            num = static_cast<uint32_t>(n / g);
+            den = static_cast<uint32_t>(rate_ / g);
+        }
+    }
+    if (!v->fx_live) {
+        v->fx_live = true;
+        v->fx_phase = 0;
+        v->fx_frac = static_cast<uint64_t>(std::ldexp(v->frac, 64));
+        v->fx_num = v->fx_den = 0;
+        if (den && v->frac == 0.0) {
+            v->fx_num = num;
+            v->fx_den = den;
+        }
+        return;
+    }
+    if (v->fx_den && (v->fx_num != num || v->fx_den != den)) {
+        const uint64_t r = (static_cast<uint64_t>(v->fx_phase) * v->fx_num) % v->fx_den;
+        v->fx_frac = static_cast<uint64_t>((static_cast<unsigned __int128>(r) << 64) / v->fx_den);
+        v->fx_num = v->fx_den = 0;
+    }
+}
+
+uint32_t Engine::phase_fill(const Item& it, bool write, PhaseEnd* end) {
+    const uint32_t q = quantum_;
+    uint32_t* kk = kk_.data();
+    float* tt = tt_.data();
+    uint32_t k = 0;
+    PhaseEnd e{it.frac, it.fx_frac, it.fx_phase};
+    if (!it.fixed) {
+        double f = it.frac;
+        const double step = it.step;
+        for (uint32_t i = 0; i < q; ++i) {
+            if (write) {
+                tt[i] = static_cast<float>(f);
+                kk[i] = k;
+            }
+            f += step;
+            while (f >= 1.0) {
+                f -= 1.0;
+                ++k;
+            }
+        }
+        e.frac = f;
+    } else if (it.fx_den) {
+        const PhaseTable* tab = phase_table(it.fx_num, it.fx_den);
+        const uint32_t base = tab->k[it.fx_phase];
+        uint32_t r = it.fx_phase, wrap = 0;
+        for (uint32_t i = 0; i < q; ++i) {
+            if (write) {
+                kk[i] = wrap + tab->k[r] - base;
+                tt[i] = tab->t[r];
+            }
+            if (++r == it.fx_den) {
+                r = 0;
+                wrap += it.fx_num;
+            }
+        }
+        k = wrap + tab->k[r] - base;
+        e.fx_phase = r;
+        e.frac = static_cast<double>((static_cast<uint64_t>(r) * it.fx_num) % it.fx_den) / it.fx_den;
+    } else {
+        const double whole = std::floor(it.step);
+        const uint32_t si = static_cast<uint32_t>(whole);
+        const uint64_t sf = static_cast<uint64_t>(std::ldexp(it.step - whole, 64));
+        uint64_t f = it.fx_frac;
+        for (uint32_t i = 0; i < q; ++i) {
+            if (write) {
+                kk[i] = k;
+                tt[i] = static_cast<float>(static_cast<double>(f >> 11) * 0x1p-53);
+            }
+            const uint64_t nf = f + sf;
+            k += si + (nf < f ? 1u : 0u);
+            f = nf;
+        }
+        e.fx_frac = f;
+        e.frac = static_cast<double>(f >> 11) * 0x1p-53;
+    }
+    if (end) *end = e;
+    return k;
+}
+
+void Engine::plan_source(Voice* v, std::vector<VoiceEvent>* events, bool phase) {
+    Item it{};
+    it.v = v;
+    it.ch = v->channels;
+    it.align = v->fmt.block_align;
+    it.pcm = static_cast<uint8_t>(pcm_of(v->fmt));
+    it.seg_begin = static_cast<uint32_t>(segs_.size());
+    it.seg_end = it.seg_begin;
+    seg_floor_ = segs_.size();
+    it.gain = static_cast<uint32_t>(floats_.size());
+    bool mute = true, tame = true;
+    for (uint32_t c = 0; c < it.ch; ++c) {
+        const float g = v->volume * v->channel_volumes[c];
+        mute = mute && g == 0.0f;
+        tame = tame && std::isfinite(g);
+        floats_.push_back(g);
+    }
+    plan_sends(v, &it);
+    for (uint32_t s = it.send_begin; s < it.send_end; ++s) tame = tame && sends_snap_[s].finite;
+    const double step = static_cast<double>(v->rate) * v->ratio / rate_;
+    it.step = step;
+    if (!(step <= kBlockMaxStep)) {
+        render_source(v, events);
+        const uint32_t ch = v->channels;
+        for (uint32_t i = 0; i < quantum_; ++i)
+            for (uint32_t c = 0; c < ch; ++c) v->scratch[i * ch + c] *= v->volume * v->channel_volumes[c];
+        v->fx_live = false;
+        it.kind = Item::Scratch;
+        it.played = v->samples_played;
+        items_.push_back(it);
+        return;
+    }
+    it.kind = Item::Block;
+    it.played = v->samples_played;
+    it.primed_in = v->primed;
+    if (!v->primed) {
+        v->cur_real = plan_fetch(v, &v->cur_ev, events);
+        v->nxt_real = plan_fetch(v, &v->nxt_ev, events);
+        v->primed = v->cur_real;
+        v->frac = 0.0;
+        v->fx_live = false;
+    }
+    it.frac = v->frac;
+    if (tune_.fixed_src) {
+        fixed_setup(v);
+        it.fixed = true;
+        it.fx_frac = v->fx_frac;
+        it.fx_phase = v->fx_phase;
+        it.fx_num = v->fx_num;
+        it.fx_den = v->fx_den;
+        it.unit = !it.fx_den && step == 1.0 && it.fx_frac == 0;
+    } else {
+        it.unit = step == 1.0 && v->frac == 0.0;
+    }
+    uint32_t left = quantum_;
+    if (!it.unit) {
+        PhaseEnd end{};
+        left = phase_fill(it, phase, &end);
+        v->frac = end.frac;
+        v->fx_frac = end.fx_frac;
+        v->fx_phase = end.fx_phase;
+    }
+    it.advances = left;
+    while (left) {
+        if (v->cur_ev.empty() && v->nxt_ev.empty() && v->queue.empty()) {
+            it.played += v->cur_real ? 1 : 0;
+            if (left >= 2) it.played += v->nxt_real ? 1 : 0;
+            push_seg(nullptr, 0, left);
+            v->cur_real = left >= 2 ? false : v->nxt_real;
+            v->nxt_real = false;
+            break;
+        }
+        if (v->cur_ev.empty() && v->nxt_ev.empty()) {
+            QueuedBuffer& b = v->queue.front();
+            if (b.started) {
+                uint32_t stop = b.play_end ? b.play_end - 1 : 0;
+                if (b.loops_left > 0 && b.loop_end - 1 >= b.pos) stop = std::min(stop, b.loop_end - 1);
+                const uint32_t n = stop > b.pos ? std::min(left, stop - b.pos) : 0;
+                if (n) {
+                    it.played += v->cur_real ? 1 : 0;
+                    if (n >= 2) it.played += (v->nxt_real ? 1 : 0) + (n - 2);
+                    push_seg(b.data, b.pos, n);
+                    b.pos += n;
+                    v->cur_real = n >= 2 ? true : v->nxt_real;
+                    v->nxt_real = true;
+                    left -= n;
+                    continue;
+                }
+            }
+        }
+        if (v->cur_real) ++it.played;
+        plan_release(v, &v->cur_ev, events, &it);
+        v->cur_ev.swap(v->nxt_ev);
+        v->cur_real = v->nxt_real;
+        v->nxt_real = plan_fetch(v, &v->nxt_ev, events);
+        --left;
+    }
+    if (!v->cur_real && !v->nxt_real) v->primed = false;
+    it.seg_end = static_cast<uint32_t>(segs_.size());
+    if (tune_.skip && tame) {
+        bool empty = !it.primed_in;
+        for (uint32_t s = it.seg_begin; s < it.seg_end && empty; ++s) empty = segs_[s].data == nullptr;
+        it.quiet = empty || (mute && pcm_of(v->fmt) != dsp::Pcm::F32);
+    }
+    items_.push_back(it);
+}
+
+void Engine::plan_mix(Voice* v) {
+    Item it{};
+    it.v = v;
+    it.ch = v->channels;
+    it.gain = static_cast<uint32_t>(floats_.size());
+    if (v->kind == Kind::Master) {
+        it.kind = Item::Master;
+        it.volume = v->volume;
+        floats_.insert(floats_.end(), v->channel_volumes.begin(), v->channel_volumes.end());
+    } else {
+        it.kind = Item::Submix;
+        for (uint32_t c = 0; c < it.ch; ++c) floats_.push_back(v->volume * v->channel_volumes[c]);
+        plan_sends(v, &it);
+    }
+    items_.push_back(it);
+}
+
+void Engine::tail_frames(const Item& it, float* cur, float* nxt) const {
+    const Voice* v = it.v;
+    const uint32_t ch = it.ch;
+    const dsp::Pcm pcm = static_cast<dsp::Pcm>(it.pcm);
+    const uint32_t bytes = dsp::pcm_bytes(pcm);
+    float old[2][kXa2MaxAudioChannels];
+    std::copy(v->cur.begin(), v->cur.end(), old[0]);
+    std::copy(v->nxt.begin(), v->nxt.end(), old[1]);
+    float* dst[2] = {nxt, cur};
+    for (uint32_t back = 0; back < 2; ++back) {
+        uint32_t skip = back;
+        bool found = false;
+        for (uint32_t s = it.seg_end; s-- > it.seg_begin;) {
+            const Seg& sg = segs_[s];
+            if (skip >= sg.count) {
+                skip -= sg.count;
+                continue;
+            }
+            if (!sg.data) {
+                std::fill(dst[back], dst[back] + ch, 0.0f);
+            } else {
+                const uint8_t* p = sg.data + static_cast<size_t>(sg.first + sg.count - 1 - skip) * it.align;
+                for (uint32_t c = 0; c < ch; ++c) dsp::pcm_strided(p + c * bytes, pcm, 0, dst[back] + c, 1);
+            }
+            found = true;
+            break;
+        }
+        if (!found) std::copy(old[1 - skip], old[1 - skip] + ch, dst[back]);
+    }
+}
+
+void Engine::route_planes(const Item& it, float* const* planes, const bool* fin) {
+    const uint32_t q = quantum_;
+    const uint32_t ch = it.ch;
+    const bool simd = tune_.simd;
+    const uint32_t fused_from = ch & ~3u;
+    for (uint32_t s = it.send_begin; s < it.send_end; ++s) {
+        const SendSnap& ss = sends_snap_[s];
+        Voice* dst = ss.out;
+        const float* m = floats_.data() + ss.matrix;
+        for (uint32_t d = 0; d < dst->channels; ++d) {
+            const float* row = m + static_cast<size_t>(d) * ch;
+            float* o = dst->mix.data() + static_cast<size_t>(d) * q;
+            uint32_t term[kXa2MaxAudioChannels];
+            uint32_t n = 0;
+            for (uint32_t c = 0; c < ch; ++c)
+                if (!(row[c] == 0.0f && fin[c])) term[n++] = c;
+            if (!n) continue;
+            if (n == 1) {
+                dsp::acc1(o, planes[term[0]], row[term[0]], q, simd);
+            } else {
+                dsp::mul_to(acc_.data(), planes[term[0]], row[term[0]], q, simd);
+                for (uint32_t k = 1; k < n; ++k) {
+                    if (term[k] >= fused_from) dsp::fma_acc(acc_.data(), planes[term[k]], row[term[k]], q, simd);
+                    else dsp::acc1(acc_.data(), planes[term[k]], row[term[k]], q, simd);
+                }
+                dsp::add_to(o, acc_.data(), q, simd);
+            }
+            dst->mix_touched = true;
+            dst->mix_clean = false;
+        }
+    }
+}
+
+void Engine::render_item(const Item& it, float* out, bool phased) {
+    const uint32_t q = quantum_;
+    const uint32_t ch = it.ch;
+    const bool simd = tune_.simd;
+    Voice* v = it.v;
+    float* planes[kXa2MaxAudioChannels];
+    bool fin[kXa2MaxAudioChannels];
+    const float* gain = floats_.data() + it.gain;
+    if (it.kind == Item::Master) {
+        for (uint32_t c = 0; c < ch; ++c) planes[c] = v->mix.data() + static_cast<size_t>(c) * q;
+        dsp::interleave_scaled(out, planes, ch, it.volume, gain, q, simd);
+        return;
+    }
+    if (it.kind == Item::Submix) {
+        for (uint32_t c = 0; c < ch; ++c) planes[c] = v->mix.data() + static_cast<size_t>(c) * q;
+        if (tune_.skip && !v->mix_touched) {
+            bool tame = true;
+            for (uint32_t c = 0; c < ch; ++c) tame = tame && std::isfinite(gain[c]);
+            for (uint32_t s = it.send_begin; s < it.send_end; ++s) tame = tame && sends_snap_[s].finite;
+            if (tame) return;
+        }
+        for (uint32_t c = 0; c < ch; ++c)
+            fin[c] = gain[c] != 1.0f ? dsp::scale_check(planes[c], gain[c], q, simd)
+                                     : dsp::all_finite(planes[c], q, simd);
+        v->mix_clean = false;
+        route_planes(it, planes, fin);
+        return;
+    }
+    if (out_planes_.size() < static_cast<size_t>(ch) * q) out_planes_.resize(static_cast<size_t>(ch) * q);
+    if (it.kind == Item::Scratch) {
+        for (uint32_t c = 0; c < ch; ++c) planes[c] = out_planes_.data() + static_cast<size_t>(c) * q;
+        dsp::deinterleave(v->scratch.data(), ch, planes, q, simd);
+        for (uint32_t c = 0; c < ch; ++c) fin[c] = dsp::all_finite(planes[c], q, simd);
+        route_planes(it, planes, fin);
+        return;
+    }
+    if (it.quiet) {
+        float cur[kXa2MaxAudioChannels], nxt[kXa2MaxAudioChannels];
+        tail_frames(it, cur, nxt);
+        std::copy(cur, cur + ch, v->cur.begin());
+        std::copy(nxt, nxt + ch, v->nxt.begin());
+        return;
+    }
+    const dsp::Pcm pcm = static_cast<dsp::Pcm>(it.pcm);
+    const size_t need = static_cast<size_t>(it.advances) + 2;
+    if (in_planes_.size() < need * ch) in_planes_.resize(need * ch);
+    float* pin[kXa2MaxAudioChannels];
+    float* dst[kXa2MaxAudioChannels];
+    for (uint32_t c = 0; c < ch; ++c) pin[c] = in_planes_.data() + need * c;
+    size_t at = 0;
+    if (it.primed_in) {
+        for (uint32_t c = 0; c < ch; ++c) {
+            pin[c][0] = v->cur[c];
+            pin[c][1] = v->nxt[c];
+        }
+        at = 2;
+    }
+    for (uint32_t s = it.seg_begin; s < it.seg_end; ++s) {
+        const Seg& sg = segs_[s];
+        for (uint32_t c = 0; c < ch; ++c) dst[c] = pin[c] + at;
+        if (!sg.data) {
+            for (uint32_t c = 0; c < ch; ++c) std::fill(dst[c], dst[c] + sg.count, 0.0f);
+        } else {
+            dsp::pcm_to_planar(sg.data + static_cast<size_t>(sg.first) * it.align, pcm, ch, dst, sg.count, simd);
+        }
+        at += sg.count;
+    }
+    for (uint32_t c = 0; c < ch; ++c) {
+        v->cur[c] = pin[c][it.advances];
+        v->nxt[c] = pin[c][it.advances + 1];
+    }
+    const bool integer = pcm != dsp::Pcm::F32;
+    if (!it.unit && !phased) phase_fill(it, true, nullptr);
+    for (uint32_t c = 0; c < ch; ++c) {
+        if (it.unit && integer) {
+            planes[c] = pin[c];
+        } else {
+            planes[c] = out_planes_.data() + static_cast<size_t>(c) * q;
+            if (it.unit) dsp::lerp_seq(planes[c], pin[c], 0.0f, q, simd);
+            else dsp::lerp_gather(planes[c], pin[c], kk_.data(), tt_.data(), q, simd);
+        }
+        const float g = gain[c];
+        if (integer) {
+            if (g != 1.0f) dsp::scale(planes[c], g, q, simd);
+            fin[c] = true;
+        } else {
+            fin[c] = g != 1.0f ? dsp::scale_check(planes[c], g, q, simd) : dsp::all_finite(planes[c], q, simd);
+        }
+    }
+    route_planes(it, planes, fin);
+}
+
+void Engine::commit_item(const Item& it) {
+    if (it.kind != Item::Block) return;
+    Voice* v = it.v;
+    for (uint32_t i = 0; i < it.pops; ++i) v->finished_ctx.pop_front();
+    v->samples_played = it.played;
+}
+
+void Engine::run_block(float* out, const std::vector<Active>& active, std::vector<VoiceEvent>* events,
+                       std::unique_lock<std::recursive_mutex>& lock) {
+    const uint32_t q = quantum_;
+    if (stage_dirty_) rebuild_stage_order();
+    if (kk_.size() < q) {
+        kk_.resize(q);
+        tt_.resize(q);
+        acc_.resize(q);
+    }
+    for (Voice* v : voices_) {
+        if (v->kind == Kind::Source) continue;
+        if (!v->mix_clean) std::fill(v->mix.begin(), v->mix.end(), 0.0f);
+        v->mix_clean = true;
+        v->mix_touched = false;
+    }
+    auto reset = [&] {
+        items_.clear();
+        segs_.clear();
+        sends_snap_.clear();
+        floats_.clear();
+    };
+    reset();
+    if (tune_.split) {
+        for (const Active& a : active)
+            if (a.v->running) plan_source(a.v, events, false);
+        const size_t sources = items_.size();
+        for (Voice* v : stage_order_) plan_mix(v);
+        plan_mix(master_);
+        lock.unlock();
+        for (const Item& it : items_) render_item(it, out, false);
+        lock.lock();
+        for (size_t i = 0; i < sources; ++i) commit_item(items_[i]);
+        return;
+    }
+    for (const Active& a : active) {
+        if (!a.v->running) continue;
+        reset();
+        plan_source(a.v, events, true);
+        render_item(items_.back(), out, true);
+        commit_item(items_.back());
+    }
+    for (Voice* v : stage_order_) {
+        reset();
+        plan_mix(v);
+        render_item(items_.back(), out, true);
+    }
+    reset();
+    plan_mix(master_);
+    render_item(items_.back(), out, true);
+}
+
 void Engine::run_pass(float* out) {
     const uint64_t t0 = now_ns();
-    std::vector<uint64_t> engine_cbs;
-    struct Active {
-        Voice* v;
-        uint64_t cb;
-        uint32_t bytes;
-    };
-    std::vector<Active> active;
-    std::vector<std::pair<uint64_t, Voice::Pending>> early;
+    const bool reuse = tune_.reuse;
+    std::vector<uint64_t> own_cbs;
+    std::vector<Active> own_active;
+    std::vector<std::pair<uint64_t, Voice::Pending>> own_early;
+    std::vector<VoiceEvent> own_events;
+    std::vector<uint64_t>& engine_cbs = reuse ? pass_cbs_ : own_cbs;
+    std::vector<Active>& active = reuse ? pass_active_ : own_active;
+    std::vector<std::pair<uint64_t, Voice::Pending>>& early = reuse ? pass_early_ : own_early;
+    std::vector<VoiceEvent>& events = reuse ? pass_events_ : own_events;
     {
         std::unique_lock lock(mu_);
         pass_cv_.wait(lock, [&] { return !in_pass_; });
         in_pass_ = true;
         engine_cbs = engine_callbacks_;
+        active.clear();
+        early.clear();
+        events.clear();
         if (engine_running_)
             for (Voice* v : voices_) {
                 if (v->kind != Kind::Source) continue;
@@ -811,26 +1381,33 @@ void Engine::run_pass(float* out) {
             guest_method(a.cb, 0, arg, 1);
             ++ncb;
         }
-    std::vector<VoiceEvent> events;
     {
-        std::lock_guard lock(mu_);
+        std::unique_lock lock(mu_);
         const uint32_t mch = master_ ? master_->channels : 0;
-        if (master_ && engine_running_) {
+        if (master_ && engine_running_ && tune_.block) {
+            run_block(out, active, &events, lock);
+        } else if (master_ && engine_running_) {
             for (Voice* v : voices_)
                 if (v->kind != Kind::Source) std::fill(v->mix.begin(), v->mix.end(), 0.0f);
             for (const Active& a : active) {
                 Voice* v = a.v;
-                if (!live_.count(v) || !v->running) continue;
+                if ((!reuse && !live_.count(v)) || !v->running) continue;
                 render_source(v, &events);
                 const uint32_t ch = v->channels;
                 for (uint32_t i = 0; i < quantum_; ++i)
                     for (uint32_t c = 0; c < ch; ++c) v->scratch[i * ch + c] *= v->volume * v->channel_volumes[c];
                 route(v, v->scratch.data());
             }
-            std::vector<Voice*> subs;
-            for (Voice* v : voices_)
-                if (v->kind == Kind::Submix) subs.push_back(v);
-            std::stable_sort(subs.begin(), subs.end(), [](Voice* a, Voice* b) { return a->stage < b->stage; });
+            std::vector<Voice*> own_subs;
+            if (reuse) {
+                if (stage_dirty_) rebuild_stage_order();
+            } else {
+                for (Voice* v : voices_)
+                    if (v->kind == Kind::Submix) own_subs.push_back(v);
+                std::stable_sort(own_subs.begin(), own_subs.end(),
+                                 [](Voice* a, Voice* b) { return a->stage < b->stage; });
+            }
+            const std::vector<Voice*>& subs = reuse ? stage_order_ : own_subs;
             for (Voice* v : subs) {
                 const uint32_t ch = v->channels;
                 for (uint32_t i = 0; i < quantum_; ++i)
@@ -919,6 +1496,10 @@ void Engine::stop_thread() {
 void Engine::thread_main() {
     engine_thread_marker_.store(self_marker());
     pthread_setname_np("xaudio2");
+    if (tune_.qos) {
+        const int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        MLOG(INFO, "xaudio2", "engine thread QoS user-interactive: %s", rc == 0 ? "set" : std::strerror(rc));
+    }
     std::vector<float> buf;
     while (!thread_stop_.load()) {
         if (!output_->wait_ready()) break;

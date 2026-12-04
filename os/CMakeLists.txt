@@ -27,10 +27,16 @@ if(GTA6RT_ARCH STREQUAL "x86_64" AND GTA6RT_OS_LOW_PAGEZERO)
     "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:LINKER:-pagezero_size,0x10000>")
 endif()
 
-foreach(_t vm sync threads files misc heapcensus)
+foreach(_t vm sync threads files misc heapcensus wake fast)
   add_executable(os_test_${_t} tests/test_${_t}.cpp)
   target_link_libraries(os_test_${_t} PRIVATE gta6rt_os gta6rt_wincompat)
   if(GTA6RT_ARCH STREQUAL "x86_64")
     target_compile_options(os_test_${_t} PRIVATE -mcx16)
   endif()
 endforeach()
+
+add_executable(os_bench_prims tests/bench_prims.cpp)
+target_link_libraries(os_bench_prims PRIVATE gta6rt_os gta6rt_wincompat)
+
+add_executable(os_bench_fast tests/bench_fast.cpp)
+target_link_libraries(os_bench_fast PRIVATE gta6rt_os gta6rt_wincompat)

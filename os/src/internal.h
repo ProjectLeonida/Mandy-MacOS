@@ -49,8 +49,24 @@ DWORD copy_out_a(const std::string& src, LPSTR dst, DWORD cap);
 
 uint64_t monotonic_ns();
 uint64_t deadline_from_timeout(uint64_t timeout_ns);
+bool timer_slack();
+uint64_t trim_sync_ns(uint64_t ns);
+uint64_t trim_cond_ns(uint64_t ns);
+uint64_t timed_ask(int kind, uint64_t ns, uint64_t* t0);
+void timed_done(int kind, uint64_t ns, uint64_t ask, uint64_t t0, bool expired);
+int cond_wait_ns(pthread_cond_t* cv, pthread_mutex_t* mx, uint64_t ns);
 uint64_t ms_to_ns(DWORD ms);
 uint64_t filetime_now();
+bool env_flag(const char* name);
+uint64_t env_num(const char* name, uint64_t def);
+uint32_t relax_per_us();
+inline void cpu_relax() {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#else
+    __asm__ volatile("isb");
+#endif
+}
 
 // ---- heap_census.cpp ----
 bool heap_census_snapshot(int64_t* live, int64_t* count, uint64_t* untracked_frees, size_t* entries, uint32_t* buckets);
@@ -77,6 +93,10 @@ pthread_cond_t* thread_wait_cv(gta6rt_thread* t);
 std::atomic<uint32_t>* thread_wake_word(gta6rt_thread* t);
 void wake_word(std::atomic<uint32_t>* w);
 void sleep_on_word(std::atomic<uint32_t>* w, uint32_t seen, uint64_t timeout_ns); // UINT64_MAX = no timeout
+enum class Service : int { Timer, Io };
+void thread_service_qos(Service s);
+void thread_qos_sync();
+bool thread_may_spin();
 
 struct Apc {
     Apc* next;
@@ -140,6 +160,7 @@ gta6rt_file* file_from_handle(HANDLE h, void (**release)(void*)); // retained
 
 // ---- time_sys.cpp ----
 uint32_t num_cpus();
+uint32_t perf_cpus();
 
 } // namespace gta6rt_os
 

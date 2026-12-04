@@ -41,7 +41,11 @@ struct Matrix {
 Matrix build_matrix(const Layout& in, const Layout& out);
 
 // out (out.out channels, interleaved) += matrix * in (in channels, interleaved) * gains[in channel].
-void mix_add(const Matrix& mx, const float* in, const float* gains, float* out, uint32_t frames);
+void mix_add(const Matrix& mx, const float* in, const float* gains, float* out, uint32_t frames, bool simd = false);
+void mix_ring(const Matrix& mx, const float* ring, uint32_t capacity, uint32_t at, uint32_t take, uint32_t frames,
+              const float* gains, float* out, float* scratch, bool direct);
+void tap_copy(float* ring, uint32_t capacity, uint32_t tap_channels, uint64_t at, const float* frames, uint32_t count,
+              uint32_t channels, bool block);
 
 // Peak limiter: instant attack, ~50 ms release, output never above `threshold`. Below threshold the samples pass
 // unchanged (gain exactly 1).
@@ -49,7 +53,7 @@ class Limiter {
 public:
     void configure(float threshold, uint32_t rate);
     // Returns the number of frames whose gain was below 1.
-    uint32_t process(float* frames, uint32_t count, uint32_t channels);
+    uint32_t process(float* frames, uint32_t count, uint32_t channels, bool block = false);
     float gain() const { return env_; }
 
 private:

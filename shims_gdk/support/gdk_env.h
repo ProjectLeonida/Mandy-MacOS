@@ -35,6 +35,14 @@ inline bool env_is_set(const char* name) {
     return env_get(name, v);
 }
 
+inline bool env_switch(const char* name) {
+    std::string v;
+    if (!env_get(name, v)) return false;
+    for (char& c : v)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return v == "1" || v == "on" || v == "true" || v == "yes";
+}
+
 // BCP 47 name of the host's user locale ("en-US"), from the POSIX locale variables; empty when unset or "C".
 inline std::string host_locale_name() {
     for (const char* var : {"LC_ALL", "LC_MESSAGES", "LANG"}) {

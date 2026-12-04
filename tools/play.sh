@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: tools/play.sh [--vulkan] [--dry-run] [--force] [--run-dir DIR] [--import-saves DIR] [-- extra gta6rt options]
+# usage: tools/play.sh [--vulkan] [--dry-run] [--force] [--fast] [--run-dir DIR] [--import-saves DIR] [-- extra gta6rt options]
 # Starts the game in a window with sound, the overlay and keyboard/controller input. Quit with Cmd+Q.
 # Paths come from build/setup/config.sh (written by tools/setup.sh), or PLAY_CONFIG=FILE, and can be overridden with
 # PLAY_EXE, PLAY_PACKAGE, PLAY_METAL_BIN (never rebuilt) and PLAY_RUN_DIR.
@@ -15,21 +15,23 @@
 # --run-dir DIR: writable state (saves, settings, pipeline archive, logs); default run/play in this checkout.
 # --import-saves DIR: import a save set first (host/tools/s3_import_saves.py) into the run dir.
 # --force: start on a Mac with less than 24 GB of memory (untested; likely to end on the guards).
+# --fast (or PLAY_FAST=1): set every switch listed in tools/fast_switches.txt (PLAY_FAST_FILE) that is not set already.
 # PLAY_METAL_POOL=0: the title pool off (no world geometry, about 2 GiB less wired memory).
 # Exit codes: 3 GPU error, 4 footprint cap, 5 command buffer over 2 s, 137 stopped by a guard here.
 here="$(cd "$(dirname "$0")" && pwd)"
 port="$(cd "$here/.." && pwd)"
 
-gpu=metal; dry=0; force=0; run_dir="${PLAY_RUN_DIR:-}"; import=""; pass=()
+gpu=metal; dry=0; force=0; fast="${PLAY_FAST:-0}"; run_dir="${PLAY_RUN_DIR:-}"; import=""; pass=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --vulkan) gpu=vulkan ;;
         --metal) gpu=metal ;;
         --dry-run) dry=1 ;;
         --force) force=1 ;;
+        --fast) fast=1 ;;
         --run-dir) run_dir="$2"; shift ;;
         --import-saves) import="$2"; shift ;;
-        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --) shift; pass+=("$@"); break ;;
         *) pass+=("$1") ;;
     esac
@@ -117,6 +119,14 @@ setenv LEONIDA_SAVE_DIR "$run_dir/saves"
 [ -z "$SPIRV_CFG" ] && [ -d "$source_root/build/corpus/work/shaders/spirv" ] && SPIRV_CFG="$source_root/build/corpus/work/shaders/spirv"
 [ -n "$SPIRV_CFG" ] && [ -z "${GTA6RT_METAL_SPIRV:-}" ] && setenv GTA6RT_METAL_SPIRV "$SPIRV_CFG"
 [ -n "$HISTORY_CFG" ] && [ -f "$HISTORY_CFG" ] && [ -z "${LEONIDA_DSTORAGE_HISTORY:-}" ] && setenv LEONIDA_DSTORAGE_HISTORY "$HISTORY_CFG"
+if [ "$fast" = 1 ]; then
+    fast_file="${PLAY_FAST_FILE:-$port/tools/fast_switches.txt}"
+    [ -f "$fast_file" ] || fail "no switch list at $fast_file"
+    while IFS='=' read -r k v; do
+        case "$k" in ''|\#*) continue ;; esac
+        [ -n "${!k+x}" ] || setenv "$k" "$v"
+    done <"$fast_file"
+fi
 cmd=("$bin" --exe "$exe" --package "$package" --run-dir "$run_dir" --trace=0 --hud "${GTA6RT_HUD:-min}" --memory-report 30 "${pass[@]}")
 
 scale() { echo $((ram_mib * $1 / 24576)); }

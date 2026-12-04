@@ -241,7 +241,10 @@ public:
         if (!on_) return;
         std::lock_guard lock(mutex_);
         conditions_[(__bridge const void*)cb].emplace_back(event, value);
+        sync();
     }
+    bool idle() const { return pending_.load(std::memory_order_acquire) == 0; }
+    void closed_idle() { closed_fast_.fetch_add(1, std::memory_order_relaxed); }
     // The waits of `cb` not met yet: true when it must be deferred.
     bool unmet(id<MTLCommandBuffer> cb) {
         std::lock_guard lock(mutex_);
@@ -251,12 +254,14 @@ public:
         std::erase_if(it->second, [](const auto& w) { return w.first.signaledValue >= w.second; });
         if (!it->second.empty()) return true;
         conditions_.erase(it);
+        sync();
         ++met_at_close_;
         return false;
     }
     void drop(id<MTLCommandBuffer> cb) {
         std::lock_guard lock(mutex_);
         conditions_.erase((__bridge const void*)cb);
+        sync();
     }
     // Instead of commit, under the queue's submit lock, after unmet() said so: enqueued now, committed once its waits
     // are met (`before_commit` runs right before the commit).
@@ -268,6 +273,7 @@ public:
             if (it != conditions_.end()) {
                 h->waits = std::move(it->second);
                 conditions_.erase(it);
+                sync();
             }
             ++deferred_;
         }
@@ -313,10 +319,11 @@ public:
         {
             std::lock_guard lock(mutex_);
             ms.swap(hold_ms_);
-            closed = closed_ - seen_closed_;
+            const std::uint64_t total = closed_ + closed_fast_.load(std::memory_order_relaxed);
+            closed = total - seen_closed_;
             met = met_at_close_ - seen_met_;
             deferred = deferred_ - seen_deferred_;
-            seen_closed_ = closed_, seen_met_ = met_at_close_, seen_deferred_ = deferred_;
+            seen_closed_ = total, seen_met_ = met_at_close_, seen_deferred_ = deferred_;
             now_held = held_.size();
             longest = longest_ms_;
         }
@@ -368,10 +375,13 @@ private:
         h->cb = nil;
     }
 
+    void sync() { pending_.store(conditions_.size(), std::memory_order_release); }
     bool on_ = true;
     dispatch_queue_t queue_ = nullptr;
     MTLSharedEventListener* listener_ = nil;
     std::mutex mutex_;
+    std::atomic<std::size_t> pending_{0};
+    std::atomic<std::uint64_t> closed_fast_{0};
     std::unordered_map<const void*, Waits> conditions_;
     std::vector<std::shared_ptr<Held>> held_;
     std::vector<double> hold_ms_;
@@ -683,7 +693,16 @@ id<MTLCommandBuffer> MetalQueue::begin_command_buffer() {
     }();
     id<MTLCommandBuffer> cb = nil;
     if (encoder_status) {
-        MTLCommandBufferDescriptor* d = [MTLCommandBufferDescriptor new];
+        MTLCommandBufferDescriptor* d = nil;
+        if (submit_opt(SubmitOpt::submit_fast)) {
+            if (cb_descriptor_)
+                opt_stats().descriptors_reused.fetch_add(1, std::memory_order_relaxed);
+            else
+                cb_descriptor_ = [MTLCommandBufferDescriptor new];
+            d = cb_descriptor_;
+        } else {
+            d = [MTLCommandBufferDescriptor new];
+        }
         d.retainedReferences = !fail;
         d.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
         cb = [queue_ commandBufferWithDescriptor:d];
@@ -846,7 +865,12 @@ static const char* encoder_state_name(MTLCommandEncoderErrorState s) {
     }
 }
 
-void MetalQueue::end_command_buffer(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals, std::string summary) {
+void MetalQueue::end_command_buffer(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals, std::string summary,
+                                    CbExtras* extras) {
+    if (extras || submit_opt(SubmitOpt::submit_fast)) {
+        end_command_buffer_fast(cb, signals, std::move(summary), extras);
+        return;
+    }
     static const bool no_repair = env_flag("GTA6RT_METAL_NO_ERROR_REPAIR");
     std::shared_ptr<QueueErrors> errors = errors_;
     AtomicStats* stats = &device_->counters();
@@ -964,6 +988,178 @@ void MetalQueue::end_command_buffer(id<MTLCommandBuffer> cb, std::span<const Eve
     }
 }
 
+namespace {
+
+struct CbDone {
+    std::shared_ptr<QueueErrors> errors;
+    std::shared_ptr<const std::string> queue_label;
+    AtomicStats* stats = nullptr;
+    std::atomic<bool>* fatal = nullptr;
+    MetalDevice* device = nullptr;
+    InFlight* in_flight = nullptr;
+    id<MTLSharedEvent> timeline = nil;
+    std::vector<EventSignal> extra;
+    std::string summary;
+    CbExtras extras;
+    const void* queue_key = nullptr;
+    std::uint64_t serial = 0;
+    double slow_ms = 0, encoded_at = 0, held_ms = 0;
+    int budget_window = -1;
+    bool as_victim = false, no_repair = false;
+};
+
+void command_buffer_done(CbDone& c, id<MTLCommandBuffer> done) {
+    if (c.extras.ledger_bytes) c.device->ledger().remove(MemoryCategory::internal, c.extras.ledger_bytes);
+    for (const PooledBuffer& b : c.extras.pooled) c.device->transients().give(c.device, b);
+    c.extras.pooled.clear();
+    if (c.extras.kept) {
+        [c.extras.kept removeAllObjects];
+        c.extras.kept = nil;
+    }
+    const std::string& queue_label = *c.queue_label;
+    const std::uint64_t serial = c.serial;
+    if (c.budget_window >= 0)
+        budget_cb_done(c.budget_window, queue_label, c.queue_key, serial, done, c.summary, c.encoded_at, c.held_ms);
+    const double gpu = done.GPUStartTime > 0 && done.GPUEndTime > done.GPUStartTime ? done.GPUEndTime - done.GPUStartTime : 0;
+    if (c.in_flight->on()) c.in_flight->completed(c.queue_key, serial, gpu * 1000.0);
+    GpuTime::get().add(c.device, c.queue_key, queue_label, done.GPUStartTime, done.GPUEndTime, c.held_ms);
+    TitleWrites::get().completed(queue_label, serial, done.GPUStartTime, done.GPUEndTime, c.summary);
+    if (gta6rt_hud_active() && gpu > 0) gta6rt_hud_note_gpu_ns(std::uint64_t(gpu * 1e9));
+    QueueErrors* errors = c.errors.get();
+    if (c.slow_ms > 0 && gpu * 1000.0 >= c.slow_ms) {
+        std::lock_guard l(errors->mutex);
+        if (errors->slow_logged++ < 32)
+            log("command buffer %llu ran %.0f ms on the GPU (status %d): %s", (unsigned long long)serial, gpu * 1000.0,
+                int(done.status), c.summary.empty() ? "(no encoder summary)" : c.summary.c_str());
+    }
+    const bool failed = done.status == MTLCommandBufferStatusError;
+    if (failed) {
+        NSError* e = done.error;
+        const std::string text = e ? e.localizedDescription.UTF8String : "no error object";
+        const bool victim = c.as_victim || (e && (e.code == 5 || text.find("InnocentVictim") != std::string::npos));
+        static const bool go_on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_GPU_ERRORS");
+            return v && !std::strcmp(v, "continue");
+        }();
+        const bool lost = !victim && e &&
+                          (!go_on || e.code == MTLCommandBufferErrorTimeout ||
+                           e.code == MTLCommandBufferErrorAccessRevoked || e.code == MTLCommandBufferErrorDeviceRemoved);
+        c.stats->command_buffer_errors++;
+        if (victim) c.stats->command_buffer_victims++;
+        errors->unreported.fetch_add(1);
+        errors->any_failed = true;
+        std::lock_guard l(errors->mutex);
+        errors->last = "code " + std::to_string(e ? long(e.code) : 0) + ": " + text;
+        if (errors->logged++ < 16) {
+            log("command buffer %llu failed (%s): %s; GPU time %.0f ms", (unsigned long long)serial,
+                victim ? "discarded by GPU recovery" : "own error", errors->last.c_str(), gpu * 1000.0);
+            NSArray* infos = e ? e.userInfo[MTLCommandBufferEncoderInfoErrorKey] : nil;
+            unsigned shown = 0, completed = 0;
+            for (id<MTLCommandBufferEncoderInfo> info in infos) {
+                if (info.errorState == MTLCommandEncoderErrorStateCompleted) {
+                    ++completed;
+                    continue;
+                }
+                if (shown++ >= 12) continue;
+                std::string signposts;
+                for (NSString* sp in info.debugSignposts) {
+                    if (signposts.size() > 300) break;
+                    signposts += signposts.empty() ? "" : " / ";
+                    signposts += sp.UTF8String;
+                }
+                log("  encoder %s: %s%s%s", encoder_state_name(info.errorState),
+                    info.label ? info.label.UTF8String : "(no label)", signposts.empty() ? "" : "; signposts ",
+                    signposts.c_str());
+            }
+            if (infos) log("  %lu encoders reported, %u completed", (unsigned long)infos.count, completed);
+            if (!c.summary.empty()) log("  encoded: %s", c.summary.c_str());
+        }
+        if (lost && !c.fatal->exchange(true))
+            log("Metal stopped running this process's work (code %ld); every later submission answers device_lost",
+                long(e.code));
+    }
+    if (!c.no_repair && errors->any_failed.load()) {
+        if (failed)
+            for (const auto& [ev, v] : c.extra)
+                if (ev.signaledValue < v) {
+                    ev.signaledValue = v;
+                    c.stats->event_signals_repaired++;
+                }
+        if (c.timeline.signaledValue < serial) {
+            c.timeline.signaledValue = serial;
+            if (failed) c.stats->event_signals_repaired++;
+        }
+    }
+    {
+        std::lock_guard l(errors->mutex);
+        errors->completed++;
+    }
+    errors->cv.notify_all();
+}
+
+}  // namespace
+
+void MetalQueue::end_command_buffer_fast(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals,
+                                         std::string summary, CbExtras* extras) {
+    static const bool no_repair = env_flag("GTA6RT_METAL_NO_ERROR_REPAIR");
+    OptStats& o = opt_stats();
+    auto ctx = std::make_shared<CbDone>();
+    ctx->errors = errors_;
+    if (!label_text_) label_text_ = std::make_shared<const std::string>(queue_.label ? queue_.label.UTF8String : "queue");
+    ctx->queue_label = label_text_;
+    ctx->stats = &device_->counters();
+    ctx->fatal = &device_->gpu_fatal();
+    ctx->device = device_;
+    ctx->in_flight = &InFlight::get();
+    ctx->timeline = timeline_;
+    ctx->extra.assign(signals.begin(), signals.end());
+    ctx->summary = std::move(summary);
+    if (extras) {
+        if (!extras->empty()) o.handlers_merged.fetch_add(1, std::memory_order_relaxed);
+        ctx->extras = std::move(*extras);
+    }
+    ctx->queue_key = this;
+    ctx->as_victim = cb == injected_ && injected_victim_;
+    ctx->no_repair = no_repair;
+    ctx->slow_ms = slow_command_buffer_ms();
+    {
+        std::lock_guard lock(mutex_);
+        ctx->serial = ++serial_;
+        if (open_) --open_;
+    }
+    const std::uint64_t serial = ctx->serial;
+    CommitGate& gate = CommitGate::get();
+    bool held = false;
+    if (gate.idle()) {
+        if (cb != injected_) gate.closed_idle();
+        o.gate_skipped.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        held = cb != injected_ && gate.unmet(cb);
+        if (!held) gate.drop(cb);
+    }
+    if (ctx->in_flight->on()) ctx->in_flight->committed(this, serial, ctx->summary, held);
+    ctx->budget_window = budget_cb_window();
+    ctx->encoded_at = ctx->budget_window >= 0 ? CACurrentMediaTime() : 0.0;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      command_buffer_done(*ctx, done);
+    }];
+    for (const auto& [ev, v] : signals) [cb encodeSignalEvent:ev value:v];
+    [cb encodeSignalEvent:timeline_ value:serial];
+    if (held) {
+        const std::uint64_t since = mono_ns();
+        gate.defer(cb, serial, *label_text_, [ctx, since] {
+            ctx->held_ms = double(mono_ns() - since) / 1e6;
+            if (ctx->in_flight->on()) ctx->in_flight->release(ctx->queue_key, ctx->serial);
+        });
+    } else {
+        [cb commit];
+    }
+    if (cb == injected_) {
+        injected_ = nil;
+        [cb waitUntilCompleted];
+    }
+}
+
 Status MetalQueue::signal(gpu::Fence* fence, std::uint64_t value) {
     auto* f = static_cast<MetalFence*>(fence);
     if (!f) return Status::invalid_argument;
@@ -1050,6 +1246,37 @@ bool set_debug_buffer(gpu::Device* device, gpu::Buffer* buffer) {
     if (!d) return false;
     d->set_debug_buffer(buffer ? static_cast<MetalBuffer*>(buffer)->mtl() : nil);
     return true;
+}
+
+static std::atomic<int> state_cache_mode{-1};
+
+void set_state_cache(int mode) { state_cache_mode.store(mode, std::memory_order_relaxed); }
+
+static std::atomic<int> submit_opt_mode[std::size_t(SubmitOpt::count)];
+
+void set_submit_opt(SubmitOpt opt, int mode) {
+    if (opt < SubmitOpt::count) submit_opt_mode[std::size_t(opt)].store(mode + 1, std::memory_order_relaxed);
+}
+
+bool submit_opt(SubmitOpt opt) {
+    static constexpr const char* kNames[] = {"GTA6RT_METAL_PASS_KEEP", "GTA6RT_METAL_BIND_CACHE",
+                                             "GTA6RT_METAL_TABLE_FAST", "GTA6RT_METAL_POOL",
+                                             "GTA6RT_METAL_SUBMIT_FAST"};
+    static_assert(std::size(kNames) == std::size_t(SubmitOpt::count));
+    const std::size_t i = std::size_t(opt);
+    const int mode = submit_opt_mode[i].load(std::memory_order_relaxed);
+    if (mode > 0) return mode > 1;
+    static const std::array<bool, std::size(kNames)> env = [] {
+        std::array<bool, std::size(kNames)> e{};
+        for (std::size_t k = 0; k < e.size(); ++k) e[k] = env_flag(kNames[k]);
+        return e;
+    }();
+    return env[i];
+}
+
+OptStats& opt_stats() {
+    static OptStats stats;
+    return stats;
 }
 
 // ---- encoding ----
@@ -1809,7 +2036,13 @@ struct DiscardMarks {
 
 class Encoder {
 public:
-    Encoder(MetalQueue* queue) : q_(queue), d_(queue->device()) {}
+    Encoder(MetalQueue* queue) : q_(queue), d_(queue->device()) {
+        bc_.on = submit_opt(SubmitOpt::bind_cache);
+        if (!bc_.on) return;
+        std::memset(static_cast<void*>(bc_.slots.data()), 0, sizeof bc_.slots);
+        for (auto& stage : bc_.blobs)
+            for (BindCache::Blob& b : stage) b.owner = UINT32_MAX;
+    }
     Status run(std::span<gpu::CommandList* const> lists);
 
 private:
@@ -1834,7 +2067,7 @@ private:
     void set_fixed_state(const DrawState& s, const RasterDesc& r, id<MTLDepthStencilState> ds, bool d24_fragment);
     bool bind_common(const DrawState& s, MetalRenderPipeline* p, bool rect);
     bool bind_tables(const DrawState& s, const StagePlan& plan, int stage);
-    std::vector<std::uint8_t> push_block(const DrawState& s, const RootLayout* fallback) const;
+    const std::vector<std::uint8_t>& push_block(const DrawState& s, const RootLayout* fallback);
     const std::uint8_t* stage_block(const std::vector<std::uint8_t>& block, const DrawState& s, const StagePlan& plan,
                                     std::uint32_t stage, std::size_t& bytes);
     bool discard_follows(const gpu::Resource* r) const;
@@ -1859,10 +2092,62 @@ private:
     void indirect_rect(const CmdIndirect& c, MetalRenderPipeline* p);
     Prepared quad_prepass(const CmdDraw& d, const DrawState& s, bool* ok);
     id<MTLBuffer> scratch(std::uint64_t bytes, std::uint64_t* offset);
+    void release_scratch();
     void copy_plane(const PlaneCopy& k);
     void keep(id object) {
-        if (object) [kept_ addObject:object];
+        if (!object) return;
+        if (fast_ && !kept_set_.insert((__bridge const void*)object)) {
+            ++tally_.keeps_deduped;
+            return;
+        }
+        [kept_ addObject:object];
     }
+    enum : std::uint32_t { kVertexStage = 0, kFragmentStage = 1, kComputeStage = 2, kObjectStage = 3, kMeshStage = 4 };
+    struct BindCache {
+        enum Kind : std::uint8_t { none, buffer, bytes };
+        static constexpr std::uint32_t kNoStride = UINT32_MAX;
+        static constexpr std::uint32_t kStages = 5, kIndices = 31, kBlobs = 4, kBytes = 256;
+        struct Slot {
+            const void* object;
+            std::uint64_t offset;
+            std::uint32_t stride, length, stamp;
+            Kind kind;
+            std::uint8_t blob;
+        };
+        struct Blob {
+            std::uint32_t owner;
+            unsigned char data[kBytes];
+        };
+        bool on = false;
+        std::array<std::uint32_t, kStages> stamp{1, 1, 1, 1, 1};
+        std::array<std::uint32_t, kStages> next_blob{};
+        std::array<std::array<Slot, kIndices>, kStages> slots;
+        std::array<std::array<Blob, kBlobs>, kStages> blobs;
+        const void* compute_pso = nullptr;
+        const DrawState* last_state = nullptr;
+        void reset(std::uint32_t stage) { ++stamp[stage]; }
+    };
+    struct VaFront {
+        std::array<VaSpace::Range, 4> ranges;
+        std::uint32_t count = 0, next = 0;
+        std::uint64_t generation = 0;
+    };
+    struct Tally {
+        std::uint64_t passes_kept = 0, pops_deferred = 0, binds_issued = 0, binds_skipped = 0, binds_offset = 0,
+                      bytes_issued = 0, bytes_skipped = 0, pipelines_skipped = 0, draws_repeated = 0, va_front_hits = 0,
+                      va_front_misses = 0, keeps_deduped = 0, named_lists_reused = 0, rect_buffers_pooled = 0;
+    };
+    void set_buffer(std::uint32_t stage, id<MTLBuffer> buffer, std::uint64_t offset, std::uint32_t index,
+                    std::uint32_t stride = BindCache::kNoStride);
+    void set_bytes(std::uint32_t stage, const void* data, std::size_t length, std::uint32_t index);
+    bool resolve(std::uint64_t va, MetalBuffer** buffer, std::uint64_t* offset);
+    id<MTLComputeCommandEncoder> raw_compute() {
+        bc_.reset(kComputeStage);
+        bc_.compute_pso = nullptr;
+        return compute();
+    }
+    bool barrier_keeps_pass(const CmdBarrier& c) const;
+    void flush_tally();
     // Encoder labels and the command buffer's summary (GTA6RT_METAL_ENCODER_STATUS, on by default): what a failed
     // command buffer's encoder infos and the slow-command-buffer line name.
     static bool labels_on() {
@@ -1876,8 +2161,7 @@ private:
         label_kind_ = kind;
         label_work_ = 0;
         label_first_ = label_last_ = nil;
-        label_first_name_.clear();
-        label_last_name_.clear();
+        label_first_name_ = label_last_name_ = nullptr;
     }
     void note_work(id pso = nil) {
         ++label_work_;
@@ -1888,16 +2172,16 @@ private:
     void note_work(const PipelineCore* p, id pso) {
         note_work(pso);
         if (!p || p->label_text.empty()) return;
-        if (label_first_name_.empty()) label_first_name_ = p->label_text;
-        label_last_name_ = p->label_text;
+        if (!label_first_name_) label_first_name_ = &p->label_text;
+        label_last_name_ = &p->label_text;
     }
     void finish_label(id<MTLCommandEncoder> enc) {
         if (!labels_on() || !label_kind_) return;
         NSString* first_l = label_first_ ? [(id)label_first_ label] : nil;
         NSString* last_l = label_last_ && label_last_ != label_first_ ? [(id)label_last_ label] : nil;
-        const std::string first = !label_first_name_.empty() ? label_first_name_.substr(0, 120)
+        const std::string first = label_first_name_ ? label_first_name_->substr(0, 120)
                                   : first_l ? std::string(first_l.UTF8String) : std::string();
-        const std::string last = !label_last_name_.empty() ? (label_last_name_ != label_first_name_ ? label_last_name_.substr(0, 120) : "")
+        const std::string last = label_last_name_ ? (*label_last_name_ != *label_first_name_ ? label_last_name_->substr(0, 120) : "")
                                  : last_l ? std::string(last_l.UTF8String) : std::string();
         char text[512];
         std::snprintf(text, sizeof text, "e%u %s x%u%s%s%s%s", label_index_, label_kind_, label_work_,
@@ -1912,10 +2196,25 @@ private:
     }
 
     MetalQueue* q_;
+    BindCache bc_;
+    VaFront front_;
+    Tally tally_;
+    bool pass_keep_ = submit_opt(SubmitOpt::pass_keep);
+    bool pool_ = submit_opt(SubmitOpt::pool);
+    bool fast_ = submit_opt(SubmitOpt::submit_fast);
+    bool render_joined_ = false;
+    std::uint32_t deferred_pops_ = 0;
+    StampSet kept_set_, table_set_;
+    CbExtras extras_;
+    PooledBuffer scratch_pb_, constants_pb_;
+    bool scratch_recycled_ = false;
+    std::vector<__unsafe_unretained id<MTLResource>> named_list_;
+    std::uint64_t named_list_version_ = UINT64_MAX;
     const char* label_kind_ = nullptr;
     std::uint32_t label_work_ = 0, label_index_ = 0;
     id label_first_ = nil, label_last_ = nil;
-    std::string label_first_name_, label_last_name_;
+    const std::string* label_first_name_ = nullptr;
+    const std::string* label_last_name_ = nullptr;
     std::uint64_t scratch_total_ = 0, prepass_records_ = 0;
     std::uint32_t prepass_largest_ = 0;
     std::string summary_;
@@ -1941,6 +2240,14 @@ private:
     std::vector<const void*> rp_targets_;
     std::vector<MetalDescriptorHeap*> cb_tables_;
     std::vector<std::uint8_t> stage_block_;
+    std::vector<std::uint8_t> block_;
+    static bool state_cache_on() {
+        const int mode = state_cache_mode.load(std::memory_order_relaxed);
+        if (mode >= 0) return mode != 0;
+        static const bool on = env_flag("GTA6RT_METAL_STATE_CACHE");
+        return on;
+    }
+    StateCache sc_{state_cache_on()};
     std::vector<id<MTLResource>> named_;
     std::uint64_t named_version_ = UINT64_MAX;
     bool refresh_named() {
@@ -1949,13 +2256,36 @@ private:
         d_->encoder_resource_uses.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    void sync_named_list() {
+        if (named_list_version_ == named_version_) {
+            ++tally_.named_lists_reused;
+            return;
+        }
+        named_list_.assign(named_.begin(), named_.end());
+        named_list_version_ = named_version_;
+    }
     void declare_named(id<MTLComputeCommandEncoder> enc) {
         if (!refresh_named()) return;
+        if (fast_) {
+            sync_named_list();
+            [enc useResources:named_list_.data()
+                        count:named_list_.size()
+                        usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            return;
+        }
         std::vector<__unsafe_unretained id<MTLResource>> list(named_.begin(), named_.end());
         [enc useResources:list.data() count:list.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     }
     void declare_named(id<MTLRenderCommandEncoder> enc) {
         if (!refresh_named()) return;
+        if (fast_) {
+            sync_named_list();
+            [enc useResources:named_list_.data()
+                        count:named_list_.size()
+                        usage:MTLResourceUsageRead | MTLResourceUsageWrite
+                       stages:MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh];
+            return;
+        }
         std::vector<__unsafe_unretained id<MTLResource>> list(named_.begin(), named_.end());
         [enc useResources:list.data()
                     count:list.size()
@@ -2058,7 +2388,15 @@ Status Encoder::run(std::span<gpu::CommandList* const> lists) {
             stamps += std::holds_alternative<CmdWriteTimestamp>(c);
         }
     }
-    if (values) constants_ = [d_->mtl() newBufferWithLength:values * 8 options:MTLResourceStorageModeShared];
+    if (values) {
+        bool reused = false;
+        if (pool_ && d_->transients().take(d_, values * 8, &constants_pb_, &reused)) {
+            constants_ = constants_pb_.buffer;
+            if (reused) std::memset(constants_.contents, 0, values * 8);
+        } else {
+            constants_ = [d_->mtl() newBufferWithLength:values * 8 options:MTLResourceStorageModeShared];
+        }
+    }
     if (stamps && d_->timestamp_counters()) {
         MTLCounterSampleBufferDescriptor* sd = [MTLCounterSampleBufferDescriptor new];
         sd.counterSet = d_->timestamp_counters();
@@ -2087,8 +2425,35 @@ Status Encoder::run(std::span<gpu::CommandList* const> lists) {
             [blit() resolveCounters:stamps_ inRange:NSMakeRange(k, 1) destinationBuffer:stamp_targets_[k].first->mtl()
                   destinationOffset:stamp_targets_[k].second];
     }
+    if (constants_pb_.buffer) {
+        extras_.pooled.push_back(constants_pb_);
+        constants_pb_ = {};
+    }
     close_command_buffer();
+    flush_tally();
     return status_;
+}
+
+void Encoder::flush_tally() {
+    OptStats& o = opt_stats();
+    const auto add = [](std::atomic<std::uint64_t>& to, std::uint64_t n) {
+        if (n) to.fetch_add(n, std::memory_order_relaxed);
+    };
+    add(o.passes_kept, tally_.passes_kept);
+    add(o.pops_deferred, tally_.pops_deferred);
+    add(o.binds_issued, tally_.binds_issued);
+    add(o.binds_skipped, tally_.binds_skipped);
+    add(o.binds_offset, tally_.binds_offset);
+    add(o.bytes_issued, tally_.bytes_issued);
+    add(o.bytes_skipped, tally_.bytes_skipped);
+    add(o.pipelines_skipped, tally_.pipelines_skipped);
+    add(o.draws_repeated, tally_.draws_repeated);
+    add(o.va_front_hits, tally_.va_front_hits);
+    add(o.va_front_misses, tally_.va_front_misses);
+    add(o.keeps_deduped, tally_.keeps_deduped);
+    add(o.named_lists_reused, tally_.named_lists_reused);
+    add(o.rect_buffers_pooled, tally_.rect_buffers_pooled);
+    tally_ = {};
 }
 
 // Counter samples reach memory some time after their encoder completes, and an MTLFence does not cover them
@@ -2111,29 +2476,36 @@ void Encoder::close_command_buffer() {
     for (std::size_t i = event_on_cb_.size(); i-- > 0;)
         if (event_on_cb_[i]) [cb_ popDebugGroup];
     if (d_->table_residency()) {
-        std::unordered_set<MetalDescriptorHeap*> seen;
-        for (MetalDescriptorHeap* h : cb_tables_) {
-            if (!seen.insert(h).second) continue;
+        for (MetalDescriptorHeap* h : cb_tables_)
             if (id<MTLResidencySet> rs = h->residency_for_submit()) [cb_ useResidencySet:rs];
-        }
     }
     cb_tables_.clear();
+    table_set_.clear();
     if (scratch_) {
-        const std::uint64_t bytes = scratch_.allocatedSize;
-        d_->ledger().add(MemoryCategory::internal, bytes);
-        MetalDevice* dev = d_;
-        [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
-          dev->ledger().remove(MemoryCategory::internal, bytes);
-        }];
+        release_scratch();
         scratch_ = nil;
         scratch_used_ = scratch_bytes_ = 0;
+        scratch_recycled_ = false;
     }
     if (kept_.count) {
-        NSMutableArray* hold = kept_;
-        [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
-          [hold removeAllObjects];
-        }];
+        if (fast_) {
+            extras_.kept = kept_;
+        } else {
+            NSMutableArray* hold = kept_;
+            [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+              [hold removeAllObjects];
+            }];
+        }
         kept_ = [NSMutableArray new];
+        kept_set_.clear();
+    }
+    if (!fast_ && !extras_.pooled.empty()) {
+        const std::vector<PooledBuffer> pooled = std::move(extras_.pooled);
+        extras_.pooled.clear();
+        MetalDevice* dev = d_;
+        [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+          for (const PooledBuffer& b : pooled) dev->transients().give(dev, b);
+        }];
     }
     if (labels_on() && (scratch_total_ || prepass_records_)) {
         char text[160];
@@ -2145,7 +2517,12 @@ void Encoder::close_command_buffer() {
     prepass_largest_ = 0;
     finish_timing();
     finish_pass_timing();
-    q_->end_command_buffer(cb_, {}, std::move(summary_));
+    if (fast_) {
+        q_->end_command_buffer(cb_, {}, std::move(summary_), &extras_);
+        extras_ = {};
+    } else {
+        q_->end_command_buffer(cb_, {}, std::move(summary_));
+    }
     summary_.clear();
     label_index_ = 0;
     cb_ = nil;
@@ -2155,22 +2532,182 @@ id<MTLBuffer> Encoder::scratch(std::uint64_t bytes, std::uint64_t* offset) {
     bytes = (bytes + 255) & ~std::uint64_t(255);
     scratch_total_ += bytes;
     if (!scratch_ || scratch_used_ + bytes > scratch_bytes_) {
-        if (scratch_) {
-            const std::uint64_t old = scratch_.allocatedSize;
-            d_->ledger().add(MemoryCategory::internal, old);
-            MetalDevice* dev = d_;
-            [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
-              dev->ledger().remove(MemoryCategory::internal, old);
-            }];
-        }
+        release_scratch();
         scratch_bytes_ = std::max<std::uint64_t>(bytes, 1ull << 20);
-        scratch_ = [d_->mtl() newBufferWithLength:scratch_bytes_ options:MTLResourceStorageModeShared];
+        scratch_recycled_ = false;
+        if (pool_ && d_->transients().take(d_, scratch_bytes_, &scratch_pb_, &scratch_recycled_)) {
+            scratch_ = scratch_pb_.buffer;
+            scratch_bytes_ = scratch_pb_.bytes;
+        } else {
+            scratch_pb_ = {};
+            scratch_ = [d_->mtl() newBufferWithLength:scratch_bytes_ options:MTLResourceStorageModeShared];
+        }
         scratch_used_ = 0;
         keep(scratch_);
     }
     *offset = scratch_used_;
+    if (scratch_recycled_) std::memset(static_cast<std::uint8_t*>(scratch_.contents) + scratch_used_, 0, bytes);
     scratch_used_ += bytes;
     return scratch_;
+}
+
+void Encoder::release_scratch() {
+    if (!scratch_) return;
+    if (scratch_pb_.buffer) {
+        extras_.pooled.push_back(scratch_pb_);
+        scratch_pb_ = {};
+        return;
+    }
+    const std::uint64_t bytes = scratch_.allocatedSize;
+    d_->ledger().add(MemoryCategory::internal, bytes);
+    if (fast_) {
+        extras_.ledger_bytes += bytes;
+        return;
+    }
+    MetalDevice* dev = d_;
+    [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+      dev->ledger().remove(MemoryCategory::internal, bytes);
+    }];
+}
+
+void Encoder::set_buffer(std::uint32_t stage, id<MTLBuffer> buffer, std::uint64_t offset, std::uint32_t index,
+                         std::uint32_t stride) {
+    if (bc_.on && index < BindCache::kIndices) {
+        BindCache::Slot& s = bc_.slots[stage][index];
+        const bool live = s.stamp == bc_.stamp[stage] && s.kind == BindCache::buffer &&
+                          s.object == (__bridge const void*)buffer && s.stride == stride;
+        if (live && s.offset == offset) {
+            ++tally_.binds_skipped;
+            return;
+        }
+        s.object = (__bridge const void*)buffer;
+        s.offset = offset;
+        s.stride = stride;
+        s.stamp = bc_.stamp[stage];
+        s.kind = BindCache::buffer;
+        if (live) {
+            ++tally_.binds_offset;
+            switch (stage) {
+            case kVertexStage:
+                if (stride == BindCache::kNoStride)
+                    [render_ setVertexBufferOffset:offset atIndex:index];
+                else
+                    [render_ setVertexBufferOffset:offset attributeStride:stride atIndex:index];
+                break;
+            case kFragmentStage: [render_ setFragmentBufferOffset:offset atIndex:index]; break;
+            case kComputeStage: [compute_ setBufferOffset:offset atIndex:index]; break;
+            case kObjectStage: [render_ setObjectBufferOffset:offset atIndex:index]; break;
+            case kMeshStage: [render_ setMeshBufferOffset:offset atIndex:index]; break;
+            }
+            return;
+        }
+        ++tally_.binds_issued;
+    }
+    switch (stage) {
+    case kVertexStage:
+        if (stride == BindCache::kNoStride)
+            [render_ setVertexBuffer:buffer offset:offset atIndex:index];
+        else
+            [render_ setVertexBuffer:buffer offset:offset attributeStride:stride atIndex:index];
+        break;
+    case kFragmentStage: [render_ setFragmentBuffer:buffer offset:offset atIndex:index]; break;
+    case kComputeStage: [compute_ setBuffer:buffer offset:offset atIndex:index]; break;
+    case kObjectStage: [render_ setObjectBuffer:buffer offset:offset atIndex:index]; break;
+    case kMeshStage: [render_ setMeshBuffer:buffer offset:offset atIndex:index]; break;
+    }
+}
+
+void Encoder::set_bytes(std::uint32_t stage, const void* data, std::size_t length, std::uint32_t index) {
+    if (bc_.on && index < BindCache::kIndices) {
+        BindCache::Slot& s = bc_.slots[stage][index];
+        const bool live = s.stamp == bc_.stamp[stage] && s.kind == BindCache::bytes;
+        if (length > BindCache::kBytes) {
+            s.kind = BindCache::none;
+        } else if (live && s.length == length && !std::memcmp(bc_.blobs[stage][s.blob].data, data, length)) {
+            ++tally_.bytes_skipped;
+            return;
+        } else {
+            std::uint32_t b = s.blob;
+            if (!live) {
+                b = bc_.next_blob[stage]++ % BindCache::kBlobs;
+                const std::uint32_t owner = bc_.blobs[stage][b].owner;
+                if (owner < BindCache::kIndices && owner != index) {
+                    BindCache::Slot& o = bc_.slots[stage][owner];
+                    if (o.stamp == bc_.stamp[stage] && o.kind == BindCache::bytes && o.blob == b) o.kind = BindCache::none;
+                }
+            }
+            bc_.blobs[stage][b].owner = index;
+            std::memcpy(bc_.blobs[stage][b].data, data, length);
+            s.object = nullptr;
+            s.offset = 0;
+            s.stride = 0;
+            s.length = std::uint32_t(length);
+            s.stamp = bc_.stamp[stage];
+            s.kind = BindCache::bytes;
+            s.blob = std::uint8_t(b);
+        }
+        ++tally_.bytes_issued;
+    }
+    switch (stage) {
+    case kVertexStage: [render_ setVertexBytes:data length:length atIndex:index]; break;
+    case kFragmentStage: [render_ setFragmentBytes:data length:length atIndex:index]; break;
+    case kComputeStage: [compute_ setBytes:data length:length atIndex:index]; break;
+    case kObjectStage: [render_ setObjectBytes:data length:length atIndex:index]; break;
+    case kMeshStage: [render_ setMeshBytes:data length:length atIndex:index]; break;
+    }
+}
+
+bool Encoder::resolve(std::uint64_t va, MetalBuffer** buffer, std::uint64_t* offset) {
+    VaSpace& space = d_->va_space();
+    if (!bc_.on) return space.resolve(va, buffer, offset);
+    const std::uint64_t generation = space.generation();
+    if (generation != front_.generation) {
+        front_.count = front_.next = 0;
+        front_.generation = generation;
+    }
+    for (std::uint32_t i = 0; i < front_.count; ++i) {
+        const VaSpace::Range& r = front_.ranges[i];
+        if (va >= r.lo && va < r.hi) {
+            *buffer = r.buffer;
+            *offset = va - r.start;
+            ++tally_.va_front_hits;
+            return true;
+        }
+    }
+    VaSpace::Range found;
+    if (!space.resolve(va, buffer, offset, &found)) return false;
+    ++tally_.va_front_misses;
+    front_.ranges[front_.count < front_.ranges.size() ? front_.count++ : front_.next++ % front_.ranges.size()] = found;
+    return true;
+}
+
+bool Encoder::barrier_keeps_pass(const CmdBarrier& c) const {
+    if (!render_ || explicit_ || !render_joined_ || !pending_.empty()) return false;
+    constexpr std::uint32_t kWrites = 0x8u | 0x100u;
+    std::array<const void*, 9> attached{};
+    std::uint32_t count = 0;
+    bool buffer_backed = false;
+    const auto add = [&](gpu::Texture* t) {
+        if (!t) return;
+        id<MTLTexture> storage = static_cast<MetalTexture*>(t)->storage();
+        attached[count++] = (__bridge const void*)storage;
+        buffer_backed |= storage.buffer != nil;
+    };
+    for (std::uint32_t i = 0; i < pass_count_; ++i) add(pass_targets_[i].texture);
+    if (pass_has_depth_) add(pass_depth_.texture);
+    for (const Barrier& b : c.barriers) {
+        if (barrier_is_noop(b)) continue;
+        if (b.type != BarrierType::transition || !b.resource || !b.before || !b.after || ((b.before | b.after) & kWrites))
+            return false;
+        if (b.resource->kind() == ResourceKind::buffer) {
+            if (buffer_backed) return false;
+            continue;
+        }
+        const void* storage = (__bridge const void*)static_cast<MetalTexture*>(b.resource)->storage();
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (attached[i] == storage) return false;
+    }
+    return true;
 }
 
 void Encoder::copy_plane(const PlaneCopy& k) {
@@ -2245,7 +2782,7 @@ void Encoder::copy_plane(const PlaneCopy& k) {
         join_ = true;
     };
     const auto convert_step = [&] {
-        id<MTLComputeCommandEncoder> e = compute();
+        id<MTLComputeCommandEncoder> e = raw_compute();
         [e setComputePipelineState:kernel];
         note_work(kernel);
         const std::uint32_t n = w * h * layers;
@@ -2285,6 +2822,11 @@ void Encoder::barrier(const CmdBarrier& c) {
         }
     }
     if (!fenced) return;
+    if (pass_keep_ && barrier_keeps_pass(c)) {
+        ++tally_.passes_kept;
+        join_ = true;
+        return;
+    }
     if (census_ && render_) barrier_cause(c);
     if (compute_ && compute_joined_ && pending_.empty()) {
         [compute_ memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -2429,7 +2971,7 @@ void Encoder::visit(const Cmd& cmd) {
         if (c->value == byte * 0x01010101u) {
             [blit() fillBuffer:c->buffer->mtl() range:NSMakeRange(c->offset, c->size) value:std::uint8_t(byte)];
         } else {
-            id<MTLComputeCommandEncoder> e = compute();
+            id<MTLComputeCommandEncoder> e = raw_compute();
             id<MTLComputePipelineState> k = d_->builtin_kernel("gta6rt_fill_u32");
             [e setComputePipelineState:k];
             note_work(k);
@@ -2492,7 +3034,10 @@ void Encoder::visit(const Cmd& cmd) {
         if (!event_on_cb_.empty()) {
             const bool on_cb = event_on_cb_.back();
             event_on_cb_.pop_back();
-            if (on_cb) {
+            if (on_cb && pass_keep_ && render_ && !explicit_) {
+                ++deferred_pops_;
+                ++tally_.pops_deferred;
+            } else if (on_cb) {
                 cause_ = "end_event (debug group on the command buffer)";
                 end_encoder();
                 [cb_ popDebugGroup];
@@ -2567,6 +3112,8 @@ id<MTLComputeCommandEncoder> Encoder::compute() {
         for (std::uint32_t i = 0; i < f.wait_count; ++i) [compute_ waitForFence:f.wait[i]];
         update_ = f.update;
         compute_joined_ = f.joined;
+        bc_.reset(kComputeStage);
+        bc_.compute_pso = nullptr;
         d_->counters().compute_encoders++;
         begin_label("compute");
         open_record('C', timed, sample);
@@ -2652,6 +3199,8 @@ void Encoder::end_encoder() {
         update_ = nil;
         pass_vis_ = nullptr;
         prepass_fence_ = nil;
+        render_joined_ = false;
+        for (; deferred_pops_; --deferred_pops_) [cb_ popDebugGroup];
     }
     if (blit_) {
         [blit_ updateFence:update_];
@@ -2706,6 +3255,12 @@ void Encoder::begin_render(MTLRenderPassDescriptor* rp, std::uint32_t w, std::ui
         sa.endOfFragmentSampleIndex = local + 3;
     }
     render_ = [cb_ renderCommandEncoderWithDescriptor:rp];
+    sc_.reset();
+    bc_.reset(kVertexStage);
+    bc_.reset(kFragmentStage);
+    bc_.reset(kObjectStage);
+    bc_.reset(kMeshStage);
+    bc_.last_state = nullptr;
     declare_named(render_);
     pass_vis_ = vis;
     pass_w_ = w;
@@ -2718,6 +3273,7 @@ void Encoder::begin_render(MTLRenderPassDescriptor* rp, std::uint32_t w, std::ui
     if (extra) [render_ waitForFence:extra beforeStages:kWaitStages];
     prepass_fence_ = nil;
     update_ = f.update;
+    render_joined_ = f.joined;
     d_->counters().render_encoders++;
     begin_label("render");
     open_record('R', timed, sample, w, h);
@@ -2917,11 +3473,13 @@ void Encoder::flush_clears() {
     active_ = saved;
 }
 
-std::vector<std::uint8_t> Encoder::push_block(const DrawState& s, const RootLayout* fallback) const {
+const std::vector<std::uint8_t>& Encoder::push_block(const DrawState& s, const RootLayout* fallback) {
+    std::vector<std::uint8_t>& block = block_;
+    block.clear();
     const MetalRootLayout* root = s.root ? s.root : static_cast<const MetalRootLayout*>(fallback);
-    if (!root) return {};
+    if (!root) return block;
     const RootLayoutDesc& rd = root->desc();
-    std::vector<std::uint8_t> block(rd.push_bytes, 0);
+    block.assign(rd.push_bytes, 0);
     std::memcpy(block.data(), s.user_data.data(), std::min<std::size_t>(rd.user_dwords * 4, rd.push_bytes));
     const std::size_t at = rd.user_dwords * 4;
     if (at + 16 <= block.size()) {
@@ -2947,40 +3505,45 @@ const std::uint8_t* Encoder::stage_block(const std::vector<std::uint8_t>& block,
 }
 
 bool Encoder::bind_tables(const DrawState& s, const StagePlan& plan, int stage) {
+    const bool same = stage != 2 && !d_->debug_buffer() && sc_.plan[stage] == &plan;
+    sc_.plan[stage] = nullptr;
     for (auto [binding, index] : plan.tables) {
         MetalDescriptorHeap* h = s.tables[binding];
         if (!h) {
             log("table binding %u is not set", binding);
             return false;
         }
-        switch (stage) {
-        case 0: [render_ setVertexBuffer:h->mtl() offset:0 atIndex:index]; break;
-        case 1: [render_ setFragmentBuffer:h->mtl() offset:0 atIndex:index]; break;
-        case 2: [compute_ setBuffer:h->mtl() offset:0 atIndex:index]; break;
-        case 3: [render_ setObjectBuffer:h->mtl() offset:0 atIndex:index]; break;
-        case 4: [render_ setMeshBuffer:h->mtl() offset:0 atIndex:index]; break;
+        if (sc_.table(stage, same, index, h)) set_buffer(std::uint32_t(stage), h->mtl(), 0, index);
+        if (fast_) {
+            if (table_set_.insert(h)) cb_tables_.push_back(h);
+        } else if (std::find(cb_tables_.begin(), cb_tables_.end(), h) == cb_tables_.end()) {
+            cb_tables_.push_back(h);
         }
-        cb_tables_.push_back(h);
     }
+    sc_.plan[stage] = &plan;
     return true;
 }
 
 void Encoder::set_fixed_state(const DrawState& s, const RasterDesc& r, id<MTLDepthStencilState> ds, bool d24_fragment) {
-    [render_ setDepthStencilState:ds];
-    [render_ setCullMode:r.cull == CullMode::none ? MTLCullModeNone
-                         : r.cull == CullMode::front ? MTLCullModeFront
-                                                     : MTLCullModeBack];
-    [render_ setFrontFacingWinding:r.front_ccw ? MTLWindingCounterClockwise : MTLWindingClockwise];
-    [render_ setTriangleFillMode:r.wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
-    if (d24_fragment)
-        [render_ setDepthBias:0 slopeScale:0 clamp:0];
-    else
-        [render_ setDepthBias:float(r.depth_bias) slopeScale:r.slope_scaled_depth_bias clamp:r.depth_bias_clamp];
-    [render_ setDepthClipMode:r.depth_clip ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
+    if (sc_.set(StateCache::depth_stencil, (__bridge const void*)ds)) [render_ setDepthStencilState:ds];
+    const MTLCullMode cull = r.cull == CullMode::none ? MTLCullModeNone
+                             : r.cull == CullMode::front ? MTLCullModeFront
+                                                         : MTLCullModeBack;
+    if (sc_.set(StateCache::cull, cull)) [render_ setCullMode:cull];
+    const MTLWinding winding = r.front_ccw ? MTLWindingCounterClockwise : MTLWindingClockwise;
+    if (sc_.set(StateCache::winding, winding)) [render_ setFrontFacingWinding:winding];
+    const MTLTriangleFillMode fill = r.wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
+    if (sc_.set(StateCache::fill, fill)) [render_ setTriangleFillMode:fill];
+    const std::array<float, 3> bias = d24_fragment ? std::array<float, 3>{0, 0, 0}
+                                                   : std::array<float, 3>{float(r.depth_bias), r.slope_scaled_depth_bias,
+                                                                          r.depth_bias_clamp};
+    if (sc_.set(StateCache::bias, bias)) [render_ setDepthBias:bias[0] slopeScale:bias[1] clamp:bias[2]];
+    const MTLDepthClipMode clip = r.depth_clip ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
+    if (sc_.set(StateCache::clip, clip)) [render_ setDepthClipMode:clip];
     MTLViewport vp{0, 0, double(pass_w_), double(pass_h_), 0, 1};
     if (s.viewport_set)
         vp = {s.viewport.x, s.viewport.y, s.viewport.width, s.viewport.height, s.viewport.min_depth, s.viewport.max_depth};
-    [render_ setViewport:vp];
+    if (sc_.set(StateCache::viewport, vp)) [render_ setViewport:vp];
     MTLScissorRect sc{0, 0, pass_w_, pass_h_};
     if (s.scissor_set) {
         const std::int64_t l = std::clamp<std::int64_t>(s.scissor.left, 0, pass_w_);
@@ -2989,8 +3552,11 @@ void Encoder::set_fixed_state(const DrawState& s, const RasterDesc& r, id<MTLDep
         const std::int64_t b = std::clamp<std::int64_t>(s.scissor.bottom, t, pass_h_);
         sc = {NSUInteger(l), NSUInteger(t), NSUInteger(rr - l), NSUInteger(b - t)};
     }
-    [render_ setScissorRect:sc];
-    [render_ setBlendColorRed:s.blend_factor[0] green:s.blend_factor[1] blue:s.blend_factor[2] alpha:s.blend_factor[3]];
+    if (sc_.set(StateCache::scissor, sc)) [render_ setScissorRect:sc];
+    if (sc_.set(StateCache::blend, s.blend_factor))
+        [render_ setBlendColorRed:s.blend_factor[0] green:s.blend_factor[1] blue:s.blend_factor[2] alpha:s.blend_factor[3]];
+    const std::array<std::uint32_t, 2> refs{s.stencil_ref, s.separate_stencil_refs ? s.stencil_back_ref : s.stencil_ref};
+    if (!sc_.set(StateCache::stencil, refs)) return;
     if (s.separate_stencil_refs)
         [render_ setStencilFrontReferenceValue:s.stencil_ref backReferenceValue:s.stencil_back_ref];
     else
@@ -2998,8 +3564,13 @@ void Encoder::set_fixed_state(const DrawState& s, const RasterDesc& r, id<MTLDep
 }
 
 bool Encoder::bind_common(const DrawState& s, MetalRenderPipeline* p, bool rect) {
+    bc_.last_state = nullptr;
     const bool d24 = p->d24_mode() == D24Mode::fragment;
-    [render_ setRenderPipelineState:rect ? p->rect_pso() : p->pso()];
+    id<MTLRenderPipelineState> pso = rect ? p->rect_pso() : p->pso();
+    if (sc_.set(StateCache::pipeline, (__bridge const void*)pso)) {
+        sc_.plan = {};
+        [render_ setRenderPipelineState:pso];
+    }
     note_work(p, p->pso());
     set_fixed_state(s, p->desc().raster, p->depth_state(), d24);
     if (d24) {
@@ -3009,21 +3580,21 @@ bool Encoder::bind_common(const DrawState& s, MetalRenderPipeline* p, bool rect)
         dp.slope = r.slope_scaled_depth_bias;
         dp.clamp = r.depth_bias_clamp;
         dp.flags = (r.depth_bias != 0 || r.slope_scaled_depth_bias != 0.0f) ? 1u : 0u;
-        [render_ setFragmentBytes:&dp length:sizeof(dp) atIndex:std::uint32_t(p->d24_params_index())];
+        set_bytes(kFragmentStage, &dp, sizeof(dp), std::uint32_t(p->d24_params_index()));
     }
-    const std::vector<std::uint8_t> block = push_block(s, p->desc().root);
+    const std::vector<std::uint8_t>& block = push_block(s, p->desc().root);
     if (!block.empty()) {
         std::size_t n = 0;
         if (p->vertex_plan().push_index >= 0) {
             const std::uint8_t* b = stage_block(block, s, p->vertex_plan(), 0, n);
-            [render_ setVertexBytes:b length:n atIndex:p->vertex_plan().push_index];
+            set_bytes(kVertexStage, b, n, std::uint32_t(p->vertex_plan().push_index));
         }
         if (p->fragment_plan().push_index >= 0) {
             const std::uint8_t* b = stage_block(block, s, p->fragment_plan(), 1, n);
-            [render_ setFragmentBytes:b length:n atIndex:p->fragment_plan().push_index];
+            set_bytes(kFragmentStage, b, n, std::uint32_t(p->fragment_plan().push_index));
         }
     }
-    if (id<MTLBuffer> dbg = d_->debug_buffer()) [render_ setFragmentBuffer:dbg offset:0 atIndex:30];
+    if (id<MTLBuffer> dbg = d_->debug_buffer()) set_buffer(kFragmentStage, dbg, 0, 30);
     return bind_tables(s, p->vertex_plan(), 0) && bind_tables(s, p->fragment_plan(), 1);
 }
 
@@ -3150,7 +3721,7 @@ Prepared Encoder::groups_prepass(const IndirectDesc& d) {
         std::uint32_t stride_words, max_count, count_word, has_count, mesh, mesh_max, cs_max, debug;
     } params{d.stride / 4, d.max_count, 0, d.count_buffer ? 1u : 0u, d.kind == IndirectKind::dispatch_mesh ? 1u : 0u,
              mesh_max, cs_max, dbg ? 1u : 0u};
-    id<MTLComputeCommandEncoder> e = compute();
+    id<MTLComputeCommandEncoder> e = raw_compute();
     auto* args = static_cast<MetalBuffer*>(d.arguments);
     auto* count = static_cast<MetalBuffer*>(d.count_buffer);
     [e setComputePipelineState:k];
@@ -3191,7 +3762,7 @@ Prepared Encoder::rect_indirect_prepass(const IndirectDesc& d, const DrawState& 
     params.index_bytes = s.index.format == format::r32_uint ? 4u : 2u;
     params.params_stride_words = kRectParamsStride / 4;
     for (std::uint32_t slot = 0; slot < 8; ++slot) params.strides[slot] = s.vertex_buffers[slot].stride;
-    id<MTLComputeCommandEncoder> e = compute();
+    id<MTLComputeCommandEncoder> e = raw_compute();
     auto* args = static_cast<MetalBuffer*>(d.arguments);
     auto* count = static_cast<MetalBuffer*>(d.count_buffer);
     [e setComputePipelineState:k];
@@ -3222,26 +3793,26 @@ void Encoder::indirect_rect(const CmdIndirect& c, MetalRenderPipeline* p) {
     const rect::WrapperResult& w = p->rect_wrapper();
     for (std::uint32_t slot = 0; slot < w.vertex_buffer_index.size(); ++slot) {
         const VertexBufferView& v = s.vertex_buffers[slot];
-        gpu::Buffer* b = nullptr;
+        MetalBuffer* b = nullptr;
         std::uint64_t off = 0;
-        if (!d_->resolve_va(v.va, &b, &off)) continue;
-        [render_ setVertexBuffer:static_cast<MetalBuffer*>(b)->mtl() offset:off atIndex:w.vertex_buffer_index[slot]];
+        if (!resolve(v.va, &b, &off)) continue;
+        set_buffer(kVertexStage, b->mtl(), off, w.vertex_buffer_index[slot]);
     }
     id<MTLBuffer> ib = p->rect_params_dummy();
     std::uint64_t ib_off = 0;
     if (d.kind == IndirectKind::draw_indexed) {
-        gpu::Buffer* b = nullptr;
-        if (!d_->resolve_va(s.index.va, &b, &ib_off)) {
+        MetalBuffer* b = nullptr;
+        if (!resolve(s.index.va, &b, &ib_off)) {
             status_ = Status::invalid_argument;
             return;
         }
-        ib = static_cast<MetalBuffer*>(b)->mtl();
+        ib = b->mtl();
     }
-    [render_ setVertexBuffer:ib offset:ib_off atIndex:w.index_buffer_index];
+    set_buffer(kVertexStage, ib, ib_off, w.index_buffer_index);
     const std::uint64_t params_base =
         pr.offset + (std::uint64_t(d.max_count) * 16 + kRectParamsStride - 1) / kRectParamsStride * kRectParamsStride;
     for (std::uint32_t i = 0; i < d.max_count; ++i) {
-        [render_ setVertexBuffer:pr.buffer offset:params_base + std::uint64_t(i) * kRectParamsStride atIndex:w.params_index];
+        set_buffer(kVertexStage, pr.buffer, params_base + std::uint64_t(i) * kRectParamsStride, w.params_index);
         [render_ drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:pr.buffer indirectBufferOffset:pr.offset + i * 16];
     }
     d_->counters().indirect_commands += d.max_count;
@@ -3260,7 +3831,7 @@ Prepared Encoder::count_prepass(const IndirectDesc& d) {
     struct {
         std::uint32_t src_word, stride_words, max_count, count_word, words, has_count;
     } params{0, d.stride / 4, d.max_count, 0, words, d.count_buffer ? 1u : 0u};
-    id<MTLComputeCommandEncoder> e = compute();
+    id<MTLComputeCommandEncoder> e = raw_compute();
     auto* args = static_cast<MetalBuffer*>(d.arguments);
     auto* count = static_cast<MetalBuffer*>(d.count_buffer);
     [e setComputePipelineState:k];
@@ -3278,9 +3849,9 @@ Prepared Encoder::quad_prepass(const CmdDraw& d, const DrawState& s, bool* ok) {
     Prepared out;
     *ok = false;
     id<MTLComputePipelineState> k = d_->builtin_kernel("gta6rt_quad_expand");
-    gpu::Buffer* ib = nullptr;
+    MetalBuffer* ib = nullptr;
     std::uint64_t off = 0;
-    if (!k || !d_->resolve_va(s.index.va, &ib, &off)) {
+    if (!k || !resolve(s.index.va, &ib, &off)) {
         log("quad list: index buffer VA 0x%llx not resolved", (unsigned long long)s.index.va);
         return out;
     }
@@ -3299,10 +3870,10 @@ Prepared Encoder::quad_prepass(const CmdDraw& d, const DrawState& s, bool* ok) {
         std::uint32_t first_byte, index_bytes, readable, quads;
     } params{std::uint32_t(first - bind), bytes, std::uint32_t(readable), quads};
     out.buffer = scratch(std::uint64_t(quads) * 24, &out.offset);
-    id<MTLComputeCommandEncoder> e = compute();
+    id<MTLComputeCommandEncoder> e = raw_compute();
     [e setComputePipelineState:k];
     note_work(k);
-    [e setBuffer:static_cast<MetalBuffer*>(ib)->mtl() offset:bind atIndex:0];
+    [e setBuffer:ib->mtl() offset:bind atIndex:0];
     [e setBuffer:out.buffer offset:out.offset atIndex:1];
     [e setBytes:&params length:sizeof(params) atIndex:2];
     [e dispatchThreads:MTLSizeMake(quads, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<std::uint32_t>(64, quads), 1, 1)];
@@ -3350,26 +3921,29 @@ void Encoder::draw(const CmdDraw& d) {
         status_ = Status::not_implemented;
         return;
     }
-    if (!bind_common(s, p, false)) {
-        status_ = Status::invalid_argument;
-        return;
-    }
-    std::vector<bool> slot_done(8, false);
-    for (const InputElement& e : p->desc().inputs) {
-        if (slot_done[e.slot]) continue;
-        slot_done[e.slot] = true;
-        const VertexBufferView& v = s.vertex_buffers[e.slot];
-        gpu::Buffer* b = nullptr;
-        std::uint64_t off = 0;
-        if (!d_->resolve_va(v.va, &b, &off)) {
-            log("draw: vertex buffer slot %u VA 0x%llx not resolved", e.slot, (unsigned long long)v.va);
+    if (bc_.on && bc_.last_state == &s) {
+        note_work(p, p->pso());
+        ++tally_.draws_repeated;
+    } else {
+        if (!bind_common(s, p, false)) {
             status_ = Status::invalid_argument;
             return;
         }
-        [render_ setVertexBuffer:static_cast<MetalBuffer*>(b)->mtl()
-                          offset:off
-                 attributeStride:v.stride
-                         atIndex:p->vertex_buffer_index(e.slot)];
+        std::uint32_t slot_done = 0;
+        for (const InputElement& e : p->desc().inputs) {
+            if (slot_done & (1u << e.slot)) continue;
+            slot_done |= 1u << e.slot;
+            const VertexBufferView& v = s.vertex_buffers[e.slot];
+            MetalBuffer* b = nullptr;
+            std::uint64_t off = 0;
+            if (!resolve(v.va, &b, &off)) {
+                log("draw: vertex buffer slot %u VA 0x%llx not resolved", e.slot, (unsigned long long)v.va);
+                status_ = Status::invalid_argument;
+                return;
+            }
+            set_buffer(kVertexStage, b->mtl(), off, p->vertex_buffer_index(e.slot), v.stride);
+        }
+        bc_.last_state = &s;
     }
     if (quads) {
         draw_quads(d, s, p);
@@ -3377,9 +3951,9 @@ void Encoder::draw(const CmdDraw& d) {
     }
     const MTLPrimitiveType type = primitive(s.topology);
     if (d.indexed) {
-        gpu::Buffer* b = nullptr;
+        MetalBuffer* b = nullptr;
         std::uint64_t off = 0;
-        if (!d_->resolve_va(s.index.va, &b, &off)) {
+        if (!resolve(s.index.va, &b, &off)) {
             log("draw: index buffer VA 0x%llx not resolved", (unsigned long long)s.index.va);
             status_ = Status::invalid_argument;
             return;
@@ -3388,7 +3962,7 @@ void Encoder::draw(const CmdDraw& d) {
         [render_ drawIndexedPrimitives:type
                             indexCount:d.count
                              indexType:wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
-                           indexBuffer:static_cast<MetalBuffer*>(b)->mtl()
+                           indexBuffer:b->mtl()
                      indexBufferOffset:off + std::uint64_t(d.first) * (wide ? 4 : 2)
                          instanceCount:d.instances
                             baseVertex:d.base_vertex
@@ -3448,24 +4022,24 @@ void Encoder::draw_rect(const CmdDraw& d, const DrawState& s, MetalRenderPipelin
         params.first_instance = d.first_instance;
         for (std::uint32_t slot = 0; slot < w.vertex_buffer_index.size(); ++slot) {
             const VertexBufferView& v = s.vertex_buffers[slot];
-            gpu::Buffer* b = nullptr;
+            MetalBuffer* b = nullptr;
             std::uint64_t off = 0;
-            if (!d_->resolve_va(v.va, &b, &off)) continue;
+            if (!resolve(v.va, &b, &off)) continue;
             params.strides[slot] = v.stride;
-            [render_ setVertexBuffer:static_cast<MetalBuffer*>(b)->mtl() offset:off atIndex:w.vertex_buffer_index[slot]];
+            set_buffer(kVertexStage, b->mtl(), off, w.vertex_buffer_index[slot]);
         }
         id<MTLBuffer> ib = nil;
         std::uint64_t ib_off = 0;
         if (d.indexed) {
-            gpu::Buffer* b = nullptr;
-            if (!d_->resolve_va(s.index.va, &b, &ib_off)) return;
+            MetalBuffer* b = nullptr;
+            if (!resolve(s.index.va, &b, &ib_off)) return;
             params.indexed = s.index.format == format::r32_uint ? 4 : 2;
-            ib = static_cast<MetalBuffer*>(b)->mtl();
+            ib = b->mtl();
         } else {
             ib = p->rect_params_dummy();
         }
-        [render_ setVertexBuffer:ib offset:ib_off atIndex:w.index_buffer_index];
-        [render_ setVertexBytes:&params length:sizeof(params) atIndex:w.params_index];
+        set_buffer(kVertexStage, ib, ib_off, w.index_buffer_index);
+        set_bytes(kVertexStage, &params, sizeof(params), w.params_index);
         [render_ drawPrimitives:MTLPrimitiveTypeTriangle
                     vertexStart:0
                     vertexCount:rects * 6
@@ -3484,18 +4058,18 @@ void Encoder::draw_rect(const CmdDraw& d, const DrawState& s, MetalRenderPipelin
         elements.push_back({e.offset, e.format});
     }
     const VertexBufferView& v = s.vertex_buffers[0];
-    gpu::Buffer* vb = nullptr;
+    MetalBuffer* vb = nullptr;
     std::uint64_t voff = 0;
-    if (!d_->resolve_va(v.va, &vb, &voff) || !vb->cpu_pointer()) {
+    if (!resolve(v.va, &vb, &voff) || !vb->cpu_pointer()) {
         log("rect cpu_rewrite: vertex buffer is not CPU visible");
         status_ = Status::unsupported;
         return;
     }
     std::vector<std::uint32_t> indices;
     if (d.indexed) {
-        gpu::Buffer* ib = nullptr;
+        MetalBuffer* ib = nullptr;
         std::uint64_t ioff = 0;
-        if (!d_->resolve_va(s.index.va, &ib, &ioff) || !ib->cpu_pointer()) {
+        if (!resolve(s.index.va, &ib, &ioff) || !ib->cpu_pointer()) {
             status_ = Status::unsupported;
             return;
         }
@@ -3518,29 +4092,46 @@ void Encoder::draw_rect(const CmdDraw& d, const DrawState& s, MetalRenderPipelin
         return;
     }
     if (!bind_common(s, p, false)) return;
-    id<MTLBuffer> nvb = [d_->mtl() newBufferWithBytes:ex.vertices.data() length:ex.vertices.size() options:MTLResourceStorageModeShared];
-    id<MTLBuffer> nib = [d_->mtl() newBufferWithBytes:ex.indices.data() length:ex.indices.size() * 4 options:MTLResourceStorageModeShared];
-    keep(nvb);
-    keep(nib);
-    [render_ setVertexBuffer:nvb offset:0 attributeStride:v.stride atIndex:p->vertex_buffer_index(0)];
+    id<MTLBuffer> nvb = nil;
+    id<MTLBuffer> nib = nil;
+    std::uint64_t nvb_at = 0, nib_at = 0;
+    if (pool_ && !ex.vertices.empty() && !ex.indices.empty()) {
+        nvb = scratch(ex.vertices.size(), &nvb_at);
+        std::memcpy(static_cast<std::uint8_t*>(nvb.contents) + nvb_at, ex.vertices.data(), ex.vertices.size());
+        nib = scratch(ex.indices.size() * 4, &nib_at);
+        std::memcpy(static_cast<std::uint8_t*>(nib.contents) + nib_at, ex.indices.data(), ex.indices.size() * 4);
+        ++tally_.rect_buffers_pooled;
+    } else {
+        nvb = [d_->mtl() newBufferWithBytes:ex.vertices.data() length:ex.vertices.size() options:MTLResourceStorageModeShared];
+        nib = [d_->mtl() newBufferWithBytes:ex.indices.data() length:ex.indices.size() * 4 options:MTLResourceStorageModeShared];
+        keep(nvb);
+        keep(nib);
+    }
+    set_buffer(kVertexStage, nvb, nvb_at, p->vertex_buffer_index(0), v.stride);
     [render_ drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                         indexCount:ex.indices.size()
                          indexType:MTLIndexTypeUInt32
                        indexBuffer:nib
-                 indexBufferOffset:0
+                 indexBufferOffset:nib_at
                      instanceCount:d.instances
                         baseVertex:0
                       baseInstance:d.first_instance];
 }
 
 bool Encoder::bind_compute(const DrawState& s, MetalComputePipeline* p) {
-    [compute_ setComputePipelineState:p->pso()];
+    const void* pso = (__bridge const void*)p->pso();
+    if (bc_.on && bc_.compute_pso == pso) {
+        ++tally_.pipelines_skipped;
+    } else {
+        [compute_ setComputePipelineState:p->pso()];
+        bc_.compute_pso = pso;
+    }
     note_work(p, p->pso());
-    const std::vector<std::uint8_t> block = push_block(s, p->root());
+    const std::vector<std::uint8_t>& block = push_block(s, p->root());
     if (!block.empty() && p->plan().push_index >= 0) {
         std::size_t n = 0;
         const std::uint8_t* b = stage_block(block, s, p->plan(), 2, n);
-        [compute_ setBytes:b length:n atIndex:p->plan().push_index];
+        set_bytes(kComputeStage, b, n, std::uint32_t(p->plan().push_index));
     }
     return bind_tables(s, p->plan(), 2);
 }
@@ -3591,29 +4182,33 @@ void Encoder::dispatch(const CmdDispatch& c) {
 }
 
 bool Encoder::bind_mesh(const DrawState& s, MetalMeshPipeline* p) {
-    [render_ setRenderPipelineState:p->pso()];
+    bc_.last_state = nullptr;
+    if (sc_.set(StateCache::pipeline, (__bridge const void*)p->pso())) {
+        sc_.plan = {};
+        [render_ setRenderPipelineState:p->pso()];
+    }
     note_work(p, p->pso());
     set_fixed_state(s, p->desc().raster, p->depth_state(), false);
-    const std::vector<std::uint8_t> block = push_block(s, p->desc().root);
+    const std::vector<std::uint8_t>& block = push_block(s, p->desc().root);
     if (!block.empty()) {
         std::size_t n = 0;
         if (p->object_plan().push_index >= 0) {
             const std::uint8_t* b = stage_block(block, s, p->object_plan(), 3, n);
-            [render_ setObjectBytes:b length:n atIndex:p->object_plan().push_index];
+            set_bytes(kObjectStage, b, n, std::uint32_t(p->object_plan().push_index));
         }
         if (p->mesh_plan().push_index >= 0) {
             const std::uint8_t* b = stage_block(block, s, p->mesh_plan(), 4, n);
-            [render_ setMeshBytes:b length:n atIndex:p->mesh_plan().push_index];
+            set_bytes(kMeshStage, b, n, std::uint32_t(p->mesh_plan().push_index));
         }
         if (p->fragment_plan().push_index >= 0) {
             const std::uint8_t* b = stage_block(block, s, p->fragment_plan(), 1, n);
-            [render_ setFragmentBytes:b length:n atIndex:p->fragment_plan().push_index];
+            set_bytes(kFragmentStage, b, n, std::uint32_t(p->fragment_plan().push_index));
         }
     }
     if (id<MTLBuffer> dbg = d_->debug_buffer()) {
-        [render_ setObjectBuffer:dbg offset:0 atIndex:30];
-        [render_ setMeshBuffer:dbg offset:0 atIndex:30];
-        [render_ setFragmentBuffer:dbg offset:0 atIndex:30];
+        set_buffer(kObjectStage, dbg, 0, 30);
+        set_buffer(kMeshStage, dbg, 0, 30);
+        set_buffer(kFragmentStage, dbg, 0, 30);
         static std::mutex logged_mutex;
         static std::set<const void*> logged;
         const MeshPipelineDesc& md = p->desc();
@@ -3805,26 +4400,25 @@ void Encoder::indirect(const CmdIndirect& c) {
         status_ = Status::invalid_argument;
         return;
     }
-    std::vector<bool> slot_done(8, false);
+    std::uint32_t slot_done = 0;
     for (const InputElement& e : p->desc().inputs) {
-        if (slot_done[e.slot]) continue;
-        slot_done[e.slot] = true;
+        if (slot_done & (1u << e.slot)) continue;
+        slot_done |= 1u << e.slot;
         const VertexBufferView& v = s.vertex_buffers[e.slot];
-        gpu::Buffer* b = nullptr;
+        MetalBuffer* b = nullptr;
         std::uint64_t off = 0;
-        if (!d_->resolve_va(v.va, &b, &off)) {
+        if (!resolve(v.va, &b, &off)) {
             status_ = Status::invalid_argument;
             return;
         }
-        [render_ setVertexBuffer:static_cast<MetalBuffer*>(b)->mtl() offset:off attributeStride:v.stride
-                         atIndex:p->vertex_buffer_index(e.slot)];
+        set_buffer(kVertexStage, b->mtl(), off, p->vertex_buffer_index(e.slot), v.stride);
     }
     const MTLPrimitiveType type = primitive(s.topology);
     if (pass_cb_ == 1 && record_open_) rec_.records.push_back({src, base, std::uint32_t(stride), d.max_count, false});
     if (d.kind == IndirectKind::draw_indexed) {
-        gpu::Buffer* ib = nullptr;
+        MetalBuffer* ib = nullptr;
         std::uint64_t ioff = 0;
-        if (!d_->resolve_va(s.index.va, &ib, &ioff)) {
+        if (!resolve(s.index.va, &ib, &ioff)) {
             status_ = Status::invalid_argument;
             return;
         }
@@ -3832,7 +4426,7 @@ void Encoder::indirect(const CmdIndirect& c) {
         for (std::uint32_t i = 0; i < d.max_count; ++i)
             [render_ drawIndexedPrimitives:type
                                  indexType:wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
-                               indexBuffer:static_cast<MetalBuffer*>(ib)->mtl()
+                               indexBuffer:ib->mtl()
                          indexBufferOffset:ioff
                             indirectBuffer:src
                       indirectBufferOffset:base + i * stride];
@@ -3938,6 +4532,8 @@ bool Encoder::timed_compute(const PipelineCore* p) {
     for (std::uint32_t i = 0; i < f.wait_count; ++i) [compute_ waitForFence:f.wait[i]];
     update_ = f.update;
     compute_joined_ = f.joined;
+    bc_.reset(kComputeStage);
+    bc_.compute_pso = nullptr;
     d_->counters().compute_encoders++;
     begin_label("compute");
     open_record('C', false, 0);
@@ -4024,8 +4620,8 @@ void Encoder::close_record() {
     if (!census_ || !record_open_) return;
     record_open_ = false;
     rec_.work = label_work_;
-    rec_.first = label_first_name_;
-    rec_.last = label_last_name_;
+    rec_.first = label_first_name_ ? *label_first_name_ : std::string();
+    rec_.last = label_last_name_ ? *label_last_name_ : std::string();
     if (rec_.first.empty() && label_first_)
         if (NSString* l = [(id)label_first_ label]) rec_.first = l.UTF8String;
     rec_.ended_by = cause_ ? cause_ : cause_text_;

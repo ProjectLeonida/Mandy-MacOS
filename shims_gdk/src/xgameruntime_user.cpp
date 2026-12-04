@@ -35,6 +35,8 @@
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 
+#include "gdk_env.h"
+
 namespace {
 
 // ---- Public GDK types (XUser.h, as the GDK reference documents them) ----
@@ -97,16 +99,54 @@ struct XUserLocal {
 std::mutex g_handles_mutex;
 std::unordered_set<const void*> g_handles;
 
+struct HandleShard {
+    alignas(64) std::mutex mutex;
+    std::unordered_set<const void*> set;
+};
+constexpr size_t kHandleShards = 16;
+HandleShard g_handle_shards[kHandleShards];
+
+bool sharded_handles() {
+    static const bool on = rt::gdk::env_switch("GTA6RT_GDK_USER_HANDLES");
+    return on;
+}
+
+HandleShard& shard_of(const void* h) {
+    const uint64_t v = reinterpret_cast<uintptr_t>(h);
+    return g_handle_shards[((v >> 4) ^ (v >> 12)) & (kHandleShards - 1)];
+}
+
 XUserHandle new_handle() {
     auto* h = new XUserLocal{};
+    if (sharded_handles()) {
+        HandleShard& s = shard_of(h);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.set.insert(h);
+        return h;
+    }
     std::lock_guard<std::mutex> lock(g_handles_mutex);
     g_handles.insert(h);
     return h;
 }
 bool valid(XUserHandle h) {
     if (!h) return false;
+    if (sharded_handles()) {
+        HandleShard& s = shard_of(h);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        return s.set.count(h) != 0;
+    }
     std::lock_guard<std::mutex> lock(g_handles_mutex);
     return g_handles.count(h) != 0;
+}
+bool erase_handle(XUserHandle h) {
+    if (!h) return false;
+    if (sharded_handles()) {
+        HandleShard& s = shard_of(h);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        return s.set.erase(h) != 0;
+    }
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
+    return g_handles.erase(h) != 0;
 }
 
 // The slot's one first-call line (see the top of the file); the format string is a literal.
@@ -135,11 +175,7 @@ HRESULT STDMETHODCALLTYPE user_duplicate(void*, XUserHandle handle, XUserHandle*
 
 // 4: void XUserCloseHandle(XUserHandle user)
 void STDMETHODCALLTYPE user_close(void*, XUserHandle user) {
-    bool ours = false;
-    {
-        std::lock_guard<std::mutex> lock(g_handles_mutex);
-        ours = user && g_handles.erase(user) != 0;   // false: closed already, or not ours
-    }
+    const bool ours = erase_handle(user);
     USER_FIRST_CALL("CloseHandle first call: handle %p (%s)\n", static_cast<void*>(user),
                     ours ? "closed" : "not open; ignored");
     if (ours) delete user;
@@ -641,6 +677,14 @@ void* xgameruntime_user_new_handle() { return new_handle(); }
 
 // For tests: the XUserHandles a title holds open.
 long xgameruntime_user_open_handles() {
+    if (sharded_handles()) {
+        long n = 0;
+        for (HandleShard& s : g_handle_shards) {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            n += static_cast<long>(s.set.size());
+        }
+        return n;
+    }
     std::lock_guard<std::mutex> lock(g_handles_mutex);
     return static_cast<long>(g_handles.size());
 }

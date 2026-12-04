@@ -33,6 +33,10 @@ static void test_time() {
     CHECK(t1 - t0 >= 45 && t1 - t0 < 1000);
     CHECK(t_ms_since(m0) >= 49);
     CHECK(GetTickCount() - (DWORD)t1 < 1000);
+    LARGE_INTEGER qt;
+    QueryPerformanceCounter(&qt);
+    const int64_t apart = (int64_t)GetTickCount64() - (int64_t)(qt.QuadPart / 10000);
+    CHECK(apart > -1000 && apart < 1000);
     bool mono = true;
     LARGE_INTEGER prev;
     QueryPerformanceCounter(&prev);

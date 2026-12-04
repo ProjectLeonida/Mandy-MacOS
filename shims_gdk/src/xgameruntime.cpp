@@ -726,6 +726,14 @@ uint64_t __stdcall XSystemGetAppMemoryUsageLimit() {
             return static_cast<uint64_t>(mib) * 1024ULL * 1024ULL;
         }
     }
+    static const bool cache = rt::gdk::env_switch("GTA6RT_GDK_SYSINFO_CACHE");
+    if (cache) {
+        static const uint64_t total = [] {
+            MEMORYSTATUSEX ms{sizeof(ms)};
+            return GlobalMemoryStatusEx(&ms) ? ms.ullTotalPhys : 0ULL;
+        }();
+        if (total) return total;
+    }
     MEMORYSTATUSEX ms{sizeof(ms)};
     if (GlobalMemoryStatusEx(&ms)) return ms.ullTotalPhys;
     return 12ULL * 1024 * 1024 * 1024;

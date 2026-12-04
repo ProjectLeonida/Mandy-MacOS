@@ -1,9 +1,114 @@
 # os/ (gta6rt_os) status: S1.1 Win32 primitive layer
 
 State 2026-11-26: the library implements `include/gta6rt/os.h` (API v4; v4 is round 3 below) and the kernel32 surface that compat/ marks
-"Implemented by os/". It builds on x86_64 and arm64 with 0 warnings. 5 unit-test programs (986 checks) pass on both
-arches. The sections below separate what was run from what was not. The S1 follow-up (lock-free waits and handle
-lookups, memory report) is the next section; its test counts supersede the table further down.
+"Implemented by os/". It builds on x86_64 and arm64 with 0 warnings. 7 unit-test programs pass on both
+arches (`run_tests.sh`: vm, sync, threads, files, misc, wake, fast). The sections below separate what was run from
+what was not. The newest work (fast paths behind switches) is the next section, then wake-ups and timeouts, then the
+S1 follow-up (lock-free waits and handle lookups, memory report); its test counts supersede the table further down.
+
+## Fast paths behind switches (2026-12-03)
+
+Each item is off unless its variable is set to a value other than 0, except the module lookup. Numbers are
+`os_bench_prims` and `os/tests/bench_fast.cpp` (`os_bench_fast [pool file vm heap module qos handoff]`), switch off
+to switch on, arm64 natively unless marked x86 (Rosetta), on an Apple M5 that other applications were using. Nothing
+here was run in the title.
+
+- **`GTA6RT_OS_SYNC_DIRECT`.** CRITICAL_SECTION, SRW and WaitOnAddress sleep on their own word with
+  `os_sync_wait_on_address` instead of the parking table. An SRW or critical-section release wakes one sleeper and
+  wakes again only while other sleepers are counted. Condition variables stay on the parking table with the switch
+  too: the version that slept on the variable's own word could give a wake to a sleeper that arrived after the signal
+  and leave the earlier one asleep, and was removed. Wake with no waiter 4.0 to 2.1 ns (WakeByAddressSingle). Alone it
+  is slower where threads fight for one lock (critical section, 2 threads, 127 to 182 ns/op; SRW 1 writer in 16, 8
+  threads, 129 to 160 ns/op), so use it with the next switch.
+- **`GTA6RT_OS_SPIN_ADAPTIVE`** (`GTA6RT_OS_SPIN_US` caps one spin, default 5 us). Contended locks spin for about
+  twice the hold time last seen on that lock, not on a thread whose QoS class is below default and not with fewer than
+  two performance cores (`GTA6RT_PERF_CPU_COUNT` overrides the count), and stop when another thread already sleeps.
+  Critical section with spin count 4000, 8 threads: 273 to 194 ns/op, CPU 2039 to 995 ns/op; with `SYNC_DIRECT` 162
+  and 898.
+- **`GTA6RT_OS_WAIT_SPIN`** (`GTA6RT_OS_WAIT_SPIN_US`). A wait on an event, semaphore or mutex spins briefly before
+  sleeping. Event ping-pong 2731 to 565 ns a round trip, semaphore to 4 workers 545 to 296 ns/token (CPU 2064 to
+  1328). It costs CPU when the wait is long: 50 us of work between signals, 6.7 to 9.9 us of CPU a round.
+- **`GTA6RT_OS_THREAD_QOS=1|2`.** `SetThreadPriority` sets the thread's QoS class (TIME_CRITICAL and HIGHEST
+  user-interactive, ABOVE_NORMAL user-initiated, BELOW_NORMAL a lower default, LOWEST and IDLE utility; 2 also runs
+  NORMAL threads user-initiated); the timer threads run user-interactive and, with 2, the I/O workers user-initiated. With 12 LOWEST threads busy, `Sleep(1)` on a TIME_CRITICAL thread: p99
+  lateness 335 to 115 us, worst 1311 to 116 us.
+- **`GTA6RT_OS_TP_STEAL`** (`GTA6RT_OS_TP_SPIN_US`). Thread pool with a queue per worker, stealing, one wake per
+  submit unless a worker is already looking, and up to 64 workers. Items start in no global order. Submit 3427 to
+  414 ns/item (x86 3987 to 356); 64 items a frame: p50 138 to 110 us, p99 410 to 153 us, CPU 743 to 551 us a frame
+  (x86 p50 360 to 141 us, CPU 2061 to 960 us).
+- **`GTA6RT_OS_FILE_CACHE`** (`GTA6RT_OS_FILE_CACHE_KB` window, `_READ_KB` largest cached read, `_MB` total;
+  `GTA6RT_OS_FILE_RDADVISE` adds `F_RDADVISE`). A file opened read-only that no handle in this process has opened for
+  writing gets a read-ahead window (8 KiB doubling to 1 MiB) when reads follow each other, a cached size, and
+  overlapped reads inside the window complete on the calling thread. Sequential 64-byte reads 467 to 24 ns, 4 KiB
+  694 to 336 ns, overlapped 512-byte reads 8233 to 104 ns, `GetFileSizeEx` 398 to 13 ns; random reads unchanged
+  (581 and 609 ns). A change made by another process, or by code that does not go through os/, is not seen.
+- **`GTA6RT_OS_VM_FAST`.** Commit and protect call `mprotect` only for runs whose state changes, and decommit skips
+  it after a fresh mapping. Commit of committed memory 436 to 61 ns, protect to the same protection 433 to 67 ns,
+  commit+touch+decommit of 64 KiB 14.5 to 11.0 us (x86: 300 to 47 ns, 298 to 49 ns, 12.0 to 11.5 us).
+- **`GTA6RT_OS_HEAP_CACHE`.** `HeapAlloc`/`HeapFree` keep freed blocks up to 4 KiB in a per-thread list by size.
+  24 to 4000 bytes: 19-24 to 10-11 ns a pair; 6 threads 76 to 16 ns (x86 26-60 to 15-16 ns; 62 to 24 ns). A block
+  freed twice while cached is not caught by the host allocator.
+- **`GTA6RT_OS_MODULE_SNAPSHOT`.** `gta6rt_module_find_by_address` and
+  `_by_base` read a published snapshot. 14.8 to 10.4 ns, 6 threads 319 to 13 ns a call. Old snapshots are not freed.
+- **`GTA6RT_OS_TIMER_ADAPT`** (only with `GTA6RT_OS_TIMER_TRIM`; alone it does nothing). The fixed trim in the next
+  section assumes slack of 1/8; this machine also runs for minutes at a time with 1/4 (1/2 for condition waits), where
+  `Sleep(2)` is 230 us late and the `os_test_wake` timeout checks fail with the fixed trim alone. With the switch each
+  thread keeps the last two (asked, overshoot) pairs per duration and asks accordingly: in that state median lateness
+  of `Sleep(2)` 227 to 10 us, `Sleep(16)` 1008 to 23 us, `SleepConditionVariableCS(16)` 1537 to 28 us. The first
+  sleeps of a duration on a thread are as late as before or later (worst seen 5.7 ms on a 5 ms sleep). No call
+  returned early.
+
+Tests: `os_test_fast` (in `run_tests.sh`) runs every scenario in a child per mode (off, each switch, two
+combinations), checks the same assertions in each and compares a digest of what each mode observed with the "off"
+child: locks, condition variables, InitOnce and WaitOnAddress under 8 threads, events, semaphores, mutexes, priority
+and QoS, the pool (bursts, cancel, fan-out, timers, waits, blocked callbacks), files (sequential, random, 8 threads,
+overlapped, APC, completion port, overwrite and truncate through os/), virtual memory, heap and module lookups. All 16
+modes pass on arm64 (x86_64 was last run with 15, before the `trim` mode). With every switch set, vm, sync, threads,
+files, misc, wake and fast pass on arm64.
+
+## Wake-ups and timeouts (2026-12-03)
+
+Measured with `os/tests/bench_prims.cpp` (`os_bench_prims [group ...]`, 14 groups) on an Apple M5 that other
+applications were using, arm64 natively and x86_64 under Rosetta, each against the previous behaviour (the switch
+named below, or a build of the previous `os/`). Nothing here was run in the title.
+
+- **Timeouts end on time (`GTA6RT_OS_TIMER_TRIM=1`, off by default).** The kernel adds timer slack to a default-QoS
+  thread: `nanosleep` and `pthread_cond_timedwait_relative_np` come back 25% late and
+  `os_sync_wait_on_address_with_timeout` late by min(t/8, 1 ms), so `Sleep(16)` takes 20 ms and
+  `WaitForSingleObject(h, 16)` 17 ms. With the switch every timed wait asks for the time less that slack and loops to
+  its deadline (`trim_sync_ns`, `trim_cond_ns` in `core.cpp`), and `Sleep` waits on a private word instead of
+  `nanosleep`. Median lateness: `Sleep(16)` 4.0 ms to 23-34 us, `WaitForSingleObject(16)` 1.0 ms to 17-33 us,
+  `SleepConditionVariableCS(16)` 2.0-4.0 ms to 12-35 us; no call returned early; 1.0 to 1.4 kernel waits per sleep.
+  Without the switch each timed wait is one kernel wait for the whole time, as before. `os_test_wake` checks it in a
+  child that sets the switch (12 checks that fail without it).
+- **Wake one waiter (`GTA6RT_OS_WAKE_ONE=1`, off by default).** A set of an auto-reset event, a semaphore release and
+  a mutex release bump and wake every linked waiter, newest first. With the switch waiters are linked oldest first and
+  a signal of n units wakes every wait-all waiter and the first n single waiters it can flag (oldest first); a waiter
+  clears its flags before each re-check, and when it leaves it passes the wake on for every object it did not take,
+  and for the one it took if it was flagged again, when units are still free. Manual-reset events, timers firing,
+  thread exit, abandonment and a wait-all giving an object back still wake everyone. A semaphore fed to 12 blocked
+  consumers: 16.7-17.0 to 1.4-1.5 us a token, 60-62 to 6.1-6.4 us of CPU a token. An auto-reset event with 15 waiters:
+  handoff p50 13.8-14.5 to 5.5-6.6 us, the set call 14 to 0.6-0.8 us, waiter CPU a handoff 49-55 to 2.1-3.3 us. One
+  waiter: unchanged. It is off by default because a lost wake-up would hang the title and only the tests below have
+  run it.
+- **Waits.** `wait_handles` initialises only the pins it uses (it zeroed 64). `WaitForSingleObject` on a signalled
+  event 15.3 to 8.6 ns (arm64), 30.3 to 15.7 ns (x86_64).
+- **`monotonic_ns` on arm64** no longer divides a 128-bit product: 12.4 to 10.2 ns a call. x86_64 never took that path.
+- **`GetTickCount` and `GetTickCount64`** read the clock the performance counter reads (`monotonic_ns`). They read
+  `CLOCK_MONOTONIC`, which also counts time the Mac was asleep, while the performance counter and the
+  `GetTickCount64` that `shims_core` binds for the title do not: on the test Mac the two were 15,833 s apart, so the
+  title's `GetTickCount` and `GetTickCount64` disagreed by that much. `os_test_misc` checks it (fails before).
+
+Tests: `os_test_wake` (new, in `run_tests.sh`) runs itself three times: with the wake-one switch off and on, and with
+`GTA6RT_OS_TIMER_TRIM=1` for the timeout checks. The first two have handoff, semaphore, mutex, mixed wait-any,
+wait-all and timed-waiter rounds, and a round-based test in which every thread makes exactly one wait a round
+(untimed, wait-any on an own event and the shared semaphore, 1 ms timeout, alertable with a queued APC, wait-all) and
+a token left while an untimed waiter is blocked fails it. Six deliberate breaks of the wake-one logic (no pass-on,
+pass-on only when flagged, pass-on of one unit, no pass-on from the object taken, flags never cleared, release of k
+waking one) each make it fail. All six programs pass on arm64 and x86_64 with the switch off and on (vm 172/173, sync
+166, threads 230, files 247, misc 210 checks). A ThreadSanitizer build of `os_test_wake` (both modes), `os_test_sync`
+and `os_test_threads` (switch off and on) reports nothing but the `test_wait_on_address` race in the test itself that
+the next section describes.
 
 ## S1 follow-up (2026-11-26): locks out of the hot paths, memory API
 
@@ -162,7 +267,8 @@ Accept and do nothing (or only record the value):
 `VirtualLock`/`VirtualUnlock` (best-effort mlock), `MEM_RESET_UNDO`, `PrefetchVirtualMemory` (madvise),
 `DisableThreadLibraryCalls`, `SetDefaultDllDirectories`, `FreeLibrary` (refcount only, never unloads),
 `FreeLibraryWhenCallbackReturns`, `CreateThreadpool`/`CloseThreadpool`/`SetThreadpoolThreadMinimum`/`Maximum`
-(one global pool; `PTP_CALLBACK_ENVIRON` ignored), `CallbackMayRunLong` (TRUE), `SetThreadPriority`,
+(one global pool; `PTP_CALLBACK_ENVIRON` ignored), `CallbackMayRunLong` (TRUE), `SetThreadPriority` (recorded;
+applied as a QoS class only with `GTA6RT_OS_THREAD_QOS`),
 `SetThreadAffinityMask`/`SetThreadGroupAffinity`/`SetThreadIdealProcessor(Ex)` (recorded, not applied),
 `SetProcessPriorityBoost`, `PowerCreateRequest`/`PowerSetRequest`/`PowerClearRequest`, `SetThreadExecutionState`,
 `OpenProcessToken` (dummy handle), `LookupPrivilegeValueW`/`AdjustTokenPrivileges`/`PrivilegeCheck` (always
@@ -190,7 +296,8 @@ Semantics that differ from Windows:
 - `SuspendThread` on a running thread is Mach `thread_suspend`. If the target holds a host lock (malloc, the
   wait mutex, the log mutex), the suspender can deadlock. Windows has the same hazard with its own locks.
 - `CancelIoEx` cancels only requests still queued; a request already in pread/pwrite completes normally.
-- SRW locks wake all waiters on release and are not fair. The CRITICAL_SECTION `LockCount` field is only -1/-2
+- SRW locks wake all waiters on release (one, or all when a reader sleeps, with `GTA6RT_OS_SYNC_DIRECT`) and are
+  not fair. The CRITICAL_SECTION `LockCount` field is only -1/-2
   and `DebugInfo` is -1.
 - On arm64 (16 KiB pages), a PAGE_NOACCESS or guard 4 KiB page that shares a host page with an accessible one is
   accessible. Exact under Rosetta.

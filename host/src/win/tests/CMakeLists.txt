@@ -23,10 +23,12 @@ target_compile_definitions(win_layer PUBLIC NOMINMAX UNICODE _UNICODE WIN32_LEAN
 target_link_libraries(win_layer PUBLIC "-framework AppKit" "-framework QuartzCore" "-framework Metal" "-framework Foundation")
 
 add_executable(win_shim_test win_shim_test.cpp)
-target_link_libraries(win_shim_test PRIVATE win_layer "-Wl,-force_load,$<TARGET_FILE:win_layer>")
+target_link_libraries(win_shim_test PRIVATE win_layer)
+target_link_options(win_shim_test PRIVATE "LINKER:-force_load,$<TARGET_FILE:win_layer>")
 add_executable(win_gui_test win_gui_test.cpp gui_helpers.mm)
 set_source_files_properties(gui_helpers.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_link_libraries(win_gui_test PRIVATE win_layer "-Wl,-force_load,$<TARGET_FILE:win_layer>")
+target_link_libraries(win_gui_test PRIVATE win_layer)
+target_link_options(win_gui_test PRIVATE "LINKER:-force_load,$<TARGET_FILE:win_layer>")
 
 enable_testing()
 add_test(NAME win_core COMMAND win_core_test)

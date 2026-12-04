@@ -83,38 +83,55 @@ def _pair_key(x):
 
 
 class S:
-    __slots__ = ("au", "gm", "nz", "al", "aum")
+    __slots__ = ("au", "gm", "nz", "al", "aum", "gz", "gu")
 
-    def __init__(self, au=(), gm=(), nz=False, al=None, aum=()):
+    def __init__(self, au=(), gm=(), nz=False, al=None, aum=(), gz=(), gu=()):
         self.au = set(au)
         self.gm = set(gm)
         self.nz = nz
         self.al = dict(al or {})
         self.aum = set(aum)
+        self.gz = set(gz)
+        self.gu = set(gu)
 
     def copy(self):
-        return S(self.au, self.gm, self.nz, self.al, self.aum)
+        return S(self.au, self.gm, self.nz, self.al, self.aum, self.gz, self.gu)
 
     def key(self):
-        return (frozenset(self.au), frozenset(self.gm), self.nz, frozenset(self.al.items()), frozenset(self.aum))
+        return (frozenset(self.au), frozenset(self.gm), self.nz, frozenset(self.al.items()), frozenset(self.aum),
+                frozenset(self.gz & self.gm), frozenset(self.gu & self.gm))
 
     def meet(self, o):
         al = dict(self.al)
         for k, v in o.al.items():
             al[k] = al.get(k, frozenset()) | v
-        return S(self.au & o.au, self.gm & o.gm, self.nz and o.nz, al, self.aum & o.aum)
+        return S(self.au & o.au, self.gm & o.gm, self.nz and o.nz, al, self.aum & o.aum, self.gz & o.gz,
+                 self.gu & o.gu)
+
+    def gate(self, key, z, u):
+        self.gm.add(key)
+        if WH.ANALYSIS_FIXES:
+            (self.gz.add if z else self.gz.discard)(key)
+            (self.gu.add if u else self.gu.discard)(key)
+
+
+def masks_after(blocks, succ, lane_masks):
+    after = {}
+    for blk in blocks:
+        for k, ins in enumerate(blk):
+            nxt = blk[k + 1] if k + 1 < len(blk) else None
+            after[id(ins)] = set(lane_masks.get(id(nxt), {})) if nxt is not None else set()
+    live = WO.scc_live_outs(blocks, succ) if WH.ANALYSIS_FIXES else None
+    return WU.LM.analyse(blocks, succ, include_either=True)[2], after, live
 
 
 class Analysis:
-    def __init__(self, blocks, succ, raw_edges, lane_masks, cands):
+    def __init__(self, blocks, succ, raw_edges, lane_masks, cands, pre=None):
         self.blocks, self.succ, self.raw_edges, self.lm = blocks, succ, raw_edges, lane_masks
         self.cands = cands          # rfl ids still allowed to read alone (None: first pass, all candidates)
-        self.wu = WU.Analysis(lane_masks, WU.LM.analyse(blocks, succ, include_either=True)[2])
-        self.wu._after = {}
-        for blk in blocks:
-            for k, ins in enumerate(blk):
-                nxt = blk[k + 1] if k + 1 < len(blk) else None
-                self.wu._after[id(ins)] = set(lane_masks.get(id(nxt), {})) if nxt is not None else set()
+        self.pre = pre or masks_after(blocks, succ, lane_masks)
+        self.wu = WU.Analysis(lane_masks, self.pre[0])
+        self.wu._after = self.pre[1]
         self.reset_out()
 
     def reset_out(self):
@@ -147,6 +164,25 @@ class Analysis:
             return "T"
         key = _pair_key(x)
         return key if key is not None and key in st.gm else None
+
+    def gate_zu(self, st, x):
+        if x.get("k") == "imm":
+            return (x["v"] & 0xFFFFFFFF) == 0, True
+        if _is_full_exec_arg(x):
+            return True, False
+        key = _pair_key(x)
+        return key in st.gz, key in st.gu
+
+    def gate_class(self, st, op, srcs):
+        zu = [self.gate_zu(st, x) for x in srcs]
+        u = all(c[1] for c in zu)
+        if op in ("s_and_b64",):
+            return any(c[0] for c in zu), u
+        if op in ("s_or_b64", "s_xor_b64", "s_cselect_b64", "s_mov_b64"):
+            return all(c[0] for c in zu), u
+        if op == "s_andn2_b64":
+            return zu[0][0], u
+        return False, u
 
     def mask_aum(self, st, ws, ins, x):
         """Operand x, read as a lane mask, has one bit in every lane that is on."""
@@ -201,6 +237,18 @@ class Analysis:
             return bool(_sreg_keys(x)) or (kx == "special" and x.get("t") == "null")
         return kx in ("imm", "fimm", "lit", "literal", "const")
 
+    def wave_read(self, st, ins, a):
+        if not WH.ANALYSIS_FIXES:
+            return frozenset()
+        chk = WO._get_op_meta(ins["op"])[11]
+        if not chk or (chk == WO._MASK_CHK_SCC_VOTE and id(ins) not in self.pre[2]):
+            return frozenset()
+        t = frozenset()
+        for x in (a if chk == WO._MASK_CHK_SCMP else a[1:] if chk == WO._MASK_CHK_SCC_VOTE else a[1:2]):
+            if any(r != "exec" and self.wu.is_mask(ins, r) for r in _sreg_keys(x)):
+                t |= self.taint_of(st, WO._operand_scalar_mask(x))
+        return t
+
     def violate(self, t, why):
         if t:
             self.bad |= t
@@ -220,7 +268,7 @@ class Analysis:
                 self.violate(taint, "branch-scc")
             elif op in ("s_cbranch_vccz", "s_cbranch_vccnz"):
                 self.violate(self.taint_of(st, 1 << BIT_VCC), "branch-vcc")
-                if "vcc" in st.gm and st.nz:
+                if "vcc" in st.gm and (("vcc" in st.gu or ("vcc" in st.gz and st.nz)) if WH.ANALYSIS_FIXES else st.nz):
                     self.votes.add(id(ins))
                 if "vcc" in st.aum:
                     self.own_bit.add(id(ins))
@@ -258,6 +306,7 @@ class Analysis:
                 op in ("s_andn2_b64", "s_andn2_b32") and len(a) > 1 and _is_exec(a[1]))
             self.violate(taint, "exec-from-active-only")
             gated_src = None
+            widened = False
             if op in ("s_and_saveexec_b64", "s_and_b64") and st.nz:
                 others = [x for x in a[1:3] if not _is_exec(x)]
                 if len(others) == 1 and _pair_key(others[0]) in st.gm:
@@ -269,7 +318,7 @@ class Analysis:
                 st.nz = False
                 st.gm.discard("exec")
                 if gated_src is not None:
-                    st.gm.add("exec")
+                    st.gate("exec", True, False)
                     self.gate_defs[id(ins)] = ("exec", ("s_mov_b64", gated_src, None))
             else:
                 full = op == "s_mov_b64" and len(a) > 1 and a[1].get("k") == "imm" and \
@@ -279,7 +328,7 @@ class Analysis:
                 st.au.clear()
                 st.gm.clear()
                 st.aum.clear()
-                self.widen.append((b, k))
+                widened = True
             for x in _bits(may_w):
                 if x != BIT_SCC:
                     st.al.pop(x, None)
@@ -287,6 +336,8 @@ class Analysis:
                 st.al[BIT_SCC] = taint
             else:
                 st.al.pop(BIT_SCC, None)
+            if widened:
+                self.widen.append((b, k, dict(st.al)))
             return
         # ---- scalar ALU / memory ----
         if op.startswith("s_"):
@@ -297,9 +348,13 @@ class Analysis:
                 self.violate(self.taint_of(st, 1 << BIT_M0), "m0")
             if op.startswith(("s_load", "s_buffer_load")) and taint:
                 self.guard.add(id(ins))
+            self.violate(self.wave_read(st, ins, a), "mask-vote")
             self.aum_step(st, ws, ins, op, a, may_w, False)
             dk = _pair_key(a[0]) if a else None
             gate = None
+            zu = (False, False)
+            if WH.ANALYSIS_FIXES and dk is not None and len(a) in (2, 3):
+                zu = self.gate_class(st, op, a[1:])
             if dk is not None and dk != "exec" and not taint and len(a) in (2, 3):
                 g = [self.gate_of(st, x) for x in a[1:]]
                 if op == "s_cselect_b64" and len(a) == 3 and "scc" not in ws.ns and None not in g:
@@ -315,7 +370,7 @@ class Analysis:
                 elif x == BIT_VCC:
                     st.gm.discard("vcc")
             if gate is not None:
-                st.gm.add(dk)
+                st.gate(dk, *zu)
                 self.gate_defs[id(ins)] = (dk, gate)
             for x in _bits(kill):
                 st.al.pop(x, None)
@@ -331,6 +386,7 @@ class Analysis:
                 self.violate(self.taint_of(st, WO._operand_scalar_mask(a[2])), "readlane-index")
             if op.startswith("v_movrel"):
                 self.violate(self.taint_of(st, 1 << BIT_M0), "m0")
+            self.violate(self.wave_read(st, ins, a), "mask-vote")
             mods = ins.get("mods", ())
             cross = op.startswith(NOT_AU_VALU) or raw.endswith(("_dpp", "_sdwa")) or any(
                 m.startswith(("quad_perm", "row_", "wave_", "dpp8", "dst_sel", "op_sel")) for m in mods)
@@ -347,6 +403,8 @@ class Analysis:
                             ok = False
                 elif kx not in ("imm", "fimm", "lit", "literal", "const"):
                     ok = False
+            if WH.ANALYSIS_FIXES and ok and a and a[0].get("k") == "vgpr" and WH._preserves_dst(ins, op, mods):
+                ok = all(self.vgpr_au(st, ws, r) for r in range(a[0]["r"], a[0]["r"] + a[0].get("n", 1)))
             self.aum_step(st, ws, ins, op, a, may_w, False)
             cmp_gate = None
             if op.startswith("v_cmp_") and not op.startswith("v_cmp_class") and not cross and not taint:
@@ -368,7 +426,7 @@ class Analysis:
                     st.gm.discard(x)
                     st.gm.discard(x - 1)
             if cmp_gate is not None and cmp_gate != "exec":
-                st.gm.add(cmp_gate)
+                st.gate(cmp_gate, True, False)
                 self.gate_defs[id(ins)] = (cmp_gate, ("cmp", None, None))
             return
         # ---- vector memory, LDS, exports ----
@@ -455,33 +513,36 @@ class Analysis:
         if not self.widen:
             return
         live_in = _liveness(self.blocks, self.succ)
-        for b, k in self.widen:
+        need = collections.defaultdict(set)
+        for b, k, al in self.widen:
+            if al:
+                need[b].add(k)
+        after = {}
+        for b, ks in need.items():
             blk = self.blocks[b]
             live = 0
             for s in self.succ[b]:
                 live |= live_in[s]
-            for ins in reversed(blk[k + 1:]):
-                rd, _, mk = _rw(ins)
+            for k in range(len(blk) - 1, min(ks) - 1, -1):
+                if k in ks:
+                    after[b, k] = live
+                rd, _, mk = _rw(blk[k])
                 live = rd | (live & ~mk)
-            st = self.entry[b].copy()
-            # taint just after instruction k: replay the block prefix (state only, no outputs kept)
-            saved = (self.rfl, self.guard, self.votes, self.gate_defs, self.viol, self.bad, self.widen)
-            self.rfl, self.guard, self.votes, self.gate_defs = set(), set(), set(), {}
-            self.viol, self.bad, self.widen = collections.Counter(), set(), []
-            ws = self.wentry[b].copy()
-            for ins in blk[:k + 1]:
-                self.step(st, ws, ins, b, 0)
-                self.wu.step(ws, ins)
-            self.rfl, self.guard, self.votes, self.gate_defs, self.viol, self.bad, self.widen = saved
-            t = self.taint_of(st, live)
+        for b, k, al in self.widen:
+            if not al:
+                continue
+            t = frozenset()
+            for x in _bits(after[b, k]):
+                t |= al.get(x, t)
             self.violate(t, "live-at-exec-widen")
 
 
 def analyse(blocks, succ, raw_edges, lane_masks):
     cands = None
     refused = collections.Counter()
+    pre = masks_after(blocks, succ, lane_masks)
     for _ in range(64):
-        an = Analysis(blocks, succ, raw_edges, lane_masks, cands)
+        an = Analysis(blocks, succ, raw_edges, lane_masks, cands, pre)
         an.run()
         if not an.bad:
             break
@@ -556,6 +617,7 @@ def fallthrough_heads(blocks, succ, raw_edges, lane_masks, mask_writes):
     info, terms = [None] * n, [None] * n
     for u, blk in enumerate(blocks):
         bad, may_w, exec_writes, sgpr_ops, taint_load = None, 0, [], [], False
+        vcc_ops = []
         tainted = 0
         for ins in blk:
             m = WO._get_op_meta(ins["op"])
@@ -583,6 +645,10 @@ def fallthrough_heads(blocks, succ, raw_edges, lane_masks, mask_writes):
             s_bits = mw & WO._ALL_SGPRS
             if s_bits:
                 sgpr_ops.append((s_bits, op, a))
+            if mw >> BIT_VCC & 1:
+                whole = (bool(a) and a[0].get("k") == "special" and a[0].get("t") == "vcc") or (
+                    op.startswith("v_cmp") and len(a) == 2)
+                vcc_ops.append((op if whole else "?", a))
             if (m[8] & WO._FLAG_WRITES_EXEC_OP) or (bool(a) and a[0].get("k") == "special"
                                                      and a[0].get("t", "").startswith("exec")):
                 exec_writes.append((op, a))
@@ -592,7 +658,7 @@ def fallthrough_heads(blocks, succ, raw_edges, lane_masks, mask_writes):
             bad = bad or "end-of-program"
         if taint_load:
             bad = bad or "scalar-load-from-vector-value"
-        info[u] = (bad, None, may_w, exec_writes, sgpr_ops)
+        info[u] = (bad, None, may_w, exec_writes, sgpr_ops, vcc_ops)
     heads, why = set(), collections.Counter()
     for b in range(n):
         if terms[b] != "s_cbranch_execz" or len(raw_edges[b]) < 2:
@@ -618,13 +684,15 @@ def fallthrough_heads(blocks, succ, raw_edges, lane_masks, mask_writes):
             why["live-at-skip:" + ("vcc" if hit >> 128 & 1 else "") + ("scc" if hit >> 129 & 1 else "") +
                 ("m0" if hit >> 130 & 1 else "") + ("s" if hit & WO._ALL_SGPRS else "")] += 1
             continue
-        if not WO._exec_writes_stay_inactive(region, info, live_in[run]):
+        if not WO._exec_writes_stay_inactive(region, info, live_in[run], CMP_EMPTY):
             why["exec-may-widen"] += 1
             continue
         # A loop of R must leave when no lane is on: its conditional branches may only be execnz / vccnz (both fall
         # through with EXEC = 0); a vccz / execz / SCC test could wait for a lane forever.
-        if WO._region_has_cycle(region, succ) and any(
-                terms[u] in ("s_cbranch_vccz", "s_cbranch_execz", "s_cbranch_scc0", "s_cbranch_scc1") for u in region):
+        if WO._region_has_cycle(region, succ) and (any(
+                terms[u] in ("s_cbranch_vccz", "s_cbranch_execz", "s_cbranch_scc0", "s_cbranch_scc1") for u in region)
+                or (WH.ANALYSIS_FIXES and any(terms[u] == "s_cbranch_vccnz" for u in region)
+                    and "vcc" not in WO._zero_masks(region, info, live_in[run], True))):
             why["loop-may-wait-for-a-lane"] += 1
             continue
         heads.add(b)
@@ -635,6 +703,7 @@ def fallthrough_heads(blocks, succ, raw_edges, lane_masks, mask_writes):
 # branch_condition -> gate_cond) ----
 
 WAVE_ROUNDS = False
+CMP_EMPTY = False
 HALF_SHUFFLE = False
 IN_HALF_OPS = ("ds_swizzle_b32", "ds_bpermute_b32", "v_permlane16_b32", "v_permlanex16_b32")
 
@@ -643,6 +712,10 @@ def add_arguments(ap):
     ap.add_argument("--wave-rounds", action="store_true",
                     help="translator-fork (tools/wround_halves.py): under --wave64-emulate, read-alone "
                          "v_readfirstlane and gated uniform-branch votes run without an exchange round")
+    ap.add_argument("--cmp-empty", action="store_true",
+                    help="translator-fork (tools/wround_halves.py): with --wave-rounds, the execz fall-through rule "
+                         "takes v_cmp results and VCC built from them as empty while no lane is on, so a region that "
+                         "restores EXEC from such a mask runs without the vote")
     ap.add_argument("--half-shuffle", action="store_true",
                     help="translator-fork (tools/wround_halves.py): under --wave64-emulate, DPP, ds_swizzle, "
                          "ds_bpermute and v_permlane(x)16, which never cross a 32-lane half, are SIMD-group shuffles "
@@ -658,8 +731,9 @@ def add_arguments(ap):
 
 
 def configure(a):
-    global WAVE_ROUNDS, HEAP_TINDEX, HALF_SHUFFLE, SPILL_LANES
+    global WAVE_ROUNDS, HEAP_TINDEX, HALF_SHUFFLE, SPILL_LANES, CMP_EMPTY
     WAVE_ROUNDS = bool(getattr(a, "wave_rounds", False))
+    CMP_EMPTY = bool(getattr(a, "cmp_empty", False))
     WO.E64_MASK_EXACT = WAVE_ROUNDS
     HALF_SHUFFLE = bool(getattr(a, "half_shuffle", False))
     HEAP_TINDEX = bool(getattr(a, "heap_tindex", False))
@@ -670,6 +744,40 @@ SPILL_LANES = False
 
 
 MOVREL_OPS = ("v_movrels_b32", "v_movreld_b32", "v_movrelsd_b32", "v_movrelsd_2_b32", "v_swaprel_b32")
+
+
+def _read_unwritten(blocks, succ, uses):
+    slot_of = {}
+    for s, insns in uses.items():
+        for ins in insns:
+            slot_of[id(ins)] = s
+    steps = []
+    for blk in blocks:
+        steps.append([(slot_of[id(i)], base_op(i["op"]) == "v_writelane_b32") for i in blk if id(i) in slot_of])
+    entry = [None] * len(blocks)
+    if blocks:
+        entry[0] = frozenset()
+    work = [0] if blocks else []
+    while work:
+        b = work.pop()
+        have = set(entry[b])
+        have.update(s for s, wr in steps[b] if wr)
+        for x in succ[b]:
+            new = frozenset(have) if entry[x] is None else entry[x] & have
+            if new != entry[x]:
+                entry[x] = new
+                work.append(x)
+    unset = set()
+    for b, st in enumerate(steps):
+        if entry[b] is None:
+            continue
+        have = set(entry[b])
+        for s, wr in st:
+            if wr:
+                have.add(s)
+            elif s not in have:
+                unset.add(s)
+    return unset
 
 
 def park_spills(g, blocks, succ):
@@ -707,9 +815,10 @@ def park_spills(g, blocks, succ):
                 for r in WH._regs(x):
                     if isinstance(r, tuple) and r[0] == "v":
                         bad.add(r[1])
+    unset = _read_unwritten(blocks, succ, uses) if WH.ANALYSIS_FIXES else ()
     ids = set()
     for s, insns in uses.items():
-        if s in mask_slots or s[0] in bad or (movrel_min is not None and s[0] >= movrel_min):
+        if s in mask_slots or s[0] in bad or (movrel_min is not None and s[0] >= movrel_min) or s in unset:
             continue
         if s not in g.parked:
             g.parked[s] = g.SGPRS + len(g.parked)

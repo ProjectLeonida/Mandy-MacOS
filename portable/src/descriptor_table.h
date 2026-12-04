@@ -6,8 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -117,6 +120,10 @@ public:
         while (cap < initial_capacity) cap <<= 1;
         mask_ = cap - 1;
         entries_.resize(cap);
+        const char* seqlock = std::getenv("GTA6RT_GDK_DESCRIPTOR_SEQLOCK");
+        seqlock_ = seqlock && (std::strcmp(seqlock, "1") == 0 || std::strcmp(seqlock, "on") == 0 ||
+                               std::strcmp(seqlock, "true") == 0);
+        if (seqlock_) publish_view();
     }
 
     // The kind this table places and finds keys with (immutable after construction).
@@ -133,6 +140,12 @@ public:
     // Report the change under the same lock so the GPU caller can synchronize writes to live slots.
     InsertResult insert_or_update(const std::uint32_t key[8], std::uint32_t index) {
         std::lock_guard lock(mutex_);
+        if (seqlock_) {
+            std::uint32_t found = 0;
+            if (const int slot = find_locked(key, &found); slot >= 0 && found == index) return InsertResult::unchanged;
+            WriteSection write(*this);
+            return insert_locked(key, index);
+        }
         return insert_locked(key, index);
     }
 
@@ -142,6 +155,10 @@ public:
 
     // Queries the index associated with key. Returns 0 if not found.
     std::uint32_t lookup(const std::uint32_t key[8]) const {
+        if (seqlock_) {
+            std::uint32_t index = 0;
+            if (read_optimistic(key, &index)) return index;
+        }
         std::lock_guard lock(mutex_);
         const std::uint32_t h = hash_descriptor_key(key, hash_kind_);
         for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
@@ -159,6 +176,11 @@ public:
     }
 
     bool contains(const std::uint32_t key[8]) const {
+        if (seqlock_) {
+            std::uint32_t index = 0;
+            bool found = false;
+            if (read_optimistic(key, &index, &found)) return found;
+        }
         std::lock_guard lock(mutex_);
         const std::uint32_t h = hash_descriptor_key(key, hash_kind_);
         for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
@@ -182,6 +204,11 @@ public:
     // copy of the table take an erase while shaders still probe it (BindlessSet::flush_replaces_table).
     bool erase(const std::uint32_t key[8]) {
         std::lock_guard lock(mutex_);
+        if (seqlock_) {
+            if (find_locked(key, nullptr) < 0) return false;
+            WriteSection write(*this);
+            return erase_locked(key);
+        }
         return erase_locked(key);
     }
 
@@ -191,10 +218,13 @@ public:
 
     void clear() {
         std::lock_guard lock(mutex_);
+        WriteSection write(*this);
         std::fill(entries_.begin(), entries_.end(), DescriptorEntry{});
         occupied_count_ = 0;
         all_changed_ = true;
         changed_slots_.clear();
+        if (seqlock_)
+            for (std::uint32_t slot = 0; slot <= mask_; ++slot) mirror(slot);
     }
 
     std::size_t size() const {
@@ -336,6 +366,94 @@ public:
 
 private:
     void mark(std::uint32_t slot) { changed_slots_.push_back(slot); }
+
+    struct View {
+        View(const std::vector<DescriptorEntry>& from, std::uint32_t m) : entries(from), mask(m) {}
+        std::vector<DescriptorEntry> entries;
+        const std::uint32_t mask;
+    };
+
+    struct WriteSection {
+        explicit WriteSection(DescriptorTable& t) : table(t), first(t.changed_slots_.size()) {
+            if (table.seqlock_) {
+                table.seq_.fetch_add(1, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_release);
+            }
+        }
+        ~WriteSection() {
+            if (table.seqlock_) {
+                table.sync_view(first);
+                table.seq_.fetch_add(1, std::memory_order_release);
+            }
+        }
+        DescriptorTable& table;
+        const std::size_t first;
+    };
+
+    void publish_view() {
+        views_.push_back(std::make_unique<View>(entries_, mask_));
+        view_.store(views_.back().get(), std::memory_order_release);
+    }
+
+    void sync_view(std::size_t first) {
+        if (view_.load(std::memory_order_relaxed)->mask != mask_) {
+            publish_view();
+            return;
+        }
+        for (std::size_t i = first; i < changed_slots_.size(); ++i) mirror(changed_slots_[i]);
+    }
+
+    void mirror(std::uint32_t slot) {
+        const DescriptorEntry& from = entries_[slot];
+        DescriptorEntry& to = view_.load(std::memory_order_relaxed)->entries[slot];
+        for (int w = 0; w < 8; ++w) __atomic_store_n(&to.key[w], from.key[w], __ATOMIC_RELAXED);
+        __atomic_store_n(&to.index, from.index, __ATOMIC_RELAXED);
+        __atomic_store_n(&to.pad, from.pad, __ATOMIC_RELAXED);
+    }
+
+    static std::uint32_t load_relaxed(const std::uint32_t& word) { return __atomic_load_n(&word, __ATOMIC_RELAXED); }
+
+    bool read_optimistic(const std::uint32_t key[8], std::uint32_t* index, bool* found = nullptr) const {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const std::uint64_t begin = seq_.load(std::memory_order_acquire);
+            if (begin & 1) continue;
+            const View* view = view_.load(std::memory_order_acquire);
+            const DescriptorEntry* entries = view->entries.data();
+            const std::uint32_t mask = view->mask;
+            const std::uint32_t h = hash_descriptor_key(key, hash_kind_);
+            std::uint32_t result = 0;
+            bool hit = false;
+            for (std::uint32_t k = 0; k < kDescriptorProbes && !hit; ++k) {
+                const DescriptorEntry& entry = entries[(h + k) & mask];
+                if (load_relaxed(entry.pad) != kSlotOccupiedMarker) continue;
+                bool same = true;
+                for (int w = 0; w < 8 && same; ++w) same = load_relaxed(entry.key[w]) == key[w];
+                if (same) {
+                    result = load_relaxed(entry.index);
+                    hit = true;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq_.load(std::memory_order_relaxed) != begin) continue;
+            *index = result;
+            if (found) *found = hit;
+            return true;
+        }
+        return false;
+    }
+
+    int find_locked(const std::uint32_t key[8], std::uint32_t* index) const {
+        const std::uint32_t h = hash_descriptor_key(key, hash_kind_);
+        for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
+            const std::uint32_t slot = (h + k) & mask_;
+            const auto& entry = entries_[slot];
+            if (entry.pad == kSlotOccupiedMarker && std::memcmp(entry.key, key, sizeof(entry.key)) == 0) {
+                if (index) *index = entry.index;
+                return static_cast<int>(slot);
+            }
+        }
+        return -1;
+    }
 
     // All eight slots for the incoming key are occupied. Try moving one resident
     // to the first empty slot beyond that window, within its own eight probes.
@@ -484,6 +602,10 @@ private:
     std::size_t occupied_count_ = 0;
     bool all_changed_ = false;                  // clear() or a grow: the mask and every slot changed
     std::vector<std::uint32_t> changed_slots_;  // slots inserted, replaced or moved since take_changes()
+    bool seqlock_ = false;
+    std::atomic<std::uint64_t> seq_{0};
+    std::atomic<View*> view_{nullptr};
+    std::vector<std::unique_ptr<View>> views_;
 };
 
 } // namespace leonida

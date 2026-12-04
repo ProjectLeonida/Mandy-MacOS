@@ -8,6 +8,7 @@
 #include "command_list.h"
 #include "indirect_draw_stats.h"
 #include "local_diagnostics.h"
+#include "metal_va_index.h"
 #include "pipeline_workers.h"
 #include "queue_holds.h"
 #include "resource_tiling.h"
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <map>
@@ -37,6 +39,14 @@
 namespace leonida {
 
 namespace gpu = gta6rt::gpu;
+
+inline bool metal_fixes_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_FIXES");
+        return v && *v == '1';
+    }();
+    return on;
+}
 
 enum class ReplayResult {
     success,
@@ -156,6 +166,8 @@ public:
     void remove_pipeline(std::uintptr_t id);
     bool compute_pipeline(std::uintptr_t id, MetalComputePipeline& out) const;
     bool graphics_pipeline(std::uintptr_t id, MetalGraphicsPipeline& out) const;
+    std::uint64_t pipeline_generation() const { return pipeline_gen_.load(std::memory_order_acquire); }
+    std::uint64_t va_generation() const { return va_gen_.load(std::memory_order_acquire); }
 
     void add_query_heap(QueryHeapId id, const QueryHeapEntry& entry);
     void remove_query_heap(QueryHeapId id);
@@ -169,12 +181,14 @@ public:
         heap_base_ = heap_base;
         arena_va_ = arena_va;
         arena_size_ = arena_size;
+        va_gen_.fetch_add(1, std::memory_order_acq_rel);
     }
     std::uint64_t heap_base() const { return heap_base_; }
     // The arena's one buffer: a console VA below arena_size that no resource covers is that offset in it.
     void set_arena(gpu::Buffer* buffer, std::uint64_t size) {
         arena_buffer_ = buffer;
         arena_size_ = size;
+        va_gen_.fetch_add(1, std::memory_order_acq_rel);
     }
     gpu::Buffer* arena_buffer() const { return arena_buffer_; }
     std::uint64_t arena_va() const { return arena_va_; }
@@ -327,8 +341,9 @@ private:
     QueueHolds<gpu::Fence*> holds_;
     mutable std::shared_mutex resource_mutex_;
     std::unordered_map<ResourceId, MetalBinding> resources_;
-    std::multimap<std::uint64_t, VaRange> vas_;
-    std::uint64_t max_range_ = 0;
+    VaIndex<VaRange> vas_;
+    std::atomic<std::uint64_t> va_gen_{0};
+    std::atomic<std::uint64_t> pipeline_gen_{0};
     mutable std::shared_mutex pipeline_mutex_;
     std::unordered_map<std::uintptr_t, MetalComputePipeline> compute_;
     std::unordered_map<std::uintptr_t, MetalGraphicsPipeline> graphics_;
@@ -569,6 +584,7 @@ private:
         ResourceId gset = 0;
     };
     std::unique_ptr<gpu::Buffer> check_args_;
+    std::vector<std::unique_ptr<gpu::Buffer>> check_args_retired_;
     std::vector<ArgNote> check_arg_notes_;
     void check_args_report(ResourceId gbuffer);
 };
