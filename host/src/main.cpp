@@ -46,6 +46,13 @@
 #define GTA6RT_SOURCE_ROOT "."
 #endif
 
+// The checkout the default exe, package, drivers and shader corpus are found from: GTA6RT_SOURCE_ROOT in the
+// environment (as the d3d12 layers read it), else the one this binary was built from.
+static std::string source_root() {
+    const char* r = getenv("GTA6RT_SOURCE_ROOT");
+    return r && *r ? r : GTA6RT_SOURCE_ROOT;
+}
+
 extern "C" GTA6RT_GUEST_ABI void* GetProcessHeap(void);
 
 namespace host {
@@ -199,7 +206,7 @@ std::string find_package_dir(const std::string& xbox) {
 }
 
 bool parse_args(int argc, char** argv) {
-    const std::string root = GTA6RT_SOURCE_ROOT;
+    const std::string root = source_root();
     g_args.exe = root + "/../exe/game_scarlett_master.exe";
     g_args.package = find_package_dir(root + "/../xbox");
     g_args.run_dir = root + "/run";
@@ -364,7 +371,7 @@ std::string absolute(const std::string& p) {
 // x86_64 builds of the two Apple Vulkan drivers (spike/s1-vulkan-x86). MoltenVK is the default since S1 suspended
 // KosmicKrisp as primary (NOTES.md, S1 result).
 std::string x86_driver(const std::string& name) {
-    const std::string d = std::string(GTA6RT_SOURCE_ROOT) + "/../spike/s1-vulkan-x86/drivers/";
+    const std::string d = source_root() + "/../spike/s1-vulkan-x86/drivers/";
     if (name == "moltenvk") return absolute(d + "moltenvk-1.4.2/libMoltenVK.x86_64.dylib");
     if (name == "kosmickrisp") return absolute(d + "kosmickrisp-26.3.1-x86_64/lib/libvulkan_kosmickrisp.dylib");
     return {};
@@ -384,7 +391,7 @@ void configure_vulkan(const std::string& run_dir) {
     }
     const char* d = getenv("GTA6RT_VK_DRIVER");
     logf("vulkan driver: %s", d ? d : "(default search)");
-    const std::string corpus = std::string(GTA6RT_SOURCE_ROOT) + "/build/shaders_vk/apple/spirv";
+    const std::string corpus = source_root() + "/build/shaders_vk/apple/spirv";
     if (!getenv("LEONIDA_SHADERS") && access((corpus + "/native_hashes.txt").c_str(), R_OK) == 0)
         setenv("LEONIDA_SHADERS", absolute(corpus).c_str(), 1);
     logf("shaders: %s", getenv("LEONIDA_SHADERS") ? getenv("LEONIDA_SHADERS") : "(none: every PSO with a shader fails)");
