@@ -1187,6 +1187,14 @@ SceneProbe::SceneProbe(MetalContext& context, bool check_only)
         albedo_dir_ = a;
         ::mkdir(albedo_dir_.c_str(), 0755);
     }
+    for (const char* p = std::getenv("GTA6RT_METAL_SCENE_PIXELS"); p && *p && pixels_.size() < 4;) {
+        unsigned x = 0, y = 0;
+        if (std::sscanf(p, "%u,%u", &x, &y) == 2 && x < width_ && y < height_) pixels_.push_back({x, y});
+        p = std::strchr(p, ';');
+        if (p) ++p;
+    }
+    if (const char* c = std::getenv("GTA6RT_METAL_GBUFFER_CHECK_DUMP"); c && *c == '1') check_dump_ = true;
+    if (const char* c = std::getenv("GTA6RT_METAL_SCENE_PIXELS_DRAWS"); c && *c == '1') pixel_draws_ = true;
     std::fprintf(stderr,
                  "[rt] d3d12-metal scene probe: render size %ux%u, present %s, %s%s (frame %llu, then every %llu, %llu "
                  "times)\n",
@@ -1277,6 +1285,22 @@ bool SceneProbe::draw(const Target* rts, std::uint32_t count, const Target& dept
             cur_.depth = depth;
             cur_.first = name;
             ++draw_passes_;
+            if ((!pixels_.empty() || check_dump_) && cur_.count >= 4 && cur_.rts[0].format == 29 &&
+                render_size(cur_.rts[0])) {
+                pixel_gbuffer_ = cur_.rts;
+                pixel_gbuffer_count_ = cur_.count;
+            }
+        }
+        bool pipeline_change = false;
+        if (pixel_draws_ && same && cur_.last != name && pixel_frame_ != ~std::uint64_t(0))
+            for (std::uint32_t i = 0; i < cur_.count && !pipeline_change; ++i)
+                for (const Target& t : pixel_targets_) pipeline_change |= t.id == cur_.rts[i].id;
+        if (!pixels_.empty() && logging_ && !pixel_done_ && (!same || pixel_after_dispatch_ || pipeline_change)) {
+            std::string label = (same ? "draws in pass " : "draw pass ") + std::to_string(draw_passes_) + " [";
+            for (std::uint32_t i = 0; i < cur_.count; ++i) label += (i ? " " : "") + target_text(cur_.rts[i]);
+            pixel_snapshot(out, resolve, label + "] " + short_name(name));
+            pixel_after_dispatch_ = false;
+            copied = true;
         }
         cur_.last = name;
         ++cur_.calls;
@@ -1404,6 +1428,11 @@ bool SceneProbe::dispatch(const char* pipeline, bool recorded, gpu::CommandList&
     }
     std::lock_guard lock(mutex_);
     const std::string name = pipeline ? pipeline : "";
+    bool pixel_copied = false;
+    if (!pixels_.empty() && logging_ && !pixel_done_) {
+        pixel_snapshot(out, resolve, "dispatch " + short_name(name) + (recorded ? "" : " (skipped)"));
+        pixel_after_dispatch_ = pixel_copied = true;
+    }
     if (logging_ && passes_.size() < max_passes_) {
         if (passes_.empty() || !passes_.back().dispatch || passes_.back().first != name) {
             Pass p;
@@ -1417,7 +1446,7 @@ bool SceneProbe::dispatch(const char* pipeline, bool recorded, gpu::CommandList&
     }
     const bool upscaler = name.compare(0, 5, "fspx/") == 0 || name.find("GTA6RT_METAL_REFUSE_CS") != std::string::npos ||
                           name.compare(0, 14, "gta6rt-upscale") == 0;
-    if (!upscaler || latched_) return false;
+    if (!upscaler || latched_) return pixel_copied;
     latched_ = true;
     if (++upscaled_frames_ == 1) first_latch_ = std::chrono::steady_clock::now();
     if (hdr_.id) stage_target_ = hdr_;
@@ -1485,16 +1514,18 @@ bool SceneProbe::dispatch(const char* pipeline, bool recorded, gpu::CommandList&
                      short_name(gbuffer_by_).c_str(), gbuffer_depth_.id ? target_text(gbuffer_depth_).c_str() : "none");
         if (!dump_dir_.empty()) {
             if (colour) copied |= queue_readback(out, colour, hdr_, "colour", false);
-            for (std::uint32_t i = 0; i < gbuffer_count_; ++i)
-                if (gpu::Texture* t = gbuffer_[i].id ? resolve(gbuffer_[i].id) : nullptr)
-                    copied |= queue_readback(out, t, gbuffer_[i], "gbuffer" + std::to_string(i), false);
+            const bool main_set = check_dump_ && pixel_gbuffer_count_;
+            const Target* set = main_set ? pixel_gbuffer_.data() : gbuffer_;
+            for (std::uint32_t i = 0; i < (main_set ? pixel_gbuffer_count_ : gbuffer_count_); ++i)
+                if (gpu::Texture* t = set[i].id ? resolve(set[i].id) : nullptr)
+                    copied |= queue_readback(out, t, set[i], "gbuffer" + std::to_string(i), false);
             if (gpu::Texture* t = gbuffer_depth_.id ? resolve(gbuffer_depth_.id) : nullptr)
                 copied |= queue_readback(out, t, gbuffer_depth_, "depth", false);
             if (gpu::Texture* t = exposure_target_.id ? resolve(exposure_target_.id) : nullptr)
                 copied |= queue_readback(out, t, exposure_target_, "exposure1x1", false);
         }
     }
-    return copied;
+    return copied || pixel_copied;
 }
 
 void SceneProbe::write_readback(Readback& r) {
@@ -1720,6 +1751,125 @@ void SceneProbe::albedo_report() {
                  geometry ? 100.0 * double(black) / double(geometry) : 0.0);
 }
 
+namespace {
+constexpr std::size_t kPixelEvents = 16384, kPixelSlot = 16;
+}
+
+void SceneProbe::pixel_snapshot(gpu::CommandList& out, const Resolve& resolve, const std::string& next) {
+    if (pixel_frame_ == ~std::uint64_t(0)) {
+        pixel_events_.clear();
+        pixel_targets_.clear();
+        if (stage_target_.id) pixel_targets_.push_back(stage_target_);
+        for (std::uint32_t i = 0; i < pixel_gbuffer_count_; ++i)
+            if (pixel_gbuffer_[i].id) pixel_targets_.push_back(pixel_gbuffer_[i]);
+        if (pixel_targets_.empty()) return;
+        const std::uint64_t bytes = kPixelEvents * pixel_targets_.size() * pixels_.size() * kPixelSlot;
+        if (!pixel_buf_ || pixel_buf_->size() < bytes) {
+            gpu::BufferDesc d;
+            d.size = bytes;
+            d.memory = gpu::MemoryKind::shared;
+            d.usage = gpu::usage::copy;
+            d.label = "scene pixel trace";
+            pixel_buf_ = context_.gpu().create_buffer(d);
+            if (!pixel_buf_ || !pixel_buf_->cpu_pointer()) {
+                pixel_buf_.reset();
+                pixel_done_ = true;
+                return;
+            }
+        }
+        std::memset(pixel_buf_->cpu_pointer(), 0xff, std::size_t(bytes));
+        pixel_frame_ = frame_;
+    }
+    if (pixel_events_.size() >= kPixelEvents) return;
+    const std::size_t e = pixel_events_.size();
+    pixel_last_frame_ = frame_;
+    pixel_events_.push_back("#" + std::to_string(e) + " f" + std::to_string(frame_) + " " + next +
+                            (latched_ ? " (after the latch)" : ""));
+    gpu::Barrier fence;
+    fence.type = gpu::BarrierType::uav;
+    out.barrier({&fence, 1});
+    for (std::size_t t = 0; t < pixel_targets_.size(); ++t) {
+        const Target& tg = pixel_targets_[t];
+        gpu::Texture* texture = resolve(tg.id);
+        gpu::FormatInfo info;
+        if (!texture || !context_.gpu().describe_format(tg.format, info) || info.block_dim != 1 || !info.block_bytes ||
+            info.block_bytes > kPixelSlot)
+            continue;
+        for (std::size_t p = 0; p < pixels_.size(); ++p) {
+            gpu::BufferTextureCopy k;
+            k.buffer = pixel_buf_.get();
+            k.offset = ((e * pixel_targets_.size() + t) * pixels_.size() + p) * kPixelSlot;
+            k.row_pitch = info.block_bytes;
+            k.texture = texture;
+            k.mip = tg.mip;
+            k.layer = tg.layer;
+            k.x = pixels_[p][0] >> tg.mip;
+            k.y = pixels_[p][1] >> tg.mip;
+            k.width = k.height = 1;
+            out.copy_texture_to_buffer(k);
+        }
+    }
+    out.barrier({&fence, 1});
+}
+
+void SceneProbe::pixel_report() {
+    const auto* base = static_cast<const std::uint8_t*>(pixel_buf_->cpu_pointer());
+    const std::size_t nt = pixel_targets_.size(), np = pixels_.size(), ne = pixel_events_.size();
+    std::string targets;
+    for (std::size_t t = 0; t < nt; ++t)
+        targets += (t ? ", " : "") + std::string(t == 0 && pixel_targets_[0].id == stage_target_.id ? "colour " : "g") +
+                   std::to_string(t) + " " + target_text(pixel_targets_[t]);
+    std::fprintf(stderr, "[rt] d3d12-metal scene pixels: %zu events (dispatches and draw passes) in frame %llu; targets %s\n",
+                 ne, static_cast<unsigned long long>(pixel_frame_), targets.c_str());
+    const auto slot = [&](std::size_t e, std::size_t t, std::size_t p) {
+        return base + ((e * nt + t) * np + p) * kPixelSlot;
+    };
+    const auto copied = [](const std::uint8_t* s) {
+        for (std::size_t i = 0; i < kPixelSlot; ++i)
+            if (s[i] != 0xff) return true;
+        return false;
+    };
+    const auto text = [&](std::size_t t, const std::uint8_t* s) {
+        float v[4] = {0, 0, 0, 0};
+        const int c = decode_texel(pixel_targets_[t].format, s, v);
+        std::string out = "(";
+        char b[32];
+        for (int i = 0; i < c; ++i) {
+            std::snprintf(b, sizeof b, "%s%.4g", i ? ", " : "", v[i]);
+            out += b;
+        }
+        if (!c) {
+            std::snprintf(b, sizeof b, "0x%02x%02x%02x%02x", s[3], s[2], s[1], s[0]);
+            out += b;
+        }
+        return out + ")";
+    };
+    std::size_t lines = 0;
+    for (std::size_t p = 0; p < np; ++p)
+        for (std::size_t t = 0; t < nt; ++t) {
+            const std::uint8_t* last = nullptr;
+            std::size_t changes = 0, last_e = 0;
+            for (std::size_t e = 0; e < ne; ++e) {
+                const std::uint8_t* s = slot(e, t, p);
+                if (!copied(s)) continue;
+                if (!last) {
+                    std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u t%zu: %s before %s\n", pixels_[p][0],
+                                 pixels_[p][1], t, text(t, s).c_str(), pixel_events_[e].c_str());
+                } else if (std::memcmp(last, s, kPixelSlot) && lines < 4000) {
+                    ++lines, ++changes;
+                    std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u t%zu: %s -> %s by %s\n", pixels_[p][0],
+                                 pixels_[p][1], t, text(t, last).c_str(), text(t, s).c_str(),
+                                 (pixel_events_[last_e] + (e - 1 > last_e ? " .. " + pixel_events_[e - 1] : "")).c_str());
+                }
+                last = s;
+                last_e = e;
+            }
+            if (last)
+                std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u t%zu: %zu changes, last %s\n", pixels_[p][0],
+                             pixels_[p][1], t, changes, text(t, last).c_str());
+        }
+}
+
 void SceneProbe::finish_readbacks(bool all) {
     for (auto it = readbacks_.begin(); it != readbacks_.end();) {
         if (!all && frame_ < it->frame + 2) {
@@ -1908,6 +2058,18 @@ void SceneProbe::check_report() {
                  static_cast<unsigned long long>(best->biggest), check_sets_.size(),
                  static_cast<unsigned long long>(check_passes_), text.c_str(), material5,
                  best->calls < 500 ? "NO MAIN PASS" : rt0 < min_pct ? "BROKEN" : "ok");
+    if (check_dump_ && !dump_dir_.empty())
+        for (CheckSet& s : check_sets_) {
+            if (&s != best) continue;
+            for (Readback& r : s.reads) {
+                char file[64];
+                std::snprintf(file, sizeof file, "/check_%05llu_%s.png", static_cast<unsigned long long>(check_upscaled_),
+                              r.name.c_str());
+                r.path = dump_dir_ + file;
+                r.name = "check_" + r.name;
+                write_readback(r);
+            }
+        }
     check_sets_.clear();
 }
 
@@ -1924,6 +2086,7 @@ void SceneProbe::end_frame() {
         check_armed_.store(false, std::memory_order_release);
         check_started_ = true;
         check_frame_ = frame_;
+        if (check_dump_ && !dumps_done_) dump_first_ = upscaled_frames_ + 1;
     } else if (check_started_ && !check_done_ && frame_ >= check_frame_ + 3) {
         check_done_ = true;
         check_report();
@@ -1954,6 +2117,10 @@ void SceneProbe::end_frame() {
     if (albedo_frame_ != ~std::uint64_t(0) && frame_ >= albedo_frame_ + 3) {
         if (albedo_passes_) albedo_report();
         albedo_frame_ = ~std::uint64_t(0);
+    }
+    if (!pixel_done_ && pixel_frame_ != ~std::uint64_t(0) && !logging_ && frame_ >= pixel_last_frame_ + 3) {
+        pixel_report();
+        pixel_done_ = true;
     }
     const std::uint64_t due = dump_first_ + dumps_done_ * dump_every_;
     logging_ = (!dump_dir_.empty() || log_only_) && dumps_done_ < dump_count_ && upscaled_frames_ + 1 >= due;

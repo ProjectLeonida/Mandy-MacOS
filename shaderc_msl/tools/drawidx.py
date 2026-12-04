@@ -218,10 +218,12 @@ def draw_words(meta_di, ud, read32, table, code_base=0, log=None):
     return out
 
 
-def row_msl(spv_path, name, stage, store_row, msl_passes, tmp):
+def row_msl(spv_path, name, stage, store_row, msl_passes, tmp, variants=None, sig_path=None, post=None):
     """The MSL of a non-mesh row rebuilt from spv_path with the store row's recipe (the prepare options its CAS record
     lists) and then the row's MSL passes (mspeed_passes.PASSES), as cspeed_overlay / the psni rows build them.
-    Returns (msl, applied passes, prepare passes)."""
+    variants: {output variant code: None} of a pixel row that carries them; filled with each variant's compile result
+    ("air", "text"), its MSL taken through the same passes and then post(text) (the caller applies its own to the base MSL); sig_path: the corpus SPIR-V (the DXBC
+    output signature sits beside it). Returns (msl, applied passes, prepare passes)."""
     import hashlib
     import os
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "d3d12_metal", "tools"))
@@ -235,7 +237,11 @@ def row_msl(spv_path, name, stage, store_row, msl_passes, tmp):
         raise RuntimeError("no CAS record for the store row")
     opts = RW.opts_of(meta)
     opts.pop("declared_output_variants", None)
-    if opts.get("output_variants"):
+    if variants:
+        import out_types
+        opts["output_variants"] = sorted(variants)
+        opts["output_signature"] = out_types.dxbc_targets(R.dxbc_of(sig_path or spv_path))
+    elif opts.get("output_variants"):
         raise RuntimeError("output variants are not rebuilt here")
     raw = open(spv_path, "rb").read()
     words = list(struct.unpack("<%dI" % (len(raw) // 4), raw))
@@ -250,17 +256,50 @@ def row_msl(spv_path, name, stage, store_row, msl_passes, tmp):
     text = open(base + ".metal", encoding="utf-8", errors="replace").read()
     fixed, _ = R.msl_fixups(text, rpasses)
     msl = fixed if fixed is not None else text
-    applied = []
-    for p in msl_passes:
-        if p not in MP.PASSES:
-            continue
+
+    def run_passes(msl):
+        applied = []
+        for p in msl_passes:
+            if p not in MP.PASSES:
+                continue
+            try:
+                new, info = MP.PASSES[p](msl)
+            except (ValueError, AttributeError, KeyError, IndexError):
+                continue
+            if new != msl:
+                msl = new
+                applied.append(p)
+        return msl, applied
+
+    msl, applied = run_passes(msl)
+    if variants:
+        orig = R.msl_fixups
+
+        def fixups(t, ps):
+            f, i = orig(t, ps)
+            t = run_passes(f if f is not None else t)[0]
+            return (post(t) if post else t), i
+
+        plan = R.msl_plan(msl)
+        codes = next((p["codes"] for p in rpasses if p["pass"] == "output_variants"), [])
+        for code in set(variants) - set(codes):
+            del variants[code]
+        R.msl_fixups = fixups
         try:
-            new, info = MP.PASSES[p](msl)
-        except (ValueError, AttributeError, KeyError, IndexError):
-            continue
-        if new != msl:
-            msl = new
-            applied.append(p)
+            for code in codes:
+                vr = R.output_variant_air(w, code, base, rpasses, extra, plan)
+                if vr["status"] != "ok":
+                    raise RuntimeError("output variant %s: %s %s" % (code, vr["status"], vr.get("error", "")))
+                vr["text"] = open(base + "_o" + code + ".metal", encoding="utf-8", errors="replace").read()
+                variants[code] = vr
+        finally:
+            R.msl_fixups = orig
+        for code in codes:
+            for ext in (".spv", ".metal"):
+                try:
+                    os.remove(base + "_o" + code + ext)
+                except OSError:
+                    pass
     for ext in (".spv", ".metal"):
         try:
             os.remove(base + ext)

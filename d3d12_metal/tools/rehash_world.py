@@ -228,7 +228,7 @@ def opts_of(r):
     return opts
 
 
-def compile_msl(text, out_lib, tmp):
+def compile_msl(text, out_lib, tmp, airs=()):
     base = os.path.join(tmp, os.path.basename(out_lib)[:-9])
     open(base + ".metal", "w").write(text)
     rc, o, e, dt = R.run([R.tool("metal"), "-std=" + R.RECIPE["std"], *R.RECIPE["metal"], base + ".metal", "-o",
@@ -236,7 +236,7 @@ def compile_msl(text, out_lib, tmp):
     if rc != 0:
         raise RuntimeError("metal failed: " + ("TIMEOUT" if rc is None else (e or b"").decode("utf-8", "replace")[-600:]))
     part = out_lib + ".%d.part" % os.getpid()
-    rc, o, e, dt2 = R.run([R.tool("metallib"), base + ".air", "-o", part], R.RECIPE["metal_timeout"])
+    rc, o, e, dt2 = R.run([R.tool("metallib"), base + ".air", *airs, "-o", part], R.RECIPE["metal_timeout"])
     if rc != 0:
         raise RuntimeError("metallib failed")
     os.replace(part, out_lib)

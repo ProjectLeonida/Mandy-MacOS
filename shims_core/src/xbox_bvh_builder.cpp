@@ -216,12 +216,16 @@ UINT64 rehydrate_scratch(void* self, ID3D12Device5* device, ID3D12GraphicsComman
 // GTA6RT_METAL_RAYTRACING=1 only (the Metal layer bounds rehydrate builds by it): the bytes the title gave a
 // rehydrate destination, (size word + 1) * 64 from the dehydrated header at `header` (the CPU address the title
 // passes and has itself read byte 3 of; the 8 aligned bytes around it are on that page). 0: not asked for.
-UINT64 rehydrate_capacity_of(const UINT64* source_data, UINT i) {
+bool metal_rt_on() {
     static const bool on = [] {
         const char* v = gta6rt_env_get("GTA6RT_METAL_RAYTRACING");
         return v && v[0] == '1' && !v[1];
     }();
-    if (!on) return 0;
+    return on;
+}
+
+UINT64 rehydrate_capacity_of(const UINT64* source_data, UINT i) {
+    if (!metal_rt_on()) return 0;
     const UINT64 header = source_data ? source_data[i] : 0;
     if (!header || (header & 7)) return rt::xbox_bvh::kUnknownCapacity;
     uint32_t words[2];
@@ -269,6 +273,7 @@ void WINAPI builder_build_batched2x(void*, void* list, UINT count, const xdxr::B
                   "postbuild descriptions are the public ones");
     if (count == 0) return;
     if (!descs) return;
+    if (metal_rt_on()) rt::xbox_bvh::census().batched_calls.fetch_add(1, std::memory_order_relaxed);
     ID3D12GraphicsCommandList4* list4 = list4_of(list);
     if (!list4) {
         static std::atomic<bool> s_logged{false};
@@ -304,7 +309,12 @@ void WINAPI builder_build_batched2x(void*, void* list, UINT count, const xdxr::B
             log_once(s_logged, "an element asked for offline statistics (0x10), which the DLL refuses; element skipped");
             continue;
         }
+        if (metal_rt_on()) {
+            rt::xbox_bvh::census().batched_elements.fetch_add(1, std::memory_order_relaxed);
+            rt::xbox_bvh::build_origin() = rt::xbox_bvh::Origin::batched;
+        }
         list4->BuildRaytracingAccelerationStructure(&build, n_kept, n_kept ? kept : nullptr);
+        rt::xbox_bvh::build_origin() = rt::xbox_bvh::Origin::list;
     }
     list4->Release();
 }
@@ -336,6 +346,20 @@ HRESULT WINAPI builder_rehydrate_batched2x(void* self, void* list, UINT count,
         static std::atomic<bool> s_logged{false};
         log_once(s_logged, "RehydrateRaytracingAccelerationStructureBatched2X: the list has no ID3D12GraphicsCommandList4");
         return E_NOINTERFACE;
+    }
+    if (metal_rt_on()) {
+        auto& c = rt::xbox_bvh::census();
+        c.rehydrate_calls.fetch_add(1, std::memory_order_relaxed);
+        c.rehydrate_elements.fetch_add(count, std::memory_order_relaxed);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT64 src = source_data ? source_data[i] : descs[i].SourceAccelerationStructureData;
+            if (has_geometry(descs[i].Inputs))
+                c.rehydrate_geometry.fetch_add(1, std::memory_order_relaxed);
+            else if (src)
+                c.rehydrate_source_only.fetch_add(1, std::memory_order_relaxed);
+            if (descs[i].DestAccelerationStructureData == descs[i].SourceAccelerationStructureData)
+                c.rehydrate_in_place.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     ID3D12Device5* device = builder_device(self);
     // First pass: the descriptions as they are recorded, and for each element that builds without scratch of the
@@ -391,6 +415,7 @@ HRESULT WINAPI builder_rehydrate_batched2x(void* self, void* list, UINT count,
             // Supply a scratch region to prevent d3d12_com.cpp from poisoning the command list.
             if (regions[i] != kNoRegion && scratch) build.ScratchAccelerationStructureData = scratch + regions[i];
             if (!build.ScratchAccelerationStructureData) {
+                if (metal_rt_on()) rt::xbox_bvh::census().rehydrate_skipped.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<bool> s_scratch_logged{false};
                 log_once(s_scratch_logged,
                          "RehydrateRaytracingAccelerationStructureBatched2X: ScratchAccelerationStructureData is 0 "
@@ -398,7 +423,31 @@ HRESULT WINAPI builder_rehydrate_batched2x(void* self, void* list, UINT count,
                 continue;
             }
             rt::xbox_bvh::rehydrate_capacity() = rehydrate_capacity_of(source_data, UINT(i));
+            if (metal_rt_on()) {
+                static std::atomic<int> s_dumped{0};
+                const auto& in = build.Inputs;
+                const void* g0 = in.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS
+                                     ? (in.ppGeometryDescs ? static_cast<const void*>(in.ppGeometryDescs[0]) : nullptr)
+                                     : static_cast<const void*>(in.pGeometryDescs);
+                if (g0 && s_dumped.fetch_add(1) < 6) {
+                    uint32_t w[16] = {};
+                    std::memcpy(w, g0, 56);
+                    std::fprintf(stderr,
+                                 "[rt] XboxBvhBuilder shim: rehydrate element: inputs type %u flags 0x%x descs %u layout "
+                                 "%u; geometry 0 words %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
+                                 "%08x %08x %08x; dest 0x%llx source 0x%llx header 0x%llx\n",
+                                 unsigned(in.Type), unsigned(in.Flags), in.NumDescs, unsigned(in.DescsLayout), w[0],
+                                 w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
+                                 w[15], static_cast<unsigned long long>(build.DestAccelerationStructureData),
+                                 static_cast<unsigned long long>(descs[i].SourceAccelerationStructureData),
+                                 static_cast<unsigned long long>(source_data ? source_data[i] : 0));
+                }
+                rt::xbox_bvh::build_origin() = rt::xbox_bvh::Origin::rehydrate;
+                rt::xbox_bvh::rehydrate_source() = source_data ? source_data[i] : 0;
+            }
             list4->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+            rt::xbox_bvh::build_origin() = rt::xbox_bvh::Origin::list;
+            rt::xbox_bvh::rehydrate_source() = 0;
             rt::xbox_bvh::rehydrate_capacity() = 0;
         } else {
             static std::atomic<bool> s_empty_logged{false};
@@ -470,5 +519,21 @@ void set_hooks(const Hooks& hooks) {
 size_t live_count() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_builders.size();
+}
+std::uint64_t& rehydrate_capacity() {
+    thread_local std::uint64_t capacity = 0;
+    return capacity;
+}
+std::uint64_t& rehydrate_source() {
+    thread_local std::uint64_t source = 0;
+    return source;
+}
+Origin& build_origin() {
+    thread_local Origin origin = Origin::list;
+    return origin;
+}
+Census& census() {
+    static Census c;
+    return c;
 }
 }  // namespace rt::xbox_bvh

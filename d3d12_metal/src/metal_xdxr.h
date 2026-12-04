@@ -9,6 +9,7 @@
 #include <gta6rt_metal/gpu.h>
 
 #include "xdxr_build.h"
+#include "../../shims_core/src/xbox_bvh_hooks.h"
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +41,37 @@ inline bool enabled() {
     return on;
 }
 
+// Where a BLAS destination's room comes from (DeviceState::xdxr_fit).
+enum FitSource : unsigned { fit_rehydrate, fit_header, fit_prefix, fit_prebuild, fit_larger, fit_unknown, kFitSources };
+inline constexpr const char* kFitSourceNames[kFitSources] = {"rehydrate header", "dehydrated header", "stream prefix",
+                                                             "prebuild answer", "larger prebuild answer", "unknown"};
+
+// GTA6RT_METAL_RT_FIT: 0 = the r23 checks only; unset/1 = a BLAS in the title's memory is built only when its room is
+// known and holds the layout, or a prebuild answer of its kind sized it; lenient = also an unknown room; census = 1 and
+// a line per build (first 64, then refusals at powers of two).
+// GTA6RT_METAL_RT_REHYDRATE (on with the fit unless 0): a rehydrate element whose dehydrated stream is readable is
+// rehydrated on the CPU at record time, in the console's layout and size (src/xdxr_rehydrate.h), instead of a GPU
+// build of the layer's larger layout.
+inline bool cpu_rehydrate() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_RT_REHYDRATE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
+inline int fit_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("GTA6RT_METAL_RT_FIT");
+        if (!v || !*v || !std::strcmp(v, "1")) return 1;
+        if (!std::strcmp(v, "0")) return 0;
+        if (!std::strcmp(v, "lenient")) return 2;
+        if (!std::strcmp(v, "census")) return 3;
+        return 1;
+    }();
+    return mode;
+}
+
 struct Stats {
     std::atomic<std::uint64_t> blas{0}, tlas{0}, updates{0}, elements{0}, result_bytes{0}, scratch_bytes{0};
     std::atomic<std::uint64_t> copies{0}, copy_bytes{0}, postbuilds{0}, dispatches{0}, tables{0};
@@ -47,6 +79,13 @@ struct Stats {
     std::atomic<std::uint64_t> rehydrates{0}, rehydrates_refused{0}, rehydrate_layout_bytes{0}, rehydrate_title_bytes{0};
     std::atomic<std::uint64_t> prebuild_answers{0}, sized_by_prebuild{0}, not_sized_by_prebuild{0};
     std::atomic<std::uint64_t> unsized_refused{0}, unsized_refused_bytes{0};
+    // GTA6RT_METAL_RT_FIT (on unless 0): BLAS builds into the title's memory by where their room is known from.
+    std::atomic<std::uint64_t> fit_built[kFitSources]{}, fit_refused[kFitSources]{}, fit_refused_bytes{0};
+    std::atomic<std::uint64_t> fit_room_bytes{0}, fit_layout_bytes{0}, fit_hole_updates{0}, fit_hole_copies{0};
+    std::atomic<std::uint64_t> origin[3]{};
+    std::atomic<std::uint64_t> cpu_rehydrated{0}, cpu_rehydrated_bytes{0}, cpu_rehydrate_failed{0}, cpu_rehydrate_ns{0};
+    std::atomic<const char*> cpu_rehydrate_why{nullptr};
+    std::atomic<std::uint64_t> cpu_rehydrate_decode[5]{};  // as given, 16-bit snorm, half, sint16; none fit
     std::atomic<const char*> last_refusal{nullptr};
     std::atomic<std::int64_t> next_ns{0};
 };
@@ -60,6 +99,8 @@ inline void refused_replay(const char* why) {
     stats().refused_replay.fetch_add(1, std::memory_order_relaxed);
     stats().last_refusal.store(why, std::memory_order_relaxed);
 }
+
+inline std::size_t built_blas_count();
 
 // One line at the first event and then at most every 10 s while there are events.
 inline void summary() {
@@ -87,6 +128,33 @@ inline void summary() {
                  n(s.rehydrates_refused), double(n(s.rehydrate_layout_bytes)) / 1048576.0,
                  double(n(s.rehydrate_title_bytes)) / 1048576.0, n(s.prebuild_answers), n(s.sized_by_prebuild),
                  n(s.not_sized_by_prebuild), n(s.unsized_refused), double(n(s.unsized_refused_bytes)) / 1048576.0);
+    if (!fit_mode()) return;
+    char by[640];
+    int at = 0;
+    for (unsigned f = 0; f < kFitSources && at < int(sizeof by) - 96; ++f)
+        if (n(s.fit_built[f]) || n(s.fit_refused[f]))
+            at += std::snprintf(by + at, sizeof by - std::size_t(at), "%s%s %llu built / %llu refused", at ? ", " : "",
+                                kFitSourceNames[f], n(s.fit_built[f]), n(s.fit_refused[f]));
+    const char* rwhy = s.cpu_rehydrate_why.load(std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[rt] d3d12-metal: raytracing fit: CPU rehydrates %llu (%.1f MiB, %.1f ms), %llu not done%s%s%s; "
+                 "vertices decoded as given %llu, as snorm16 %llu, half %llu, sint16 %llu, none matched %llu\n",
+                 n(s.cpu_rehydrated), double(n(s.cpu_rehydrated_bytes)) / 1048576.0,
+                 double(n(s.cpu_rehydrate_ns)) / 1e6, n(s.cpu_rehydrate_failed), rwhy ? " (last: " : "",
+                 rwhy ? rwhy : "", rwhy ? ")" : "", n(s.cpu_rehydrate_decode[0]), n(s.cpu_rehydrate_decode[1]),
+                 n(s.cpu_rehydrate_decode[2]), n(s.cpu_rehydrate_decode[3]), n(s.cpu_rehydrate_decode[4]));
+    const auto& c = rt::xbox_bvh::census();
+    std::fprintf(stderr,
+                 "[rt] d3d12-metal: raytracing fit: title-memory BLAS by room source: %s; refused %.1f MiB of layout "
+                 "(rooms %.1f MiB of %.1f MiB layout where known); updates refused on an unbuilt structure %llu, "
+                 "copies from one %llu; origin list %llu, batched %llu, rehydrate %llu; shim batched %llu calls %llu "
+                 "elements, rehydrate %llu calls %llu elements (%llu with geometry, %llu source-only, %llu in place, "
+                 "%llu without scratch); TLAS-reachable title BLASes %zu\n",
+                 at ? by : "none", double(n(s.fit_refused_bytes)) / 1048576.0, double(n(s.fit_room_bytes)) / 1048576.0,
+                 double(n(s.fit_layout_bytes)) / 1048576.0, n(s.fit_hole_updates), n(s.fit_hole_copies),
+                 n(s.origin[0]), n(s.origin[1]), n(s.origin[2]), n(c.batched_calls), n(c.batched_elements),
+                 n(c.rehydrate_calls), n(c.rehydrate_elements), n(c.rehydrate_geometry), n(c.rehydrate_source_only),
+                 n(c.rehydrate_in_place), n(c.rehydrate_skipped), built_blas_count());
 }
 
 // Title ranges a TLAS instance must not reach: rehydrate destinations left unbuilt (dehydrated or stale bytes).
@@ -98,6 +166,14 @@ public:
         if (ranges_.size() >= (1u << 16)) return;
         ranges_[start] = start + bytes;
         count_.store(ranges_.size(), std::memory_order_release);
+    }
+    bool contains(std::uint64_t va) const {
+        if (!count_.load(std::memory_order_acquire)) return false;
+        std::lock_guard lock(mutex_);
+        auto it = ranges_.upper_bound(va);
+        if (it == ranges_.begin()) return false;
+        --it;
+        return va < it->second;
     }
     void built(std::uint64_t start) {
         if (!count_.load(std::memory_order_acquire)) return;
@@ -149,6 +225,51 @@ inline UnbuiltRanges& unbuilt() {
     static UnbuiltRanges u;
     return u;
 }
+
+// GTA6RT_METAL_RT_FIT: the BLASes in the title's memory this layer wrote (built, rehydrated or copied), by title VA,
+// with the VA shaders reach each by. A TLAS translates through these alone, so an instance naming anything else there
+// (a refused build, a dehydrated stream, stale bytes) gets no BLAS.
+class BuiltBlases {
+public:
+    void add(std::uint64_t title, std::uint64_t shader) {
+        std::lock_guard lock(mutex_);
+        if (map_.size() < (1u << 20)) map_[title] = shader;
+    }
+    void remove(std::uint64_t title) {
+        std::lock_guard lock(mutex_);
+        map_.erase(title);
+    }
+    bool contains(std::uint64_t title) const {
+        std::lock_guard lock(mutex_);
+        return map_.count(title) != 0;
+    }
+    template <class Mapping>
+    void mappings(std::vector<Mapping>& out) const {
+        std::lock_guard lock(mutex_);
+        out.clear();
+        out.reserve(map_.size());
+        std::uint64_t at = 0;
+        for (const auto& [title, shader] : map_) {
+            if (title < at) continue;
+            out.push_back({title, title + 64, shader});
+            at = title + 64;
+        }
+    }
+    std::size_t size() const {
+        std::lock_guard lock(mutex_);
+        return map_.size();
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::uint64_t, std::uint64_t> map_;
+};
+
+inline BuiltBlases& built_blases() {
+    static BuiltBlases b;
+    return b;
+}
+inline std::size_t built_blas_count() { return built_blases().size(); }
 
 // Result sizes the prebuild answers gave (either entry point), by kind: a build whose layout size the title was
 // never told sized its destination some other way.

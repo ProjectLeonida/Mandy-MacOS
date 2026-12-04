@@ -13,7 +13,9 @@ recipe, as one overlay placed first, plus the draw-index table the layer reads (
   drawidx_world.py overlay WORK    WORK/overlay.tsv (keys "drawidx:"-prefixed), WORK/drawidx.tsv (the layer's table),
                                    WORK/defaults-drawidx.txt (this overlay first, then the defaults manifest's lines),
                                    WORK/report.json (sites, slots, classes by stage)
-Rows skipped (kept as shipped): no slot; split64 / mesh-as-compute / output-variant / dual-source rows; hand-written
+A pixel row keeps every output variant (main0_o<code>) its source row has: each is rebuilt from the same SPIR-V with
+the same passes and linked into the library.
+Rows skipped (kept as shipped): no slot; split64 / mesh-as-compute / dual-source rows; hand-written
 MSL overrides; and a row whose recipe, run on the corpus SPIR-V, does not give back the row's own kept MSL text.
 """
 import argparse
@@ -118,6 +120,15 @@ def shipped_msl(row_info):
     return None
 
 
+def source_variants(row_info):
+    """{output variant code: None} of the source row's library (its CAS record lists them), else {}."""
+    lib = os.path.normpath(os.path.join(row_info["root"], row_info["row"][4]))
+    meta = lib[:-9] + ".json"
+    if row_info["row"][2] != "ps" or not os.path.exists(meta):
+        return {}
+    return {c: None for p in json.load(open(meta)).get("passes", []) if p["pass"] == "output_variants" for c in p["codes"]}
+
+
 def row_text(spv_path, name, row_info, store_row, passes, tmp):
     """The row's recipe on one SPIR-V: (msl, pass names) or raises."""
     stage = store_row[2]
@@ -146,13 +157,14 @@ def row_text(spv_path, name, row_info, store_row, passes, tmp):
     return msl, rp + applied
 
 
-def compile_lib(msl, work, tmp):
-    key = hashlib.sha256((VERSION + "\n" + msl).encode()).hexdigest()
+def compile_lib(msl, work, tmp, variants=None):
+    variants = variants or {}
+    key = hashlib.sha256((VERSION + "\n" + msl + "".join("\n%s\n%s" % (c, variants[c]["text"]) for c in sorted(variants))).encode()).hexdigest()
     d = os.path.join(work, "cas", key[:2])
     os.makedirs(d, exist_ok=True)
     lib = os.path.join(d, key + ".metallib")
     if not os.path.exists(lib):
-        RW.compile_msl(msl, lib, tmp)
+        RW.compile_msl(msl, lib, tmp, [variants[c]["air"] for c in sorted(variants)])
         with gzip.open(lib[:-9] + ".metal.gz", "wb", compresslevel=1) as g:
             g.write(msl.encode())
     return key, lib
@@ -205,11 +217,25 @@ def one(job, work):
             raise StopIteration
         if di["kept"] == 0 and "hash_memo" in passes:
             passes = [p for p in passes if p != "hash_memo"]
-        msl, names = row_text(tr["spv"], name, ri, store_row, passes, tmp)
-        for wp in extra:
-            msl, _ = W.PASSES[wp](msl)
-            names.append(wp)
-        key, lib = compile_lib(msl, work, tmp)
+        variants = source_variants(ri)
+
+        def post(t):
+            for wp in extra:
+                t, _ = W.PASSES[wp](t)
+            return t
+
+        if variants:
+            msl, applied, rp = drawidx.row_msl(tr["spv"], name, store_row[2], store_row, passes, tmp, variants, corpus, post)
+            names = rp + applied
+            if sorted(variants) != sorted(source_variants(ri)):
+                raise RuntimeError("output variants %s of the source row not all rebuilt" % sorted(source_variants(ri)))
+        else:
+            msl, names = row_text(tr["spv"], name, ri, store_row, passes, tmp)
+        msl = post(msl)
+        names += list(extra)
+        key, lib = compile_lib(msl, work, tmp, variants)
+        for v in variants.values():
+            os.remove(v["air"])
         r.update(status="ok", key=key, metallib=lib, passes=names + ["draw_index"], checked=ship is not None)
     except StopIteration:
         pass

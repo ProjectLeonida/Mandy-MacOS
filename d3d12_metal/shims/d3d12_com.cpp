@@ -1119,9 +1119,12 @@ public:
                 }
                 t.index_va = gd->Triangles.IndexBuffer;
                 t.index_count = gd->Triangles.IndexCount;
-                if (gd->Triangles.IndexFormat == DXGI_FORMAT_R16_UINT)
+                // The title's rehydrate descriptions name their 16-bit indices R16_TYPELESS (measured, r24-rtfit).
+                if (gd->Triangles.IndexFormat == DXGI_FORMAT_R16_UINT ||
+                    gd->Triangles.IndexFormat == DXGI_FORMAT_R16_TYPELESS)
                     t.index_type = 1;
-                else if (gd->Triangles.IndexFormat == DXGI_FORMAT_R32_UINT)
+                else if (gd->Triangles.IndexFormat == DXGI_FORMAT_R32_UINT ||
+                         gd->Triangles.IndexFormat == DXGI_FORMAT_R32_TYPELESS)
                     t.index_type = 2;
                 t.transform_va = gd->Triangles.Transform3x4;
                 t.opaque = (gd->Flags & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE) != 0;

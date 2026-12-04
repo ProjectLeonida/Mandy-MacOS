@@ -73,8 +73,12 @@ inline MetalXdxrBuilder* builder(MetalContext& context) {
 inline bool stage_table(MetalContext& context, std::vector<std::unique_ptr<gta6rt::gpu::Buffer>>* temps,
                         XdxrBlasTable& table) {
     std::vector<TitleVaAliases::Mapping> ranges;
-    title_va_aliases().mappings(ranges);
-    unbuilt().subtract(ranges);
+    if (fit_mode()) {
+        built_blases().mappings(ranges);
+    } else {
+        title_va_aliases().mappings(ranges);
+        unbuilt().subtract(ranges);
+    }
     if (ranges.empty()) return true;
     if (!temps || ranges.size() > 0xffffffffull / 24) return false;
     gta6rt::gpu::BufferDesc d;

@@ -514,6 +514,23 @@ private:
     std::unique_ptr<gpu::Buffer> albedo_buf_[2];
     Target albedo_target_[2];
     std::chrono::steady_clock::time_point created_ = std::chrono::steady_clock::now();
+    // GTA6RT_METAL_SCENE_PIXELS=x,y[;x,y...] (up to 4): in a dump window, before every dispatch and every draw pass, one
+    // texel per pixel of the colour target and of the last G-buffer set is copied; each change is logged with the
+    // dispatch or draw pass that made it. GTA6RT_METAL_SCENE_PIXELS_DRAWS=1: also at every pipeline change inside a pass
+    // that draws into a traced target.
+    void pixel_snapshot(gpu::CommandList& out, const Resolve& resolve, const std::string& next);
+    void pixel_report();
+    std::vector<std::array<std::uint32_t, 2>> pixels_;
+    std::unique_ptr<gpu::Buffer> pixel_buf_;
+    std::vector<Target> pixel_targets_;
+    std::vector<std::string> pixel_events_;
+    std::array<Target, 8> pixel_gbuffer_{};
+    std::uint32_t pixel_gbuffer_count_ = 0;
+    std::uint64_t pixel_frame_ = ~std::uint64_t(0), pixel_last_frame_ = 0;
+    bool pixel_done_ = false, pixel_after_dispatch_ = false, pixel_draws_ = false;
+    // GTA6RT_METAL_GBUFFER_CHECK_DUMP=1: the check's readbacks are written into the dump dir and the dump window moves to
+    // the frame that consumes that G-buffer.
+    bool check_dump_ = false;
     // GTA6RT_METAL_GBUFFER_CHECK=<s> (default 10, 0: off), in every run: the frame s seconds after the first upscaled
     // one reads back the G-buffer's RT0 (the render-size set of 4+ targets with the most draws in the frame) at the
     // end of the last pass that drew into it, and logs its coverage with a verdict: NO MAIN PASS under 500 draws in

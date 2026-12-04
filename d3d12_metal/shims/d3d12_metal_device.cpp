@@ -62,6 +62,7 @@
 #include "../src/metal_shaders.h"
 #include "../src/metal_capture.h"
 #include "../src/metal_xdxr_replay.h"
+#include "../src/xdxr_rehydrate.h"
 #include "pcache.h"
 #include "upscale.h"
 #include "tsharp_rules.h"
@@ -4179,11 +4180,289 @@ struct DeviceState {
                      static_cast<unsigned long long>(rt::xbox_bvh::rehydrate_capacity()));
     }
 
-    bool resolve_xdxr_build_metal(leonida::BuildAccelerationStructure& b) {
-        if (!context) return false;
-        leonida::XdxrLayout layout;
-        // A count the format cannot hold: left as it was, and refused at replay (metal_xdxr_replay.h).
-        if (!layout.compute(leonida::metal_xdxr::elements(b), b.is_tlas, leonida::metal_xdxr::box16(b))) return true;
+    // `bytes` of the title's memory at `va` (either view) into `out`, through a view the host can read: a paired view
+    // VirtualQuery finds committed, or a title range; false otherwise or when the read faults.
+    bool read_title(std::uint64_t va, void* out, std::size_t bytes) {
+        if (!va || va > UINT64_MAX - bytes) return false;
+        const auto host = leonida::title_gpu_views::to_host_view(static_cast<std::uintptr_t>(va),
+                                                                 static_cast<std::uintptr_t>(bytes));
+        std::uint64_t lo = 0, hi = 0;
+        if (host == va && !(leonida::title_va_aliases().title_memory(va, lo, hi) && va + bytes <= hi)) return false;
+        return copy_guarded(static_cast<std::uint8_t*>(out), reinterpret_cast<const std::uint8_t*>(host), bytes, false);
+    }
+
+    // GTA6RT_METAL_RT_FIT: the room the title gave a BLAS destination in its own memory, and whether the layout fits.
+    // A streamed structure (rehydrated or rebuilt in place) has the console's size: the dehydrated header's
+    // (totalSizeIn64BNodes + 1) * 64, or the stream prefix 0x100 before it (u64 @0x20 end, @0x28 size, header at
+    // their difference). Anything else is trusted only when a prebuild answer of its kind could have sized it.
+    // A refused BLAS is left as it was and cut out of the TLAS title table (unbuilt()).
+    // Rehydrates the element on the CPU (src/xdxr_rehydrate.h) into the title's destination; null when done.
+    const char* xdxr_rehydrate_cpu(const leonida::BuildAccelerationStructure& b, std::uint64_t header,
+                                   std::uint64_t& bytes) {
+        namespace xr = leonida::xdxr_rehydrate;
+        std::uint32_t head[16];
+        if (!header || (header & 7) || !read_title(header, head, sizeof head)) return "an unreadable dehydrated header";
+        if (!(head[0] & 0x01000000u)) return "a header that is not dehydrated";
+        const std::uint64_t total = (std::uint64_t(head[1]) + 1) * 64;
+        if (total > (64ull << 20)) return "a structure over 64 MiB";
+        std::vector<std::uint8_t> src(total), out(total);
+        if (!read_title(header, src.data(), total)) return "an unreadable dehydrated structure";
+        std::vector<std::vector<std::uint8_t>> keep;
+        std::vector<xr::Geometry> geos;
+        keep.reserve(2 * b.triangles.size());
+        geos.reserve(b.triangles.size());
+        for (const auto& t : b.triangles) {
+            xr::Geometry g;
+            std::uint64_t element = 12;
+            switch (t.vertex_format) {
+            case VK_FORMAT_R32G32B32_SFLOAT: g.format = xr::VertexFormat::r32g32b32_float; break;
+            case VK_FORMAT_R32G32_SFLOAT: g.format = xr::VertexFormat::r32g32_float; element = 8; break;
+            case VK_FORMAT_R16G16B16A16_SFLOAT: g.format = xr::VertexFormat::r16g16b16a16_float; element = 8; break;
+            case VK_FORMAT_R16G16_SFLOAT: g.format = xr::VertexFormat::r16g16_float; element = 4; break;
+            case VK_FORMAT_R16G16B16A16_SNORM: g.format = xr::VertexFormat::r16g16b16a16_snorm; element = 8; break;
+            case VK_FORMAT_R16G16_SNORM: g.format = xr::VertexFormat::r16g16_snorm; element = 4; break;
+            default: return "a vertex format the CPU rehydrate does not read";
+            }
+            g.stride = t.vertex_stride;
+            const std::uint64_t ibytes = t.index_type ? std::uint64_t(t.index_count) * (t.index_type == 1 ? 2 : 4) : 0;
+            if (ibytes > (256ull << 20)) return "geometry over 256 MiB";
+            std::vector<std::uint8_t> indices(ibytes);
+            if (ibytes && !read_title(t.index_va, indices.data(), ibytes)) return "unreadable indices";
+            // VertexCount does not bound what a builder reads (the title's rehydrate indices pass it): the largest
+            // index does.
+            std::uint64_t vertices = t.vertex_count;
+            for (std::uint64_t i = 0; i + (t.index_type == 1 ? 2 : 4) <= ibytes; i += (t.index_type == 1 ? 2 : 4)) {
+                std::uint32_t v = 0;
+                std::memcpy(&v, indices.data() + i, t.index_type == 1 ? 2 : 4);
+                vertices = std::max<std::uint64_t>(vertices, std::uint64_t(v) + 1);
+            }
+            const std::uint64_t vbytes = vertices ? (vertices - 1) * t.vertex_stride + element : 0;
+            if (vbytes > (256ull << 20)) return "geometry over 256 MiB";
+            keep.emplace_back(vbytes);
+            if (vbytes && !read_title(t.vertex_va, keep.back().data(), vbytes)) return "unreadable vertices";
+            g.vertices = keep.back().data();
+            g.vertex_bytes = vbytes;
+            keep.push_back(std::move(indices));
+            g.indices = keep.back().data();
+            g.index_bytes = ibytes;
+            g.index_type = int(t.index_type);
+            if (t.transform_va) {
+                if (!read_title(t.transform_va, g.transform, sizeof g.transform)) return "an unreadable transform";
+                g.has_transform = true;
+            }
+            geos.push_back(g);
+        }
+        // The title's 8-byte vertex formats are tried as given first, then as the 16-bit forms of the same bytes;
+        // the header's bounds tell the right one (xdxr_rehydrate.h).
+        static constexpr xr::VertexFormat kRetry[3] = {xr::VertexFormat::r16g16b16a16_snorm,
+                                                       xr::VertexFormat::r16g16b16a16_float,
+                                                       xr::VertexFormat::r16g16b16a16_sint};
+        const char* why = xr::rehydrate(src, out, geos, true);
+        unsigned decode = 0;
+        for (unsigned k = 0; why && k < 3; ++k) {
+            bool changed = false;
+            auto retry = geos;
+            for (std::size_t g = 0; g < retry.size(); ++g)
+                if (b.triangles[g].vertex_format == VK_FORMAT_R32G32_SFLOAT ||
+                    b.triangles[g].vertex_format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+                    b.triangles[g].vertex_format == VK_FORMAT_R16G16B16A16_SNORM) {
+                    retry[g].format = kRetry[k];
+                    changed = true;
+                }
+            if (!changed) break;
+            if (!xr::rehydrate(src, out, retry, true)) {
+                why = nullptr;
+                decode = k + 1;
+            }
+        }
+        leonida::metal_xdxr::stats().cpu_rehydrate_decode[why ? 4 : decode].fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> described{0};
+        if (why && described.fetch_add(1, std::memory_order_relaxed) < 6) {
+            const std::uint32_t leaves = head[3], off_el = head[13];
+            std::uint32_t max_prim = 0, max_gi = 0, first[4] = {};
+            const std::uint32_t c = std::min<std::uint32_t>(leaves, 2048);
+            for (std::uint32_t i = 0; c && std::uint64_t(off_el) + 11ull * c <= total && i < c; ++i) {
+                const std::uint8_t* at = src.data() + off_el;
+                const std::uint32_t gi = at[3 * i] | at[3 * i + 1] << 8 | at[3 * i + 2] << 16;
+                const std::uint32_t p0 = at[4 * c + 3 * i] | at[4 * c + 3 * i + 1] << 8 | at[4 * c + 3 * i + 2] << 16;
+                const std::uint32_t p1 = at[7 * c + 3 * i] | at[7 * c + 3 * i + 1] << 8 | at[7 * c + 3 * i + 2] << 16;
+                if (!i) first[0] = gi, first[1] = p0, first[2] = p1, first[3] = at[10 * c + i];
+                max_prim = std::max(max_prim, p0);
+                if (p1 != 0xffffff) max_prim = std::max(max_prim, p1);
+                max_gi = std::max(max_gi, gi);
+            }
+            char geo[256] = "";
+            int at = 0;
+            for (std::size_t g = 0; g < b.triangles.size() && g < 3 && at < 200; ++g) {
+                const auto& t = b.triangles[g];
+                at += std::snprintf(geo + at, sizeof geo - at, " [vk %u stride %u vertices %u, index %u x %u%s]",
+                                    t.vertex_format, t.vertex_stride, t.vertex_count, t.index_type, t.index_count,
+                                    t.transform_va ? ", transform" : "");
+            }
+            if (!geos.empty() && geos[0].index_bytes >= 12 && geos[0].vertex_bytes >= 16) {
+                std::uint16_t ix[6];
+                std::uint32_t vw[4];
+                std::memcpy(ix, geos[0].indices, 12);
+                std::memcpy(vw, geos[0].vertices, 16);
+                std::fprintf(stderr, "[rt] d3d12-metal: raytracing fit: rehydrate geometry 0: indices %u %u %u %u %u %u, "
+                                     "%zu vertex bytes read, first words %08x %08x %08x %08x\n",
+                             ix[0], ix[1], ix[2], ix[3], ix[4], ix[5], geos[0].vertex_bytes, vw[0], vw[1], vw[2], vw[3]);
+            }
+            std::fprintf(stderr,
+                         "[rt] d3d12-metal: raytracing fit: rehydrate input: header flags 0x%08x units %u leaves %u "
+                         "bounds %g %g %g / %g %g %g compression 0x%08x elements at 0x%x nodes at 0x%x; first leaf "
+                         "geometry %u prims %u/%u order 0x%x; max prim %u max geometry %u; %zu geometries:%s (%s)\n",
+                         head[0], head[1], leaves, reinterpret_cast<const float*>(head)[4],
+                         reinterpret_cast<const float*>(head)[5], reinterpret_cast<const float*>(head)[6],
+                         reinterpret_cast<const float*>(head)[7], reinterpret_cast<const float*>(head)[8],
+                         reinterpret_cast<const float*>(head)[9], head[15], off_el, head[10], first[0], first[1],
+                         first[2], first[3], max_prim, max_gi, b.triangles.size(), geo, why);
+        }
+        if (why) return why;
+        const std::uint64_t dst = b.dst_va;
+        const auto host = leonida::title_gpu_views::to_host_view(static_cast<std::uintptr_t>(dst),
+                                                                 static_cast<std::uintptr_t>(total));
+        std::uint64_t lo = 0, hi = 0;
+        if (host == dst && !(leonida::title_va_aliases().title_memory(dst, lo, hi) && dst + total <= hi))
+            return "a destination outside the title's memory";
+        if (!leonida::kernel_writes::write(reinterpret_cast<void*>(host), out.data(), total))
+            return "an unwritable destination";
+        leonida::title_gpu_views::Range view{};
+        if (host != dst && leonida::title_gpu_views::view_at(static_cast<std::uintptr_t>(dst),
+                                                            static_cast<std::uintptr_t>(total), view) &&
+            view.independent_pages)
+            leonida::kernel_writes::write(reinterpret_cast<void*>(static_cast<std::uintptr_t>(dst)), out.data(), total);
+        bytes = total;
+        return nullptr;
+    }
+
+    enum { fit_refuse = 0, fit_build = 1, fit_done = 2 };
+    int xdxr_fit(const leonida::BuildAccelerationStructure& b, const leonida::XdxrLayout& layout) {
+        namespace mx = leonida::metal_xdxr;
+        auto& s = mx::stats();
+        const unsigned origin = static_cast<unsigned>(rt::xbox_bvh::build_origin());
+        s.origin[origin < 3 ? origin : 0].fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t dst = b.dst_va;
+        if (b.is_tlas || !dst) return fit_build;
+        if (origin == 2 && !b.update && mx::cpu_rehydrate()) {
+            std::uint64_t bytes = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            const char* why = xdxr_rehydrate_cpu(b, rt::xbox_bvh::rehydrate_source(), bytes);
+            s.cpu_rehydrate_ns.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now() - t0).count()),
+                                         std::memory_order_relaxed);
+            if (!why) {
+                const std::uint64_t n = s.cpu_rehydrated.fetch_add(1, std::memory_order_relaxed) + 1;
+                s.cpu_rehydrated_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                mx::unbuilt().built(dst);
+                bvh_note_size(dst, bytes);
+                std::uint64_t out = 0;
+                if (bvh_va(dst, bytes, true, out) && out != dst && !(out & 255))
+                    mx::built_blases().add(dst, out);
+                else
+                    mx::built_blases().remove(dst);
+                xdxr_done = true;
+                if (n <= 4 || !(n & (n - 1)))
+                    std::fprintf(stderr, "[rt] d3d12-metal: raytracing fit: rehydrated the BLAS at 0x%llx on the CPU "
+                                         "(%llu bytes, the console's size; layout would be %u; %llu so far)\n",
+                                 static_cast<unsigned long long>(dst), static_cast<unsigned long long>(bytes),
+                                 layout.size, static_cast<unsigned long long>(n));
+                return fit_done;
+            }
+            const std::uint64_t n = s.cpu_rehydrate_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+            s.cpu_rehydrate_why.store(why, std::memory_order_relaxed);
+            if (n <= 4 || !(n & (n - 1)))
+                std::fprintf(stderr, "[rt] d3d12-metal: raytracing fit: no CPU rehydrate of the BLAS at 0x%llx: %s; "
+                                     "not built (%llu so far)\n",
+                             static_cast<unsigned long long>(dst), why, static_cast<unsigned long long>(n));
+            // Not a GPU build either: its vertices were not read right (or not at all), and its room is the console's.
+            s.fit_refused[mx::fit_rehydrate].fetch_add(1, std::memory_order_relaxed);
+            s.fit_refused_bytes.fetch_add(layout.size, std::memory_order_relaxed);
+            mx::unbuilt().add(dst, 256);
+            return fit_refuse;
+        }
+        if (b.update) {
+            if (!mx::unbuilt().contains(dst) && !(b.src_va && mx::unbuilt().contains(b.src_va))) return fit_build;
+            const std::uint64_t n = s.fit_hole_updates.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 4 || !(n & (n - 1)))
+                std::fprintf(stderr, "[rt] d3d12-metal: raytracing fit: an update of the unbuilt BLAS at 0x%llx is "
+                                     "not recorded (%llu so far)\n",
+                             static_cast<unsigned long long>(dst), static_cast<unsigned long long>(n));
+            return fit_refuse;
+        }
+        std::uint64_t lo = 0, hi = 0;
+        if (!leonida::title_va_aliases().title_memory(dst, lo, hi) && !leonida::title_gpu_views::other_view(dst))
+            return fit_build;
+        std::uint32_t head[2] = {0xffffffffu, 0xffffffffu};
+        std::uint64_t prefix[2] = {};
+        const bool has_head = !(dst & 7) && read_title(dst, head, sizeof head);
+        const bool has_prefix = dst >= 0x100 && read_title(dst - 0x100 + 0x20, prefix, sizeof prefix);
+        const bool stream = has_prefix && prefix[0] >= prefix[1] && prefix[0] - prefix[1] == 0x100 &&
+                            prefix[1] >= 128 && !(prefix[1] & 63) && prefix[1] < (std::uint64_t(1) << 32);
+        // Stale bytes can carry bit 24 (c5: a "room" of 890 GiB): a bottom-level, version-6 header of a sane size only.
+        const bool dehydrated = has_head && (head[0] & 0x8100FFFFu) == 0x81000006u && head[1] < (1u << 20);
+        const std::uint64_t rehydrate = rt::xbox_bvh::rehydrate_capacity();
+        mx::FitSource source = mx::fit_unknown;
+        std::uint64_t room = 0;
+        if (rehydrate) {
+            source = mx::fit_rehydrate;
+            room = rehydrate == rt::xbox_bvh::kUnknownCapacity ? 0 : rehydrate;
+        } else if (dehydrated) {
+            source = mx::fit_header;
+            room = (std::uint64_t(head[1]) + 1) * 64;
+        } else if (stream) {
+            source = mx::fit_prefix;
+            room = prefix[1];
+        } else {
+            const std::uint64_t larger = mx::prebuilds().check(layout.size, false, layout.box16);
+            if (!larger) source = mx::fit_prebuild;
+            else if (larger != UINT64_MAX) source = mx::fit_larger;
+        }
+        bool fits = false;
+        switch (source) {
+        case mx::fit_rehydrate:
+        case mx::fit_header:
+        case mx::fit_prefix: fits = layout.size <= room; break;
+        case mx::fit_prebuild: fits = true; break;
+        case mx::fit_larger: fits = !layout.box16 || mx::fit_mode() == 2; break;
+        default: fits = mx::fit_mode() == 2; break;
+        }
+        if (room) {
+            s.fit_room_bytes.fetch_add(room, std::memory_order_relaxed);
+            s.fit_layout_bytes.fetch_add(layout.size, std::memory_order_relaxed);
+        }
+        std::uint64_t n = 0;
+        if (fits) {
+            n = s.fit_built[source].fetch_add(1, std::memory_order_relaxed) + 1;
+        } else {
+            n = s.fit_refused[source].fetch_add(1, std::memory_order_relaxed) + 1;
+            s.fit_refused_bytes.fetch_add(layout.size, std::memory_order_relaxed);
+            mx::unbuilt().add(dst, 256);
+        }
+        static std::atomic<std::uint64_t> lines{0};
+        const bool census = mx::fit_mode() == 3 && lines.fetch_add(1, std::memory_order_relaxed) < 64;
+        if (census || (!fits && (n <= 4 || !(n & (n - 1))))) {
+            static constexpr const char* kOrigin[3] = {"list", "batched", "rehydrate"};
+            char pre[64] = "unreadable";
+            if (has_prefix)
+                std::snprintf(pre, sizeof pre, "0x%llx/0x%llx", static_cast<unsigned long long>(prefix[0]),
+                              static_cast<unsigned long long>(prefix[1]));
+            const auto* g0 = b.triangles.empty() ? nullptr : &b.triangles.front();
+            std::fprintf(stderr,
+                         "[rt] d3d12-metal: raytracing fit: BLAS at 0x%llx (%s, %u elements%s, flags 0x%x; %zu "
+                         "geometries, first vk format %d stride %u index %u%s): layout %u bytes, room %llu (%s; header "
+                         "%s0x%08x %u, prefix %s) -> %s (%llu of its kind)\n",
+                         static_cast<unsigned long long>(dst), kOrigin[origin < 3 ? origin : 0], layout.elements,
+                         layout.box16 ? ", BOX16" : "", unsigned(b.build_flags), b.triangles.size(),
+                         g0 ? int(g0->vertex_format) : -1, g0 ? g0->vertex_stride : 0u, g0 ? g0->index_type : 0u,
+                         g0 && g0->transform_va ? ", transform" : "", layout.size,
+                         static_cast<unsigned long long>(room), mx::kFitSourceNames[source], has_head ? "" : "unread ",
+                         head[0], head[1], pre, fits ? "built" : "not built", static_cast<unsigned long long>(n));
+        }
+        return fits ? fit_build : fit_refuse;
+    }
+
+    bool xdxr_r23_bound(leonida::BuildAccelerationStructure& b, const leonida::XdxrLayout& layout) {
         const std::uint64_t title_dst = b.dst_va;
         // A rehydrate (XboxBvhBuilder shim) writes where the console rehydrates in place: the title gave the
         // destination the dehydrated structure's size, which the XDXR layout outgrows (the overflow corrupted the
@@ -4254,6 +4533,42 @@ struct DeviceState {
                 return false;
             }
         }
+        return true;
+    }
+
+    bool title_memory_va(std::uint64_t va) {
+        std::uint64_t lo = 0, hi = 0;
+        return va && (leonida::title_va_aliases().title_memory(va, lo, hi) || leonida::title_gpu_views::other_view(va));
+    }
+    static inline thread_local bool xdxr_done = false;
+    // GTA6RT_METAL_RT_FIT: what a TLAS may reach (BuiltBlases) follows every BLAS command in the title's memory.
+    bool resolve_xdxr_build_metal(leonida::BuildAccelerationStructure& b) {
+        const std::uint64_t title_dst = b.dst_va;
+        xdxr_done = false;
+        const bool ok = resolve_xdxr_build_metal_body(b);
+        if (leonida::metal_xdxr::fit_mode() && !b.is_tlas && title_memory_va(title_dst) && !xdxr_done) {
+            if (ok && b.dst_va != title_dst) {
+                leonida::metal_xdxr::built_blases().add(title_dst, b.dst_va);
+            } else if (!ok) {
+                leonida::metal_xdxr::built_blases().remove(title_dst);
+                leonida::metal_xdxr::unbuilt().add(title_dst, 256);
+            }
+        }
+        return ok;
+    }
+
+    bool resolve_xdxr_build_metal_body(leonida::BuildAccelerationStructure& b) {
+        if (!context) return false;
+        leonida::XdxrLayout layout;
+        // A count the format cannot hold: left as it was, and refused at replay (metal_xdxr_replay.h).
+        if (!layout.compute(leonida::metal_xdxr::elements(b), b.is_tlas, leonida::metal_xdxr::box16(b))) return true;
+        const std::uint64_t title_dst = b.dst_va;
+        if (leonida::metal_xdxr::fit_mode()) {
+            const int fit = xdxr_fit(b, layout);
+            if (fit != fit_build) return false;
+        } else if (!xdxr_r23_bound(b, layout)) {
+            return false;
+        }
         std::uint64_t out = 0;
         // The destination holds the records the traversal shaders find by a 256-byte-unit address (an INSTANCE
         // record's BLAS, a BVH descriptor's base), so its copy must keep that alignment.
@@ -4314,6 +4629,14 @@ struct DeviceState {
 
     bool resolve_xdxr_copy_metal(leonida::CopyAccelerationStructure& c) {
         if (!context) return false;
+        if (leonida::metal_xdxr::fit_mode() &&
+            (leonida::metal_xdxr::unbuilt().contains(c.src_va) ||
+             (title_memory_va(c.src_va) && !leonida::metal_xdxr::built_blases().contains(c.src_va)))) {
+            leonida::metal_xdxr::stats().fit_hole_copies.fetch_add(1, std::memory_order_relaxed);
+            leonida::metal_xdxr::unbuilt().add(c.dst_va, 256);
+            leonida::metal_xdxr::built_blases().remove(c.dst_va);
+            return false;
+        }
         const std::uint64_t known = bvh_known_size(c.src_va);
         const std::uint64_t want = known ? known : leonida::XdxrLayout::header_size;
         const std::uint64_t title_dst = c.dst_va;
@@ -4328,6 +4651,11 @@ struct DeviceState {
         c.dst_va = out;
         c.dst_room = room;
         if (known) bvh_note_size(title_dst, known);
+        if (leonida::metal_xdxr::fit_mode()) {
+            leonida::metal_xdxr::unbuilt().built(title_dst);
+            if (title_memory_va(title_dst) && c.dst_va != title_dst && !(c.dst_va & 255))
+                leonida::metal_xdxr::built_blases().add(title_dst, c.dst_va);
+        }
         return true;
     }
 

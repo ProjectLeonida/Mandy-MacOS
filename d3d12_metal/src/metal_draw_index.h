@@ -38,6 +38,7 @@ enum Op : std::uint32_t {
 struct Slot {
     std::uint32_t n = 8;
     bool block = false;
+    bool buffer_data = false;  // an address reads constant-buffer data (s_buffer_load): GTA6RT_METAL_DRAW_INDEX_CB
     std::uint64_t imm = 0;
     std::vector<std::vector<std::uint32_t>> progs;  // block: lo, hi, off; else one a word
 };
@@ -63,6 +64,13 @@ inline void note_inputs(Layout& l) {
             }
     for (std::uint32_t k = 0; k < 32; ++k)
         if (used[k]) l.uds.push_back(k);
+    for (Slot& s : l.slots)
+        for (const auto& p : s.progs)
+            for (std::size_t i = 0; i < p.size();) {
+                const std::uint32_t op = p[i];
+                if (op == bld) s.buffer_data = true;
+                i += op == c || op == ud ? 2 : op == cb || op == ld || op == bld ? 3 : 1;
+            }
 }
 
 inline std::int64_t sext48(std::uint64_t v) {
@@ -221,6 +229,7 @@ public:
         return t;
     }
     bool on() const { return on_; }
+    bool buffer_data_on() const { return buffer_data_; }
     const Layout* find(const std::string& name) const {
         const auto it = layouts_.find(name);
         return it == layouts_.end() ? nullptr : &it->second;
@@ -284,11 +293,15 @@ private:
             }
         }
         on_ = true;
-        std::fprintf(stderr, "[rt] d3d12-metal: draw index on (GTA6RT_METAL_DRAW_INDEX): %zu shaders from %s%s\n",
+        const char* cbv = std::getenv("GTA6RT_METAL_DRAW_INDEX_CB");
+        buffer_data_ = !cbv || std::strcmp(cbv, "0") != 0;
+        std::fprintf(stderr, "[rt] d3d12-metal: draw index on (GTA6RT_METAL_DRAW_INDEX): %zu shaders from %s%s; slots "
+                             "indexed by constant-buffer data %s (GTA6RT_METAL_DRAW_INDEX_CB)\n",
                      layouts_.size(), files ? files : "(no GTA6RT_METAL_DRAW_INDEX_TABLE)",
-                     bad ? " (some lines unreadable, skipped)" : "");
+                     bad ? " (some lines unreadable, skipped)" : "", buffer_data_ ? "resolved" : "hashed");
     }
     bool on_ = false;
+    bool buffer_data_ = true;
     std::unordered_map<std::string, Layout> layouts_;
     std::mutex report_mutex_;
     std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
@@ -353,6 +366,7 @@ public:
             at_.clear();
             for (std::size_t k = 0; k < l->slots.size(); ++k) {
                 std::array<std::uint32_t, 8> key;
+                if (l->slots[k].buffer_data && !t.buffer_data_on()) continue;
                 if (!slot_key(l->slots[k], user, code_base, read, key.data())) {
                     t.unreadable.fetch_add(1, std::memory_order_relaxed);
                     continue;

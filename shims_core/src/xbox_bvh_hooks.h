@@ -3,6 +3,7 @@
 // pointers the title passes are already the layer's own objects and nothing holds scratch for a list.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -27,10 +28,23 @@ size_t live_count();
 // Bytes the title gave the destination of the rehydrate element being built on this thread (its dehydrated
 // header's size, the console rehydrates in place); 0 outside a rehydrate, kUnknownCapacity when the header was not
 // readable. Set by the shim around the element's BuildRaytracingAccelerationStructure; a layer may bound the build.
+// These are defined in xbox_bvh_builder.cpp, not inline here: the D3D12 layer is prelinked with its symbols made
+// local, so a header-inline static would be a second copy the shim never writes.
 inline constexpr std::uint64_t kUnknownCapacity = 1;
-inline std::uint64_t& rehydrate_capacity() {
-    thread_local std::uint64_t capacity = 0;
-    return capacity;
-}
+std::uint64_t& rehydrate_capacity();
+
+// The CPU address of that element's dehydrated header (source_data[i]); 0 outside a rehydrate.
+std::uint64_t& rehydrate_source();
+
+// Which shim entry issued the BuildRaytracingAccelerationStructure running on this thread (0: the title's own list
+// call). Set and counted only under GTA6RT_METAL_RAYTRACING=1.
+enum class Origin : std::uint8_t { list = 0, batched = 1, rehydrate = 2 };
+Origin& build_origin();
+struct Census {
+    std::atomic<std::uint64_t> batched_calls{0}, batched_elements{0};
+    std::atomic<std::uint64_t> rehydrate_calls{0}, rehydrate_elements{0}, rehydrate_geometry{0};
+    std::atomic<std::uint64_t> rehydrate_source_only{0}, rehydrate_in_place{0}, rehydrate_skipped{0};
+};
+Census& census();
 
 }  // namespace rt::xbox_bvh
