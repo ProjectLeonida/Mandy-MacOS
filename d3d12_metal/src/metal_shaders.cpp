@@ -52,8 +52,19 @@ MetalShaders::MetalShaders(gpu::Device& device, Config config) : device_(device)
         else {
             std::fprintf(stderr, "[rt] d3d12-metal: shader overlay: %zu rows from %s replace the store's\n", o.size(),
                          path.c_str());
+            if (!config_.fmix32_overlay.empty() && fmix32_index_ < 0 &&
+                (path == config_.fmix32_overlay ||
+                 (::realpath(path.c_str(), a) && ::realpath(config_.fmix32_overlay.c_str(), b) && !std::strcmp(a, b))))
+                fmix32_index_ = int(overlays_.size());
             overlays_.push_back(std::move(o));
+            overlay_paths_.push_back(path);
         }
+    }
+    if (!config_.fmix32_overlay.empty()) {
+        stats_.fmix32_check = true;
+        std::fprintf(stderr, "[rt] d3d12-metal: fmix32 table: rows outside %s that read the descriptor table are "
+                             "named below (their lookups hash with bare FNV-1a)%s\n",
+                     config_.fmix32_overlay.c_str(), fmix32_index_ < 0 ? "; that overlay is NOT loaded" : "");
     }
     if (!config_.store.empty()) ::mkdir(config_.store.c_str(), 0755);
     for (unsigned i = 0; i < std::max(1u, config_.builders); ++i) threads_.emplace_back([this] { builder(); });
@@ -152,6 +163,32 @@ MetalShaders::Library MetalShaders::load_relative(const std::string& relative, s
     return load_locked(catalog_.path(relative), error);
 }
 
+void MetalShaders::note_row(const std::string& name) {
+    std::lock_guard lock(mutex_);
+    if (!stats_.fmix32_check || !catalog_loaded_) return;
+    if (const auto* e = manifest_entry(name)) check_hash_locked(name, *e);
+}
+
+void MetalShaders::check_hash_locked(const std::string& name, const gta6rt::shaderc_msl::ShaderEntry& e) {
+    if (!hash_checked_.insert(name).second) return;
+    ++stats_.fmix32_rows;
+    if (fmix32_index_ >= 0 && overlays_[std::size_t(fmix32_index_)].find(name) == &e) return;
+    const auto reads = [](const std::vector<std::pair<int, int>>& tables) {
+        for (const auto& t : tables)
+            if (t.first == int(bindless::table_binding)) return true;
+        return false;
+    };
+    if (!reads(e.tables) && !(e.split.present && reads(e.split.tables))) return;
+    const std::uint64_t n = ++stats_.stale_hash_rows;
+    if (n > 16 && (n & (n - 1)) != 0) return;
+    std::string from = "the store";
+    for (std::size_t i = 0; i < overlays_.size(); ++i)
+        if (overlays_[i].find(name) == &e) from = overlay_paths_[i];
+    std::fprintf(stderr, "[rt] d3d12-metal: fmix32 table: %s (row from %s) reads the descriptor table but is not in "
+                         "the fmix32 rebuild: its lookups hash with bare FNV-1a and miss (%llu such rows so far)\n",
+                 name.c_str(), from.c_str(), static_cast<unsigned long long>(n));
+}
+
 MetalShaders::Library MetalShaders::find(const std::string& name, const std::string& stage,
                                          std::function<void()> ready, bool* pending, std::string* error,
                                          const std::string& variant) {
@@ -161,6 +198,7 @@ MetalShaders::Library MetalShaders::find(const std::string& name, const std::str
     if (catalog_loaded_ && variant.empty())
         if (const auto* e = manifest_entry(name)) {
             ++stats_.store_hits;
+            if (stats_.fmix32_check) check_hash_locked(name, *e);
             return load_locked(catalog_.library_path(*e), error);
         }
     if (auto it = built_.find(job_key); it != built_.end()) return load_locked(it->second, error);

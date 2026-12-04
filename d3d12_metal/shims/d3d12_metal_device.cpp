@@ -11094,6 +11094,7 @@ public:
             bool pending = false;
             std::string error;
             if (i == 0 && split_mesh_) {
+                shaders.note_row(stage_names_[0]);
                 auto split = shaders.load_relative(split_mesh_lib_, &error);
                 auto object = split.library ? shaders.load_relative(split_object_lib_, &error) : split;
                 if (!split.library || !object.library) return fail(("split64 library: " + error).c_str());
@@ -13048,6 +13049,7 @@ public:
                         std::abort();
                     }
                     listed.insert(listed.begin(), fmix_overlay);
+                    config.fmix32_overlay = fmix_overlay;
                 }
                 for (const auto& one : listed) overlays += (overlays.empty() ? "" : ":") + one;
                 std::fprintf(stderr, "[rt] d3d12-metal: default shader overlays from %s (%zu listed%s)\n", manifest.c_str(),
@@ -21111,6 +21113,12 @@ void report_metal(DeviceState& d, const char* when) {
                      when, static_cast<unsigned long long>(s.store_hits), static_cast<unsigned long long>(s.libraries),
                      s.load_seconds, static_cast<unsigned long long>(s.queued), static_cast<unsigned long long>(s.built),
                      static_cast<unsigned long long>(s.build_failures), s.build_seconds);
+        if (s.fmix32_check)
+            std::fprintf(stderr,
+                         "[rt] d3d12-metal %s: fmix32 table: %llu rows checked, %llu outside the fmix32 rebuild read the "
+                         "table with bare FNV-1a\n",
+                         when, static_cast<unsigned long long>(s.fmix32_rows),
+                         static_cast<unsigned long long>(s.stale_hash_rows));
     }
     {
         std::lock_guard lock(PipelineState::mesh_route_mutex());

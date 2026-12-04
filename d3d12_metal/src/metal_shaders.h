@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,6 +36,10 @@ public:
         // Manifests (same root as `manifest`) whose rows replace the store's by name, the first listed winning:
         // d3d12_metal/tools/msl_overlay.py and msl_instrument.py write them.
         std::vector<std::string> overlays;
+        // The fmix32 rebuild's overlay (one of `overlays`) when the descriptor table hashes with fnv1a_fmix32, else
+        // empty. Set: a row served from any other manifest whose tables include the table binding probes with bare
+        // FNV-1a and misses every key; such rows are counted and the first ones named (stats().stale_hash_rows).
+        std::string fmix32_overlay;
     };
     MetalShaders(gpu::Device& device, Config config);
     ~MetalShaders();
@@ -60,10 +65,14 @@ public:
         return catalog_.find(name);
     }
     bool loaded() const { return catalog_loaded_; }
+    // The fmix32 check of `name`'s row for a library loaded without find() (the split64 route's mesh library).
+    void note_row(const std::string& name);
 
     struct Stats {
         std::uint64_t store_hits = 0, built = 0, build_failures = 0, queued = 0, libraries = 0;
         double build_seconds = 0, load_seconds = 0;
+        bool fmix32_check = false;
+        std::uint64_t fmix32_rows = 0, stale_hash_rows = 0;  // distinct rows checked; of them read the table with FNV-1a
     };
     Stats stats() const;
     void stop(unsigned wait_ms);
@@ -74,6 +83,7 @@ private:
         std::vector<std::function<void()>> waiters;
     };
     Library load_locked(const std::string& path, std::string* error);
+    void check_hash_locked(const std::string& name, const gta6rt::shaderc_msl::ShaderEntry& e);
     void builder();
     bool build(const std::string& name, const std::string& stage, const std::string& variant, std::string& metallib,
                std::string& error);
@@ -82,6 +92,9 @@ private:
     Config config_;
     gta6rt::shaderc_msl::Catalog catalog_;
     std::vector<gta6rt::shaderc_msl::Catalog> overlays_;
+    std::vector<std::string> overlay_paths_;
+    int fmix32_index_ = -1;
+    std::set<std::string> hash_checked_;
     bool catalog_loaded_ = false;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
