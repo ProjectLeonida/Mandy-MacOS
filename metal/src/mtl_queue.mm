@@ -1377,7 +1377,8 @@ private:
 // end (render: vertex start to fragment end) and waits for every encoder before it on its queue, so the times are
 // serialized; when those command buffers are done, the passes go to the log by key (kind, queue, attachments, first
 // pipeline), per presented frame.
-// GTA6RT_METAL_PASS_TIMING_TSV=<file>: one line per timed encoder as well. GTA6RT_METAL_PASS_TIMING_SERIAL=0: no waits.
+// GTA6RT_METAL_PASS_TIMING_TSV=<file>: one line per timed encoder as well ("%p" in the name: the process id).
+// GTA6RT_METAL_PASS_TIMING_SERIAL=0: no waits.
 // GTA6RT_METAL_PASS_TIMING_SPLIT=1: in the window an implicit render pass also ends where the pipeline changes, so each
 // segment is one pipeline's draws (each split adds a load and a store of the attachments); =2: from the second window.
 // GTA6RT_METAL_PASS_TIMING_MODES=<b|s|p>...: window k takes mode k % length (b: no waits, no splits, every command
@@ -1652,13 +1653,15 @@ private:
                     std::abort();
                 }
         }
-        if (const char* p = std::getenv("GTA6RT_METAL_PASS_TIMING_TSV"); p && *p) {
-            tsv_ = std::fopen(p, "w");
+        if (const char* v = std::getenv("GTA6RT_METAL_PASS_TIMING_TSV"); v && *v) {
+            std::string p = v;
+            for (std::size_t at; (at = p.find("%p")) != std::string::npos;) p.replace(at, 2, std::to_string(getpid()));
+            tsv_ = std::fopen(p.c_str(), "w");
             if (tsv_)
                 std::fprintf(tsv_, "window\tqueue\tcb\tindex\tkind\ttargets\tfirst\tlast\twork\tsize\tloads\tstores\tload_mib\t"
                                    "store_mib\tended_by\tsame_targets\tsplit_by\tissued\tnonempty\tgroups\tms\tvertex_ms\tfragment_ms\t"
                                    "mode\tt0\tt1\tt2\tt3\tcb_gpu_start\tcb_gpu_end\tcb_kernel_start\tclear_mib\n");
-            cb_tsv_ = std::fopen((std::string(p) + ".cb").c_str(), "w");
+            cb_tsv_ = std::fopen((p + ".cb").c_str(), "w");
             if (cb_tsv_)
                 std::fprintf(cb_tsv_, "cb\twindow\tqueue\tkey\tserial\tkernel_start\tkernel_end\tgpu_start\tgpu_end\tstatus\tsummary\t"
                                       "encoded_at\theld_ms\n"
