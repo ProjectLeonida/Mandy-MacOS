@@ -1643,8 +1643,15 @@ HANDLE open_title_file(const WCHAR* path) {
     return create_file_w()(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+std::atomic<uint32_t> g_staging_bytes{0};
+uint64_t staging_bytes_now() { return g_staging_bytes.load(std::memory_order_relaxed); }
+
 class Factory final : public IDStorageFactoryX2 {
 public:
+    Factory() {
+        g_staging_bytes.store(staging_size_, std::memory_order_relaxed);
+        rt::xmem::set_directstorage_used_fn(&staging_bytes_now);
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
@@ -1729,6 +1736,7 @@ public:
         std::lock_guard lock(stats().mutex);
         if (stats().live_queues || stats().s.CurrentOpenFileCount) return E_DSTORAGE_STAGING_BUFFER_LOCKED;
         staging_size_ = size;  // there is no staging buffer here; the size is only kept
+        g_staging_bytes.store(size, std::memory_order_relaxed);
         return S_OK;
     }
 

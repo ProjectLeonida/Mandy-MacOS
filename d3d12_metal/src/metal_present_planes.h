@@ -58,6 +58,12 @@ private:
     bool ensure_swapchain();
     std::int32_t submit(const gpu::PresentDesc& desc);
     void after_present();
+    std::int32_t present_now(ResourceId source, std::uint32_t sync_interval, const PresentRect* rect);
+    std::int32_t present_planes_now(const PresentPlanes& planes, std::uint32_t sync_interval);
+    std::int32_t ordered(const ResourceId* sources, std::uint32_t count, std::function<std::int32_t()> job);
+    void run_ordered(std::uint64_t upto);
+    struct Order;
+    std::unique_ptr<Order> order_;
 
     MetalContext& context_;
     MetalQueue& queue_;

@@ -117,6 +117,8 @@ struct BlockHeader {
     size_t size;
 };
 
+std::atomic<uint64_t> g_heap_live{0};
+
 void* allocate_block(size_t size) {
     size = size ? size : 1;
     const size_t extra = kAlign + sizeof(BlockHeader);
@@ -127,11 +129,15 @@ void* allocate_block(size_t size) {
     auto* header = reinterpret_cast<BlockHeader*>(user) - 1;
     header->raw = raw;
     header->size = size;
+    g_heap_live.fetch_add(size, std::memory_order_relaxed);
     return reinterpret_cast<void*>(user);
 }
 
 void free_block(void* p) {
-    if (p) std::free((reinterpret_cast<BlockHeader*>(p) - 1)->raw);
+    if (!p) return;
+    auto* header = reinterpret_cast<BlockHeader*>(p) - 1;
+    g_heap_live.fetch_sub(header->size, std::memory_order_relaxed);
+    std::free(header->raw);
 }
 
 void note_attributes(const char* api, uint64_t attributes, size_t size) {
@@ -1393,15 +1399,137 @@ size_t WINAPI XMemVirtualQuery(void* process, const void* address, void* out) {
     return n;
 }
 
+enum class StatsMode { Off, Console, ConsoleXmem };
+
+StatsMode stats_mode() {
+    static const StatsMode mode = [] {
+        const char* v = gta6rt_env_get("GTA6RT_XMEM_STATS");
+        if (!v || !*v || !std::strcmp(v, "0") || !std::strcmp(v, "off")) return StatsMode::Off;
+        if (!std::strcmp(v, "console")) return StatsMode::Console;
+        if (!std::strcmp(v, "console-xmem")) return StatsMode::ConsoleXmem;
+        RTLOG(WARN, "xmem: GTA6RT_XMEM_STATS=%s is not off, console or console-xmem: statistics stay as before", v);
+        return StatsMode::Off;
+    }();
+    return mode;
+}
+
+std::atomic<rt::xmem::DirectStorageUsedFn> g_directstorage_used{nullptr};
+
+constexpr uint64_t kStandardBandwidthBytes = 94ull << 20;
+constexpr size_t kWorkingSetStatsBytes = 120;
+
+struct TitleUsage {
+    uint64_t physical_pages = 0, committed_view_bytes = 0, heap_bytes = 0, graphics_bytes = 0, directstorage_bytes = 0;
+    uint64_t xmem_bytes() const { return physical_pages * rt::xmem::kPhysicalPageSize + committed_view_bytes + heap_bytes; }
+};
+
+TitleUsage measure_title_usage() {
+    static std::mutex cache_mutex;
+    static uint64_t cached_views = 0, cached_graphics = 0, cached_at = 0;
+    TitleUsage u;
+    {
+        const std::lock_guard lock(g_mutex);
+        u.physical_pages = g_pages.size();
+    }
+    u.heap_bytes = g_heap_live.load(std::memory_order_relaxed);
+    if (const auto fn = g_directstorage_used.load(std::memory_order_acquire)) u.directstorage_bytes = fn();
+    // The committed-view scan and the graphics ledger cost milliseconds: refreshed once a second.
+    const std::lock_guard cache_lock(cache_mutex);
+    const uint64_t now = now_ns();
+    if (!cached_at || now - cached_at >= 1000000000ull) {
+        uint64_t views = 0;
+        {
+            const std::lock_guard lock(g_mutex);
+            for (const auto& [base, run] : g_runs)
+                for (const uint8_t st : run.state)
+                    if ((st & kViewBit) && !(st & kDecommittedBit)) ++views;
+        }
+        cached_views = views * kSmallPage;
+        cached_graphics = 0;
+        task_vm_info_data_t vi;
+        mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vi), &n) == KERN_SUCCESS &&
+            n >= TASK_VM_INFO_REV3_COUNT)
+            cached_graphics = static_cast<uint64_t>(std::max<int64_t>(0, vi.ledger_tag_graphics_footprint));
+        cached_at = now;
+    }
+    u.committed_view_bytes = cached_views;
+    u.graphics_bytes = cached_graphics;
+    return u;
+}
+
+uint64_t title_limit_bytes() {
+    uint64_t limit = 7776ull << 20;
+    if (const char* env = gta6rt_env_get("LEONIDA_TITLE_MEMORY_MB")) {
+        if (*env != '-' && *env != '+') {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long long mib = std::strtoull(env, &end, 10);
+            if (errno == 0 && end != env && *end == '\0' && mib > 0) limit = std::clamp<unsigned long long>(mib, 2048, 65536) << 20;
+        }
+    }
+    return limit;
+}
+
+// A query's answer is logged at most once per `period_s`; the call number counts every query.
+void note_stats_query(const char* what, uint32_t kind, uint64_t limit, uint64_t used, const TitleUsage* u, uint64_t period_s) {
+    static std::atomic<uint64_t> calls{0};
+    static std::atomic<uint64_t> last{0};
+    const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t now = now_ns();
+    uint64_t prev = last.load(std::memory_order_relaxed);
+    if (prev && now - prev < period_s * 1000000000ull) return;
+    if (!last.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+    if (u)
+        RTLOG(INFO, "xmem: %s #%llu kind 0x%x mode %s: limit %llu MiB used %llu MiB (physical pages %llu = %llu MiB, committed "
+                    "views %llu MiB, heap %llu MiB, graphics %llu MiB, directstorage %llu MiB)",
+              what, static_cast<unsigned long long>(n), kind, stats_mode() == StatsMode::Console ? "console" : "console-xmem",
+              static_cast<unsigned long long>(limit >> 20), static_cast<unsigned long long>(used >> 20),
+              static_cast<unsigned long long>(u->physical_pages), static_cast<unsigned long long>(u->physical_pages >> 4),
+              static_cast<unsigned long long>(u->committed_view_bytes >> 20), static_cast<unsigned long long>(u->heap_bytes >> 20),
+              static_cast<unsigned long long>(u->graphics_bytes >> 20), static_cast<unsigned long long>(u->directstorage_bytes >> 20));
+    else
+        RTLOG(INFO, "xmem: %s #%llu kind 0x%x mode off: limit %llu MiB used %llu MiB", what, static_cast<unsigned long long>(n), kind,
+              static_cast<unsigned long long>(limit >> 20), static_cast<unsigned long long>(used >> 20));
+}
+
 // BOOL XMemGetWorkingSetStatistics(UINT32 kind, XMEM_WORKING_SET_STATISTICS* stats): +0 the title's memory limit, +8 the
 // working set (measured at the seven FSR call sites; kind 0x20000001 is not decoded). LEONIDA_TITLE_MEMORY_MB
 // (2048..65536) overrides the limit.
+// GTA6RT_XMEM_STATS=console (or console-xmem): the whole 120-byte structure of the reference, with the title
+// partition's limit and the title's own usage (XMem physical pages and committed pool memory, the XMemAlloc heap and,
+// for console, the process graphics ledger) instead of the host's RAM and resident size; every field the host cannot
+// know is 0. The flags are not decoded, so every call answers the title partition.
 int WINAPI XMemGetWorkingSetStatistics(uint32_t kind, void* stats) {
-    (void)kind;
     if (!stats) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true, std::memory_order_relaxed)) RTLOG(WARN, "xmem: XMemGetWorkingSetStatistics(nullptr) -> FALSE");
         return 0;
+    }
+    const StatsMode mode = stats_mode();
+    if (mode != StatsMode::Off) {
+        const TitleUsage u = measure_title_usage();
+        const uint64_t limit = title_limit_bytes();
+        const uint64_t used = u.xmem_bytes() + (mode == StatsMode::Console ? u.graphics_bytes : 0);
+        static std::atomic<uint64_t> peak{0};
+        uint64_t seen = peak.load(std::memory_order_relaxed);
+        while (used > seen && !peak.compare_exchange_weak(seen, used, std::memory_order_relaxed)) {}
+        const uint64_t optimal_limit = limit > kStandardBandwidthBytes ? limit - kStandardBandwidthBytes : 0;
+        const uint64_t optimal_used = std::min(used, optimal_limit);
+        const uint32_t pages = static_cast<uint32_t>(std::min<uint64_t>(u.physical_pages, UINT32_MAX));
+        const uint32_t directstorage = static_cast<uint32_t>(std::min<uint64_t>(u.directstorage_bytes, UINT32_MAX));
+        const uint64_t peak_now = std::max(peak.load(std::memory_order_relaxed), used);
+        auto* bytes = static_cast<uint8_t*>(stats);
+        std::memset(bytes, 0, kWorkingSetStatsBytes);
+        std::memcpy(bytes + 0, &limit, 8);
+        std::memcpy(bytes + 8, &used, 8);
+        std::memcpy(bytes + 36, &pages, 4);
+        std::memcpy(bytes + 40, &optimal_limit, 8);
+        std::memcpy(bytes + 48, &optimal_used, 8);
+        std::memcpy(bytes + 80, &directstorage, 4);
+        std::memcpy(bytes + 88, &peak_now, 8);
+        note_stats_query("XMemGetWorkingSetStatistics", kind, limit, used, &u, 10);
+        return 1;
     }
     uint64_t total = 0;
     size_t n = sizeof total;
@@ -1426,6 +1554,7 @@ int WINAPI XMemGetWorkingSetStatistics(uint32_t kind, void* stats) {
     std::memset(bytes, 0, 16);
     std::memcpy(bytes, &total, 8);
     std::memcpy(bytes + 8, &working_set, 8);
+    note_stats_query("XMemGetWorkingSetStatistics", kind, total, working_set, nullptr, 60);
     return 1;
 }
 
@@ -1748,6 +1877,8 @@ std::vector<std::pair<uintptr_t, uint64_t>> window_ranges() {
     for (const auto& [base, w] : g_windows) out.emplace_back(base, w.size);
     return out;
 }
+
+void set_directstorage_used_fn(DirectStorageUsedFn fn) { g_directstorage_used.store(fn, std::memory_order_release); }
 
 size_t live_physical_pages() {
     const std::lock_guard lock(g_mutex);

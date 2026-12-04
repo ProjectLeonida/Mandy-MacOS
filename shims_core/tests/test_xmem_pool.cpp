@@ -1,6 +1,7 @@
 // The title pool (xmem.h, GTA6RT_METAL_TITLE_POOL=1): run as `GTA6RT_METAL_TITLE_POOL=1 shims_core_test xmem`. Without
 // the switch these cases check that nothing is pool-backed (the default path).
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -254,4 +255,51 @@ TEST(xmem_32bit_reservation_uses_the_low_range_held_at_start) {
         CHECK(at + (4u << 20) <= (uint64_t{1} << 32) || rt::xmem::low32_placed_above() > 0);
         call<int>(kK, "VirtualFree", p, size_t{0}, kRelease);
     }
+}
+
+// GTA6RT_XMEM_STATS=console shims_core_test xmem_working_set: the whole structure; without it only the first 16 bytes.
+TEST(xmem_working_set_statistics_struct) {
+    const char* mode = std::getenv("GTA6RT_XMEM_STATS");
+    const bool console = mode && (!std::strcmp(mode, "console") || !std::strcmp(mode, "console-xmem"));
+    uint64_t count = 8, pages[8] = {};
+    CHECK_EQ(call<int>(kX, "XMemAllocatePhysicalPages", uint64_t{0}, &count, pages), 1);
+    void* block = call<void*>(kX, "XMemAlloc", size_t{1 << 20}, uint64_t{0});
+    uint8_t buf[160];
+    std::memset(buf, 0xcd, sizeof buf);
+    CHECK_EQ(call<int>(kX, "XMemGetWorkingSetStatistics", 1u, buf), 1);
+    uint64_t limit = 0, used = 0, optimal_limit = 0, optimal_used = 0, peak = 0;
+    uint32_t physical = 0;
+    std::memcpy(&limit, buf, 8);
+    std::memcpy(&used, buf + 8, 8);
+    std::memcpy(&physical, buf + 36, 4);
+    std::memcpy(&optimal_limit, buf + 40, 8);
+    std::memcpy(&optimal_used, buf + 48, 8);
+    std::memcpy(&peak, buf + 88, 8);
+    if (!console) {
+        CHECK(buf[16] == 0xcd && buf[119] == 0xcd);
+    } else {
+        CHECK(buf[120] == 0xcd && buf[159] == 0xcd);
+        CHECK(limit >= (2ull << 30) && limit <= (64ull << 30));
+        CHECK(used >= 8 * kPage + (1u << 20));
+        CHECK(physical >= 8);
+        CHECK(peak >= used);
+        CHECK(optimal_limit < limit && optimal_used <= used);
+        for (int off : {16, 24, 32, 56, 64, 72, 76, 84, 96, 100, 104, 112}) {
+            uint64_t word = 0;
+            std::memcpy(&word, buf + off, off == 32 || off == 72 || off == 76 || off == 84 || off == 96 || off == 100 ? 4 : 8);
+            CHECK_EQ(word, 0u);
+        }
+        const uint32_t before = physical;
+        uint64_t more = 4, extra[4] = {};
+        CHECK_EQ(call<int>(kX, "XMemAllocatePhysicalPages", uint64_t{0}, &more, extra), 1);
+        uint8_t again[160];
+        std::memset(again, 0xcd, sizeof again);
+        CHECK_EQ(call<int>(kX, "XMemGetWorkingSetStatistics", 1u, again), 1);
+        uint32_t after = 0;
+        std::memcpy(&after, again + 36, 4);
+        CHECK_EQ(after, before + 4);
+        call<int>(kX, "XMemFreePhysicalPages", more, static_cast<const uint64_t*>(extra));
+    }
+    call<void>(kX, "XMemFree", block, uint64_t{0});
+    call<int>(kX, "XMemFreePhysicalPages", count, static_cast<const uint64_t*>(pages));
 }

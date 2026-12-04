@@ -582,6 +582,10 @@ public:
         PinFn pin;
     };
     bool relay_gate(gpu::Fence* gate, std::uint64_t value, const std::vector<ExtraWait>& writers);
+    // The list-value census: operations held or handed to the release worker, their lists, the IR bytes of those
+    // lists, the pins they keep, and the pins kept until submitted work completes. False (out untouched) while
+    // another thread has the queue's state.
+    bool hold_census(std::uint64_t (&out)[5]);
     void marker(DebugMarker::Kind kind, const char* label);
     ReplayResult take_held_failure() {
         return static_cast<ReplayResult>(held_failure_.exchange(static_cast<int>(ReplayResult::success)));

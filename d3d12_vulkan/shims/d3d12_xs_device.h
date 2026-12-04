@@ -440,6 +440,143 @@ inline constexpr unsigned console_to_pc_list_slot(unsigned slot) {
     return kListNotForwarded;
 }
 
+// Console-only list slots of the newer layout, named from the shape of the title's arguments (no documented vtable
+// order backs these). Each forward is opt-in: GTA6RT_XS_SLOT_<n>=1, or GTA6RT_XS_SLOTS=all for every one. Off, the
+// slots return 0 with no effect, as before; a census of every unmapped slot is always on (log only).
+inline constexpr unsigned kConsoleListCopyMemory = 62;      // CopyMemoryToMemoryX(dst VA, src VA, bytes, flags)
+inline constexpr unsigned kConsoleListDepthBounds = 70;     // OMSetDepthBoundsX(float min, float max)
+inline constexpr unsigned kConsoleListCopyResourceX = 86;   // CopyResourceX(dst, src, copy flags)
+inline constexpr unsigned kConsoleListDispatchShaped = 129; // DispatchMesh(x, 1, 1), or DispatchX(x, y, z, flags)
+inline constexpr unsigned kConsoleListSyncTop = 131;        // SyncTopOfPipeX(sync, control, base, size)
+inline constexpr unsigned kConsoleListSyncBottom = 132;     // SyncBottomOfPipeX(sync, control, base, size)
+
+// Sync flag bits after which later work sees earlier work: CS/VS/PS partial flushes, stream-out and colour/depth block
+// flushes, the cache invalidates and writebacks (K$, I$, GL0/GL1/GL2, metadata), block coherency and invalidates,
+// PFP_SYNC_ME, SYNC_CPDMA and IDLE. Only the range/margin modifiers (0x2, 0x8, 0x1000) order nothing by themselves.
+inline constexpr std::uint32_t kConsoleSyncPartialFlushes = 0x00700000u;
+inline constexpr std::uint32_t kConsoleSyncBlockFlushes = 0x188c0000u;
+inline constexpr std::uint32_t kConsoleSyncCacheOps = 0x0000cfb1u;
+inline constexpr std::uint32_t kConsoleSyncCoherency = 0x67000000u;
+inline constexpr std::uint32_t kConsoleSyncPfpSyncMe = 0x00000040u;
+inline constexpr std::uint32_t kConsoleSyncCpdma = 0x00020000u;
+inline constexpr std::uint32_t kConsoleSyncIdle = 0x80000000u;
+inline constexpr std::uint32_t kConsoleSyncBarrierBits = kConsoleSyncPartialFlushes | kConsoleSyncBlockFlushes |
+                                                        kConsoleSyncCacheOps | kConsoleSyncCoherency |
+                                                        kConsoleSyncPfpSyncMe | kConsoleSyncCpdma | kConsoleSyncIdle;
+inline constexpr bool console_sync_is_barrier(std::uint32_t sync_flags) {
+    return (sync_flags & kConsoleSyncBarrierBits) != 0;
+}
+
+// Copy flags that steer only the console's compression and copy engine (decompress/expand, HTILE resummarize or
+// invalidate, DCC eliminate, FMASK gather, clear propagation, CP DMA): the bytes copied are the same. The sample-to-
+// channel flags (0x80, 0x100, 0x180, 0x200) change what lands and are not modelled.
+inline constexpr std::uint32_t kConsoleCopyFlagsHintOnly = 0x1c70u;
+inline constexpr bool console_copy_flags_plain(std::uint32_t flags) {
+    return (flags & ~kConsoleCopyFlagsHintOnly) == 0;
+}
+
+// Slot 62 read as CopyMemoryToMemoryX: two addresses, a byte count up to 256 MiB, a flag word of hints only. The
+// other reading of the same words (Write64BitValueBottomOfPipe2X: value, 2X sync flags, control) is refused.
+inline constexpr std::uint64_t kConsoleCopyMemoryMaxBytes = 256ull << 20;
+inline constexpr bool console_copy_memory_shape(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes,
+                                                std::uint64_t flags) {
+    return dst && src && bytes && bytes <= kConsoleCopyMemoryMaxBytes &&
+           console_copy_flags_plain(static_cast<std::uint32_t>(flags));
+}
+// The sync flags a 2X bottom-of-pipe write accepts (GL0/GL1/GL2 and metadata cache operations).
+inline constexpr std::uint32_t kConsoleWrite2xSyncFlags = 0x0000cb30u;
+
+// Slot 129 by the pipeline bound when it is called: a compute pipeline makes it DispatchX (its fourth word is the
+// dispatch flags: thread-count dimensions 0x20 and ordered append 0x8 are not modelled), a pipeline with a mesh or
+// amplification stage makes it DispatchMesh (Y and Z must be 1 on the console). Anything else is refused.
+enum class ConsolePsoKind : unsigned char { none, compute, graphics, mesh, unknown };
+enum class ConsoleDispatchRoute : unsigned char { dispatch, dispatch_mesh, refuse };
+inline constexpr std::uint32_t kConsoleDispatchUnmodelledFlags = 0x28u;
+inline constexpr ConsoleDispatchRoute console_dispatch_route(ConsolePsoKind kind, std::uint64_t x, std::uint64_t y,
+                                                             std::uint64_t z, std::uint64_t flags) {
+    if (x > 65535 || y > 65535 || z > 65535) return ConsoleDispatchRoute::refuse;
+    if (kind == ConsolePsoKind::compute)
+        return (static_cast<std::uint32_t>(flags) & kConsoleDispatchUnmodelledFlags) ? ConsoleDispatchRoute::refuse
+                                                                                      : ConsoleDispatchRoute::dispatch;
+    if (kind == ConsolePsoKind::mesh)
+        return y == 1 && z == 1 ? ConsoleDispatchRoute::dispatch_mesh : ConsoleDispatchRoute::refuse;
+    return ConsoleDispatchRoute::refuse;
+}
+
+// A console pipeline stream numbers its subobjects one lower than the PC from 24 on (rt::d3d12_xs::pc_stream_type,
+// which the device source checks this against).
+inline constexpr unsigned console_stream_type(unsigned raw, bool console) {
+    return console && raw >= 23 && raw < 63 ? raw + 1 : raw;
+}
+
+// Whether a pipeline state stream (as kept on a PSO) is a mesh pipeline: a mesh or amplification stage with code and no
+// vertex stage with code. 1 yes, 0 no, -1 the stream does not walk (a subobject type not modelled, or entries that do
+// not end at `size`). Entries are a 4-byte type, the payload at its natural alignment, the next entry 8-aligned.
+inline int console_stream_mesh_stage(const unsigned char* stream, std::size_t size, bool console) {
+    struct Layout {
+        unsigned type;
+        std::size_t bytes, align;
+    };
+    static constexpr std::size_t kCode = sizeof(D3D12_SHADER_BYTECODE);
+    static constexpr Layout kLayouts[] = {
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, 8, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, kCode, 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, sizeof(D3D12_STREAM_OUTPUT_DESC), 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, sizeof(D3D12_BLEND_DESC), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, 4, 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, sizeof(D3D12_RASTERIZER_DESC), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, sizeof(D3D12_DEPTH_STENCIL_DESC), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, sizeof(D3D12_INPUT_LAYOUT_DESC), 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, 4, 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, 4, 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, sizeof(D3D12_RT_FORMAT_ARRAY), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, 4, 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sizeof(DXGI_SAMPLE_DESC), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, 4, 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, sizeof(D3D12_CACHED_PIPELINE_STATE), 8},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, 4, 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, sizeof(D3D12_DEPTH_STENCIL_DESC1), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2, sizeof(D3D12_DEPTH_STENCIL_DESC2), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1, sizeof(D3D12_RASTERIZER_DESC1), 4},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2, sizeof(D3D12_RASTERIZER_DESC2), 4},
+    };
+    const auto layout = [](unsigned type, std::size_t& bytes, std::size_t& align) {
+        for (const Layout& l : kLayouts)
+            if (l.type == type) return bytes = l.bytes, align = l.align, true;
+        return false;
+    };
+    const auto up = [](std::size_t v, std::size_t a) { return (v + a - 1) / a * a; };
+    const auto has_code = [&](std::size_t payload) {
+        D3D12_SHADER_BYTECODE code{};
+        __builtin_memcpy(&code, stream + payload, sizeof code);
+        return code.pShaderBytecode && code.BytecodeLength;
+    };
+    bool mesh = false, vertex = false;
+    std::size_t off = 0;
+    while (off < size) {
+        if (size - off < 4) return -1;
+        unsigned type;
+        __builtin_memcpy(&type, stream + off, 4);
+        type = console_stream_type(type, console);
+        std::size_t bytes = 0, align = 1;
+        if (!layout(type, bytes, align)) return -1;
+        const std::size_t payload = up(off + 4, align);
+        if (payload > size || bytes > size - payload) return -1;
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
+            mesh = mesh || has_code(payload);
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) vertex = vertex || has_code(payload);
+        off = up(payload + bytes, 8);
+    }
+    return off == size ? int(mesh && !vertex) : -1;
+}
+
 // Console list memory writes and waits (docs/d3d12_xs_console_abi.md §5.5; the runtime side is
 // d3d12_xs_list_values.h). `write32(address, value, flush, flags)` and `write64(address, value, flush, flags)` store a
 // value once the work before them has run (write64 flag 1 stores the GPU timestamp, 2 the system one);

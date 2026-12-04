@@ -1211,6 +1211,12 @@ int main() {
     SetEnvironmentVariableA("LEONIDA_PACKAGED", nullptr);
 
     using AppMemoryLimitFn = uint64_t(__stdcall*)();
+    auto app_mem_usage = get<AppMemoryLimitFn>("XSystemGetAppMemoryUsage");
+    SetEnvironmentVariableA("GTA6RT_XMEM_STATS", nullptr);
+    check(app_mem_usage != nullptr && app_mem_usage() == 0, "XSystemGetAppMemoryUsage is 0 without GTA6RT_XMEM_STATS");
+    SetEnvironmentVariableA("GTA6RT_XMEM_STATS", "console");
+    check(app_mem_usage() == 0, "XSystemGetAppMemoryUsage is 0 when no xmem shim answers the statistics");
+    SetEnvironmentVariableA("GTA6RT_XMEM_STATS", nullptr);
     auto app_mem_limit = get<AppMemoryLimitFn>("XSystemGetAppMemoryUsageLimit");
     check(app_mem_limit != nullptr, "XSystemGetAppMemoryUsageLimit is registered");
     if (app_mem_limit) {

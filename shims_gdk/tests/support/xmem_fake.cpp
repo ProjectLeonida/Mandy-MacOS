@@ -24,6 +24,8 @@ uint64_t g_next_frame = 1;
 
 namespace rt::xmem {
 
+void set_directstorage_used_fn(DirectStorageUsedFn) {}
+
 bool transfer_physical(std::span<const std::uint64_t> pages, std::uint16_t offset, std::span<std::uint8_t> staging,
                        bool write) {
     std::lock_guard lock(g_mu);

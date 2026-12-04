@@ -105,7 +105,8 @@ TEST(xmem_heap_blocks_are_64_aligned_and_cross_freeable) {
     CHECK_EQ(call<int>(kX, "XMemTransferMemory", 1u, size_t{2u << 20}), 1);
     uint64_t stats[16] = {};
     CHECK_EQ(call<int>(kX, "XMemGetWorkingSetStatistics", 0x20000001u, stats), 1);
-    CHECK(stats[0] >= (2ull << 30) && stats[1] > 0);
+    const char* stats_mode = std::getenv("GTA6RT_XMEM_STATS");
+    CHECK(stats[0] >= (2ull << 30) && (stats[1] > 0 || (stats_mode && *stats_mode && std::strcmp(stats_mode, "0") && std::strcmp(stats_mode, "off"))));
     CHECK_EQ(call<int>(kX, "XMemGetWorkingSetStatistics", 0x20000001u, static_cast<void*>(nullptr)), 0);
 }
 

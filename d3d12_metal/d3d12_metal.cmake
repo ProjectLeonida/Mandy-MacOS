@@ -23,7 +23,8 @@ set(_overlay_pairs
   "${D3D12VK_DIR}/shims/d3d12_pipeline_compile.h|${D3D12MTL_DIR}/src/metal_pipeline_compile.h"
   "${D3D12VK_DIR}/src/vulkan_present.h|${D3D12MTL_DIR}/src/metal_present_planes.h"
   "${D3D12VK_DIR}/src/vulkan_backend.h|${D3D12MTL_DIR}/src/metal_context.h"
-  "${D3D12VK_DIR}/shims/d3d12_xs_list_values.h|${D3D12MTL_DIR}/shims/d3d12_xs_list_values.h")
+  "${D3D12VK_DIR}/shims/d3d12_xs_list_values.h|${D3D12MTL_DIR}/shims/d3d12_xs_list_values.h"
+  "${D3D12VK_DIR}/src/frame_pacer.h|${D3D12MTL_DIR}/src/frame_pacer.h")
 set(_roots "")
 foreach(_pair IN LISTS _overlay_pairs)
   string(REPLACE "|" ";" _p "${_pair}")
@@ -40,7 +41,6 @@ file(CONFIGURE OUTPUT "${_overlay}" CONTENT
 
 set(D3D12MTL_UPSTREAM_SOURCES
   ${D3D12VK_DIR}/shims/d3d12_xs_device.cpp
-  ${D3D12VK_DIR}/shims/d3d12_xs.cpp
   ${D3D12VK_DIR}/shims/xbox_present.cpp
   ${D3D12VK_DIR}/shims/package_splash.cpp)
 set(D3D12MTL_UPSTREAM_PLATFORM
@@ -53,6 +53,7 @@ set(D3D12MTL_UPSTREAM_PLATFORM
   ${D3D12VK_DIR}/platform/title_memory_probe.cpp
   ${D3D12VK_DIR}/platform/fault_guard.cpp)
 set(D3D12MTL_FORKED_SOURCES
+  ${D3D12MTL_DIR}/shims/d3d12_xs.cpp
   ${D3D12MTL_DIR}/shims/d3d12_com.cpp
   ${D3D12MTL_DIR}/shims/d3d12_metal_device.cpp
   ${D3D12MTL_DIR}/shims/dxgi_com.cpp)

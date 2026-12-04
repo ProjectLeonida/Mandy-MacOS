@@ -888,6 +888,28 @@ bool MetalQueue::relay_gate(gpu::Fence* gate, std::uint64_t value, const std::ve
     return attach(waits_, wait_values_, wait_pins_);
 }
 
+bool MetalQueue::hold_census(std::uint64_t (&out)[5]) {
+    std::unique_lock state(state_mutex_, std::try_to_lock);
+    if (!state) return false;
+    std::uint64_t ops = 0, lists = 0, bytes = 0, pins = 0;
+    const auto count = [&](const std::deque<Deferred>& queue) {
+        for (const Deferred& op : queue) {
+            ++ops;
+            lists += op.lists.size();
+            for (const CommandList& list : op.lists) bytes += list.commands().size_bytes();
+            pins += op.pins.size() + op.wait_pins.size();
+        }
+    };
+    count(held_);
+    count(ready_);
+    out[0] = ops;
+    out[1] = lists;
+    out[2] = bytes;
+    out[3] = pins;
+    out[4] = pin_queue_.size() + retired_pins_.size();
+    return true;
+}
+
 void MetalQueue::marker(DebugMarker::Kind kind, const char*) {
     (void)kind;
 }

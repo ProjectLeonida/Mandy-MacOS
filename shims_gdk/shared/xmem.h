@@ -65,6 +65,10 @@ bool commit_physical_pages(const std::uint64_t* page_array, std::size_t count);
 // read-only with no guard to reopen them are made writable again. True when such a page there is writable now.
 bool reopen_unowned(std::uintptr_t begin, std::uintptr_t end);
 
+// DirectStorage's staging buffer bytes for XMemGetWorkingSetStatistics (shims_core's xmem.cpp); no function reports 0.
+using DirectStorageUsedFn = std::uint64_t (*)();
+void set_directstorage_used_fn(DirectStorageUsedFn fn);
+
 // Copy a validated DirectStorage staging buffer through the page table. The page list has
 // one frame number per 64 KiB page. All pages are resolved before a write starts.
 bool transfer_physical(std::span<const std::uint64_t> pages, std::uint16_t offset,

@@ -51,6 +51,14 @@
 //   writer) by queue kind, the producer's write landing after such a release is timed, and the counts go to the 10 s
 //   summary and to leonida::value_wait_tally (the present check prints them per world frame).
 // - GTA6RT_METAL_WAIT_LOG=N: the first N gate outcomes, one line each, with a steady-clock time.
+// - GTA6RT_METAL_WAIT_STRICT=1 (implies WAIT_WRITER and WAIT_RELAY): the console's rule, a wait never times out,
+//   whoever writes its value (a list write, the CPU, a writer this layer drops). A gate opens when memory compares
+//   true or a GPU relay takes it over; no demotion. A gate shut 2 s is logged, and again every 2 s; at
+//   GTA6RT_METAL_WAIT_STRICT_CAP_MS (default 10000) it opens with a STRICT CAP line (a bug to chase, not a mode), and
+//   an address capped twice gets the upstream timeout from then on. The relay is also tried on the thread that adds
+//   a matching write, so the consumer is replayed while the producer runs.
+// - Census, log only, always: per 10 s window, the gates opened by outcome and by how long they stood, and the work
+//   each queue holds (operations, lists, IR bytes, pins).
 
 #include <windows.h>
 #include <d3d12.h>
@@ -82,6 +90,9 @@ namespace rt::d3d12::metal_gates {
 // `value` also waits on each writer fence; false while that is not possible yet.
 bool relay(ID3D12CommandQueue* queue, ID3D12Fence* gate, std::uint64_t value, ID3D12Fence* const* fences,
            const std::uint64_t* values, std::size_t count);
+// The work `queue`'s Metal layer holds now: out[0] operations, [1] lists, [2] IR bytes of those lists, [3] pins they
+// keep, [4] pins kept until submitted work completes. False when the queue is busy (not waited for) or unknown.
+bool held_work(ID3D12CommandQueue* queue, std::uint64_t* out, std::size_t count);
 }  // namespace rt::d3d12::metal_gates
 
 namespace rt::d3d12_xs::list_values {
@@ -392,9 +403,11 @@ public:
         if (writes.empty() || exiting_.load(std::memory_order_relaxed)) return;  // stop(): see there
         {
             std::lock_guard lock(mutex_);
+            note_queue(queue);
             writes_.push_back({std::move(queue), value, std::move(writes)});
         }
         start_or_settle();
+        if (strict_ && relay_on_ && releaser_ && !stop_.load(std::memory_order_relaxed)) relay_now();
     }
 
     // The queue waits on `queue->gate` for `value`: signalled once every wait is met, or the gate timed out. Its
@@ -403,6 +416,8 @@ public:
         if (exiting_.load(std::memory_order_relaxed)) return;  // stop(): never signalled, see there
         {
             std::lock_guard lock(mutex_);
+            note_queue(queue);
+            if (strict_) for (const Wait& wait : waits) strict_check(wait);
             Gate gate;
             gate.queue = std::move(queue);
             gate.value = value;
@@ -542,7 +557,8 @@ private:
         bool started = false;          // the gates before it on its queue have opened: its time runs
         bool cut_short = false;        // given the short timeout
         bool held = false;             // kept shut past its time for a known writer (GTA6RT_METAL_WAIT_WRITER)
-        std::uint64_t after = 0;       // action gates: the queue's `written` value the action runs behind
+        unsigned watched = 0;          // GTA6RT_METAL_WAIT_STRICT: watchdog lines said for it
+        std::uint64_t after = 0;      // action gates: the queue's `written` value the action runs behind
         std::function<void()> action;  // null: a memory wait
     };
     struct Release {
@@ -577,6 +593,20 @@ private:
         std::atomic<std::uint64_t> held{0}, held_met{0}, held_capped{0}, held_ms_max{0}, relayed{0};
         std::atomic<std::uint64_t> open[3]{}, open_kind[3]{}, late{0}, late_ms_sum{0}, late_ms_max{0};
     };
+    static constexpr unsigned kStrictCapMs = 10000;
+    static constexpr unsigned kStrictWatchMs = 2000;
+    static constexpr std::size_t kMaxQueues = 16;     // queues the census asks for their held work
+    static constexpr std::size_t kBuckets = 9;        // how long a gate stood: <1, <4, <16, <64, <200, <1000, <2000,
+                                                      // <10000 ms, longer
+    // Since the last 10 s line (the census) and over the run (strict mode).
+    struct WindowCounters {
+        std::atomic<std::uint64_t> opened{0}, met{0}, relayed{0}, relayed_at_write{0}, unmet{0}, capped{0};
+        std::atomic<std::uint64_t> stood[kBuckets]{};
+    };
+    struct StrictCounters {
+        std::atomic<std::uint64_t> watched{0}, capped{0}, fallback{0}, relayed_at_write{0}, misaligned{0},
+            unreadable{0};
+    };
 
     Pump() {
         wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -601,12 +631,38 @@ private:
         if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_RELAY") == 0 && std::strcmp(text, "1") == 0)
             relay_on_ = writer_cap_ms_ != 0;
         text[0] = 0;
+        if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_STRICT") == 0 && text[0]) {
+            if (std::strcmp(text, "1") == 0) {
+                strict_ = true;
+                text[0] = 0;
+                if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_STRICT_CAP_MS") == 0 && text[0]) {
+                    const unsigned long parsed = std::strtoul(text, nullptr, 10);
+                    if (parsed >= 100 && parsed <= 600000)
+                        strict_cap_ms_ = static_cast<unsigned>(parsed);
+                    else
+                        std::fprintf(stderr, "[rt] d3d12_xs: GTA6RT_METAL_WAIT_STRICT_CAP_MS=%s is not 100..600000 ms; "
+                                             "%u\n", text, strict_cap_ms_);
+                }
+                writer_cap_ms_ = strict_cap_ms_;
+                relay_on_ = true;
+            } else {
+                std::fprintf(stderr, "[rt] d3d12_xs: GTA6RT_METAL_WAIT_STRICT=%s is not 0 or 1; off\n", text);
+            }
+        }
+        text[0] = 0;
         if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_LOG") == 0 && text[0])
             log_left_ = static_cast<unsigned>(std::strtoul(text, nullptr, 10));
         leonida::value_wait_tally::tally().active.store(true, std::memory_order_relaxed);
-        std::fprintf(stderr, "[rt] d3d12_xs (Metal copy): a gate past its timeout with a known writer %s\n",
-                     writer_cap_ms_ ? "stays shut until met (GTA6RT_METAL_WAIT_WRITER)" : "opens as upstream");
-        if (writer_cap_ms_)
+        if (strict_)
+            std::fprintf(stderr, "[rt] d3d12_xs (Metal copy): GTA6RT_METAL_WAIT_STRICT: a wait never times out (no "
+                                 "demotion); watchdog line every %u ms, STRICT CAP at %u ms (an address capped %u "
+                                 "times gets the upstream %u ms); writers submitted to Metal take over the wait on the "
+                                 "GPU, tried when the write is added\n",
+                         kStrictWatchMs, strict_cap_ms_, kCapsPerAddress, timeout);
+        else
+            std::fprintf(stderr, "[rt] d3d12_xs (Metal copy): a gate past its timeout with a known writer %s\n",
+                         writer_cap_ms_ ? "stays shut until met (GTA6RT_METAL_WAIT_WRITER)" : "opens as upstream");
+        if (writer_cap_ms_ && !strict_)
             std::fprintf(stderr, "[rt] d3d12_xs (Metal copy): hard cap %u ms a gate; writers submitted to Metal %s\n",
                          writer_cap_ms_, relay_on_ ? "take over the wait on the GPU (GTA6RT_METAL_WAIT_RELAY)"
                                                    : "are waited for on the CPU");
@@ -884,6 +940,143 @@ private:
         return true;
     }
 
+    // GTA6RT_METAL_WAIT_STRICT, on the thread that just added a write group: the first shut gate of each queue that
+    // the writes in flight now meet is relayed and handed to the releaser at once, without waiting for the pump's
+    // next pass. Skipped while a pass runs (it hands its gates over after this point; the wake makes it pass again).
+    void relay_now() {
+        bool any = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (busy_ || gates_.empty()) return;
+            const auto now = Clock::now();
+            std::vector<const QueueValues*> seen;
+            for (auto it = gates_.begin(); it != gates_.end();) {
+                const QueueValues* queue = it->queue.get();
+                if (std::find(seen.begin(), seen.end(), queue) != seen.end()) {
+                    ++it;
+                    continue;
+                }
+                seen.push_back(queue);
+                if (it->action) {
+                    ++it;
+                    continue;
+                }
+                bool met = true;
+                for (const Wait& wait : it->waits) met = met && met_now(wait);
+                if (!it->started) start_gate(*it, now);
+                if (met || !relay_late(*it)) {
+                    ++it;
+                    continue;
+                }
+                bump(strict_counters().relayed_at_write);
+                bump(window_counters().relayed_at_write);
+                note_outcome(*it, true);
+                note_writer(*it, false, false, true, now);
+                {
+                    std::lock_guard release(release_mutex_);
+                    releases_.push_back({std::move(it->queue), it->value, std::move(it->action)});
+                }
+                it = gates_.erase(it);
+                any = true;
+            }
+        }
+        if (any) release_ready_.notify_one();
+    }
+
+    // GTA6RT_METAL_WAIT_STRICT, for a gate not met and not relayed: true when it opens anyway, at the cap (`capped`),
+    // or at the upstream timeout when every unmet wait is on an address capped kCapsPerAddress times. Says the
+    // watchdog lines. Called with mutex_ held.
+    bool strict_timed_out(Gate& gate, Clock::time_point now, bool& capped) {
+        const Wait* shown = nullptr;
+        bool unmet = false;
+        for (const Wait& wait : gate.waits) {
+            if (met_now(wait)) continue;
+            unmet = true;
+            if (!never_hold(wait.address)) {
+                shown = &wait;
+                break;
+            }
+        }
+        if (!unmet) return false;  // met since take_open looked: its next pass opens it as met
+        if (!shown) {
+            if (now < gate.deadline) return false;
+            bump(strict_counters().fallback);
+            return true;
+        }
+        const auto stood = now - gate.since;
+        if (!gate.held && stood >= std::chrono::milliseconds(timeout_ms_.load(std::memory_order_relaxed))) {
+            gate.held = true;
+            bump(writer_counters().held);
+        }
+        if (stood >= std::chrono::milliseconds(strict_cap_ms_)) {
+            capped = true;
+            return true;
+        }
+        if (stood >= std::chrono::milliseconds(std::uint64_t{kStrictWatchMs} * (gate.watched + 1))) {
+            ++gate.watched;
+            static const char* const kinds[] = {"direct", "compute", "copy"};
+            static const char* const writers[] = {"none", "known, not submitted", "in flight"};
+            const int kind = gate.queue && gate.queue->kind >= 0 && gate.queue->kind < 3 ? gate.queue->kind : 0;
+            std::uint64_t memory = 0;
+            const bool readable = read_value(shown->address, shown->wide, memory);
+            const std::uint64_t n = strict_counters().watched.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 256 || n % 256 == 0)
+                std::fprintf(stderr,
+                             "[rt] d3d12_xs: STRICT WAIT: a %s queue's gate (value %llu) has stood %llu ms at a wait for "
+                             "0x%llx (%u-bit, comparison %u, reference 0x%llx, memory 0x%llx%s, writer %s), %zu wait(s); "
+                             "cap at %u ms (%llu such lines)\n",
+                             kinds[kind], static_cast<unsigned long long>(gate.value),
+                             static_cast<unsigned long long>(
+                                 std::chrono::duration_cast<std::chrono::milliseconds>(stood).count()),
+                             static_cast<unsigned long long>(shown->address), shown->wide ? 64u : 32u,
+                             shown->comparison, static_cast<unsigned long long>(shown->reference),
+                             static_cast<unsigned long long>(memory), readable ? "" : " unreadable",
+                             writers[int(writer_of(*shown))], gate.waits.size(), strict_cap_ms_,
+                             static_cast<unsigned long long>(n));
+        }
+        return false;
+    }
+
+    // GTA6RT_METAL_WAIT_STRICT, at add_gate: what the console would fault on or refuse, said once each (the wait
+    // still holds; memory that cannot be read meets it, met_now). Called with mutex_ held.
+    void strict_check(const Wait& wait) {
+        StrictCounters& c = strict_counters();
+        if (wait.address & (wait.wide ? 7u : 3u)) {
+            if (c.misaligned.fetch_add(1, std::memory_order_relaxed) == 0)
+                std::fprintf(stderr, "[rt] d3d12_xs: STRICT WAIT: a %u-bit wait at 0x%llx is not %u-byte aligned (the "
+                                     "console requires it); compared as given\n",
+                             wait.wide ? 64u : 32u, static_cast<unsigned long long>(wait.address), wait.wide ? 8u : 4u);
+        }
+        std::uint64_t memory = 0;
+        if (!read_value(wait.address, wait.wide, memory) &&
+            c.unreadable.fetch_add(1, std::memory_order_relaxed) == 0)
+            std::fprintf(stderr, "[rt] d3d12_xs: STRICT WAIT: a wait at 0x%llx reads memory that is not there; taken as "
+                                 "met (the console's GPU would fault)\n",
+                         static_cast<unsigned long long>(wait.address));
+    }
+
+    static StrictCounters& strict_counters() {
+        static StrictCounters* c = new StrictCounters;  // immortal, as counters()
+        return *c;
+    }
+    static WindowCounters& window_counters() {
+        static WindowCounters* c = new WindowCounters;  // immortal, as counters()
+        return *c;
+    }
+
+    // The census's queues: the first kMaxQueues with list values. Called with mutex_ held.
+    void note_queue(const std::shared_ptr<QueueValues>& queue) {
+        if (!queue) return;
+        std::weak_ptr<QueueValues>* free = nullptr;
+        for (auto& known : queues_) {
+            const std::shared_ptr<QueueValues> alive = known.lock();
+            if (alive.get() == queue.get()) return;
+            if (!alive && !free) free = &known;
+        }
+        if (free) *free = queue;
+        else if (queues_.size() < kMaxQueues) queues_.push_back(queue);
+    }
+
     // The earliest list write in flight that meets `wait`: its group's fence and value (relay()'s answer, with
     // mutex_ already held).
     bool in_flight_writer(const Wait& wait, ID3D12Fence*& fence, std::uint64_t& value) const {
@@ -911,6 +1104,19 @@ private:
             std::chrono::duration_cast<std::chrono::milliseconds>(now - gate.since).count());
         const Wait* shown = gate.waits.empty() ? nullptr : &gate.waits.front();
         Writer writer = Writer::none;
+        {
+            WindowCounters& w = window_counters();
+            static constexpr std::uint64_t kBounds[kBuckets - 1] = {1000, 4000, 16000, 64000, 200000, 1000000,
+                                                                    2000000, 10000000};
+            const auto us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - gate.since).count());
+            std::size_t bucket = 0;
+            while (bucket < kBuckets - 1 && us >= kBounds[bucket]) ++bucket;
+            bump(w.stood[bucket]);
+            bump(w.opened);
+            bump(relayed ? w.relayed : met ? w.met : w.unmet);
+            if (capped) bump(w.capped);
+        }
         if (relayed) {
             bump(t.relayed);
             if (gate.held) bump(t.held);
@@ -937,7 +1143,31 @@ private:
             bump(c.open_kind[kind]);
             bump(t.open[int(writer)]);
             bump(t.open_kind[kind]);
-            if (capped) {
+            if (capped && strict_) {
+                bump(t.capped);
+                bump(c.held_capped);
+                const std::uint64_t n = strict_counters().capped.fetch_add(1, std::memory_order_relaxed) + 1;
+                std::uint64_t memory = 0;
+                if (shown) read_value(shown->address, shown->wide, memory);
+                if (n <= 64 || n % 64 == 0)
+                    std::fprintf(stderr,
+                                 "[rt] d3d12_xs: STRICT CAP: a %s queue's gate (value %llu) stood %llu ms (wait for 0x%llx "
+                                 "%u-bit, comparison %u, reference 0x%llx, memory 0x%llx, writer %s) and opens unmet: "
+                                 "a wait nothing met, a bug to chase (%llu caps so far)\n",
+                                 kinds[kind], static_cast<unsigned long long>(gate.value),
+                                 static_cast<unsigned long long>(ms),
+                                 static_cast<unsigned long long>(shown ? shown->address : 0), shown && shown->wide ? 64u : 32u,
+                                 shown ? shown->comparison : 0u,
+                                 static_cast<unsigned long long>(shown ? shown->reference : 0),
+                                 static_cast<unsigned long long>(memory), writers[int(writer)],
+                                 static_cast<unsigned long long>(n));
+                for (const Wait& wait : gate.waits)
+                    if (!met_now(wait) && ++caps_[wait.address] == kCapsPerAddress)
+                        std::fprintf(stderr, "[rt] d3d12_xs: STRICT CAP: the wait for 0x%llx hit the cap %u times; it "
+                                             "gets the upstream %u ms timeout from now on\n",
+                                     static_cast<unsigned long long>(wait.address), kCapsPerAddress,
+                                     timeout_ms_.load(std::memory_order_relaxed));
+            } else if (capped) {
                 bump(t.capped);
                 const std::uint64_t n = c.held_capped.fetch_add(1, std::memory_order_relaxed) + 1;
                 std::uint64_t memory = 0;
@@ -1002,7 +1232,10 @@ private:
                 for (const Wait& wait : it->waits) met = met && met_now(wait);
                 bool timed_out = !met && now >= it->deadline, capped = false;
                 const bool relayed = !met && !force && relay_on_ && relay_late(*it);
-                if (timed_out && !force && !relayed && writer_cap_ms_) timed_out = !keep_for_writer(*it, now, capped);
+                if (strict_ && !met && !force && !relayed)
+                    timed_out = strict_timed_out(*it, now, capped);
+                else if (timed_out && !force && !relayed && writer_cap_ms_)
+                    timed_out = !keep_for_writer(*it, now, capped);
                 open = open || met || timed_out || relayed;
                 if (open) {
                     note_outcome(*it, met || force || relayed);
@@ -1091,6 +1324,63 @@ private:
                      get(w.open_kind[2]), late, late ? double(get(w.late_ms_sum)) / double(late) : 0.0,
                      get(w.late_ms_max), get(w.held), get(w.held_met), get(w.held_capped), get(w.held_ms_max),
                      writer_cap_ms_ ? "on" : "off", get(w.relayed), relay_on_ ? "on" : "off");
+        census();
+    }
+
+    // The 10 s census line (log only): this window's gates by outcome and by how long they stood, the strict mode's
+    // totals, and the work each queue's Metal layer holds right now.
+    void census() {
+        WindowCounters& w = window_counters();
+        const auto take = [](std::atomic<std::uint64_t>& v) {
+            return static_cast<unsigned long long>(v.exchange(0, std::memory_order_relaxed));
+        };
+        unsigned long long stood[kBuckets];
+        for (std::size_t i = 0; i < kBuckets; ++i) stood[i] = take(w.stood[i]);
+        const unsigned long long opened = take(w.opened), met = take(w.met), relayed = take(w.relayed),
+                                 at_write = take(w.relayed_at_write), unmet = take(w.unmet), capped = take(w.capped);
+        std::vector<std::shared_ptr<QueueValues>> queues;
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto& known : queues_)
+                if (auto alive = known.lock()) queues.push_back(std::move(alive));
+        }
+        static const char* const kinds[] = {"direct", "compute", "copy"};
+        char held[640];
+        std::size_t used = 0;
+        held[0] = 0;
+        std::uint64_t total[5] = {};
+        for (const auto& queue : queues) {
+            std::uint64_t out[5] = {};
+            const bool known = queue->owner && rt::d3d12::metal_gates::held_work(queue->owner, out, 5);
+            if (known)
+                for (int i = 0; i < 5; ++i) total[i] += out[i];
+            if (used + 96 >= sizeof(held)) continue;
+            const int kind = queue->kind >= 0 && queue->kind < 3 ? queue->kind : 0;
+            const int n = known ? std::snprintf(held + used, sizeof(held) - used, "%s%s %llu/%llu/%.1f/%llu/%llu",
+                                                used ? ", " : "", kinds[kind], static_cast<unsigned long long>(out[0]),
+                                                static_cast<unsigned long long>(out[1]), double(out[2]) / 1048576.0,
+                                                static_cast<unsigned long long>(out[3]),
+                                                static_cast<unsigned long long>(out[4]))
+                                : std::snprintf(held + used, sizeof(held) - used, "%s%s busy", used ? ", " : "",
+                                                kinds[kind]);
+            if (n > 0) used = (std::min)(sizeof(held) - 1, used + static_cast<std::size_t>(n));
+        }
+        const StrictCounters& s = strict_counters();
+        const auto get = [](const std::atomic<std::uint64_t>& v) {
+            return static_cast<unsigned long long>(v.load(std::memory_order_relaxed));
+        };
+        std::fprintf(stderr,
+                     "[rt] d3d12_xs (Metal copy) census, last 10 s: %llu gates opened (%llu met, %llu relayed, %llu of "
+                     "them when the write was added, %llu unmet, %llu at a cap); stood <1 ms %llu, 1-4 %llu, 4-16 %llu, "
+                     "16-64 %llu, 64-200 %llu, 0.2-1 s %llu, 1-2 s %llu, 2-10 s %llu, longer %llu; held now "
+                     "(ops/lists/IR MiB/pins/pins until done) %llu/%llu/%.1f/%llu/%llu [%s]; strict %s (watchdog lines "
+                     "%llu, caps %llu, upstream timeouts after two caps %llu, misaligned %llu, unreadable %llu)\n",
+                     opened, met, relayed, at_write, unmet, capped, stood[0], stood[1], stood[2], stood[3], stood[4],
+                     stood[5], stood[6], stood[7], stood[8], static_cast<unsigned long long>(total[0]),
+                     static_cast<unsigned long long>(total[1]), double(total[2]) / 1048576.0,
+                     static_cast<unsigned long long>(total[3]), static_cast<unsigned long long>(total[4]), held,
+                     strict_ ? "on" : "off", get(s.watched), get(s.capped), get(s.fallback), get(s.misaligned),
+                     get(s.unreadable));
     }
 
     // A timestamp write's value: the GPU's timestamp for the write's place in its list when the GPU wrote one, else
@@ -1192,7 +1482,7 @@ private:
             if (streak && streak->timeouts >= kDemoteAfter) cut_short = true;
             if (!streak || !streak->met) unknown = true;
         }
-        cut_short = (cut_short || (demoted_ && unknown)) && kDemotedTimeoutMs < full;
+        cut_short = !strict_ && (cut_short || (demoted_ && unknown)) && kDemotedTimeoutMs < full;
         if (cut_short) bump(counters().gates_short);
         gate.started = true;
         gate.cut_short = cut_short;
@@ -1255,7 +1545,7 @@ private:
         }
         bump(counters().gates_timed_out);
         const unsigned full = timeout_ms_.load(std::memory_order_relaxed);
-        if (++timeouts_in_a_row_ >= kDemoteAllAfter && !demoted_ && kDemotedTimeoutMs < full) {
+        if (++timeouts_in_a_row_ >= kDemoteAllAfter && !demoted_ && !strict_ && kDemotedTimeoutMs < full) {
             demoted_ = true;
             bump(counters().demotions);
             static std::atomic<unsigned> logged{0};
@@ -1288,7 +1578,7 @@ private:
                                  wait.comparison, static_cast<unsigned long long>(wait.reference),
                                  static_cast<unsigned long long>(now));
             }
-            if (streak->timeouts == kDemoteAfter) {
+            if (streak->timeouts == kDemoteAfter && !strict_) {
                 static std::atomic<unsigned> demoted{0};
                 if (demoted.fetch_add(1, std::memory_order_relaxed) < 16)
                     std::fprintf(stderr, "[rt] d3d12_xs: the wait for 0x%llx timed out %u times in a row; it gets "
@@ -1330,6 +1620,9 @@ private:
     unsigned writer_cap_ms_ = 0;       // GTA6RT_METAL_WAIT_WRITER: 0 off
     bool relay_on_ = false;            // GTA6RT_METAL_WAIT_RELAY (with GTA6RT_METAL_WAIT_WRITER)
     unsigned log_left_ = 0;            // GTA6RT_METAL_WAIT_LOG
+    bool strict_ = false;              // GTA6RT_METAL_WAIT_STRICT
+    unsigned strict_cap_ms_ = kStrictCapMs;
+    std::vector<std::weak_ptr<QueueValues>> queues_;  // the census's
     std::unordered_map<std::uint64_t, std::uint64_t> written_;  // address -> the last list write landed there
     std::deque<Released> released_;
     std::unordered_map<std::uint64_t, unsigned> caps_;  // address -> caps hit (never_hold)

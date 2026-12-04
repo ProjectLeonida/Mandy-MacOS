@@ -4,7 +4,7 @@ The module is leonida's D3D12 layer (`port/d3d12_vulkan`, itself from `leonida/`
 (`port/metal`). Three kinds of source:
 
 1. **Compiled from `port/d3d12_vulkan` by path, unchanged.** `d3d12_metal.cmake` lists them
-   (`D3D12MTL_UPSTREAM_SOURCES`, `D3D12MTL_UPSTREAM_PLATFORM`): `shims/d3d12_xs_device.cpp`, `shims/d3d12_xs.cpp`,
+   (`D3D12MTL_UPSTREAM_SOURCES`, `D3D12MTL_UPSTREAM_PLATFORM`): `shims/d3d12_xs_device.cpp`,
    `shims/xbox_present.cpp`, `shims/package_splash.cpp`, `platform/image_decode.cpp`, `platform/display_info.cpp`,
    `platform/win32_host.cpp`, `platform/register.cpp`, `platform/rts0_serializer.cpp`,
    `platform/rts0_deserializer.cpp` (added round 5, upstream's 19:11 file `d3d12_xs.cpp` now calls),
@@ -43,7 +43,9 @@ The module is leonida's D3D12 layer (`port/d3d12_vulkan`, itself from `leonida/`
 | `shims/dxgi_com.cpp` | `d3d12_vulkan/shims/dxgi_com.cpp` (00:48:37, `a27ff9c6a9dd4d8b`) | 21 | 733 / 38 |
 | `shims/dxgi_com.h` | `d3d12_vulkan/shims/dxgi_com.h` (`989f7ffa430920c6`) | 3 | 8 / 4 |
 | `shims/d3d12_metal_device.cpp` | `d3d12_vulkan/shims/d3d12_vulkan_device.cpp` (15:15:50, `29ed5caf014dbf12`), plus the 16:05 `make_refused_pipeline_state` / `refused_pipeline_state` / `PipelineState::make_refused` merged by hand | 453 | 7,559 / 1,712 |
-| `shims/d3d12_xs_list_values.h` | `d3d12_vulkan/shims/d3d12_xs_list_values.h` (`52b8e56f905f73a8`): the list-value pump, plus the opt-in `GTA6RT_METAL_WAIT_WRITER` hold and the per-present gate tally | - | - |
+| `shims/d3d12_xs_list_values.h` | `d3d12_vulkan/shims/d3d12_xs_list_values.h` (`52b8e56f905f73a8`): the list-value pump, plus the opt-in `GTA6RT_METAL_WAIT_WRITER` hold, `GTA6RT_METAL_WAIT_STRICT` (no timeout, watchdog, cap), the per-present gate tally and the 10 s census | - | - |
+| `shims/d3d12_xs.cpp` | `d3d12_vulkan/shims/d3d12_xs.cpp` (round 19 snapshot, otherwise verbatim): `configure_virtual_memory` fills Min/MaximumValidGraphicsAddress behind `GTA6RT_VM_CONFIG=console` (off by default) | 1 | 1 / 33 |
+| `src/frame_pacer.h` | `d3d12_vulkan/src/frame_pacer.h` (round 19 snapshot), swapped in by the file overlay: `GTA6RT_FRAME_STATS=console` (off by default) makes `get_frame_statistics` use the console's type numbering and 56-byte entries and a timed-out finite `WaitFrameEventX` return S_FALSE; the new `Record` fields and `note_gpu_busy` change nothing without it | - | - |
 | `src/metal_present_planes.h` | `d3d12_vulkan/src/vulkan_present.h` (`1bd1e31f71128ab3`): `PresentRect`, `PresentPlane`, `PresentPlanes` kept verbatim, `VulkanPresenter` replaced by `MetalPresenter` | 23 | 1,825 / 39 |
 | `src/metal_formats.h` (part) | `d3d12_vulkan/src/vulkan_replay.h`: `BlockFormat`/`block_format` and `typeless_view_family` verbatim; `metal_format` own | - | - |
 

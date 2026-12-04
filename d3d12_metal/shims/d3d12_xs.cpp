@@ -1,0 +1,335 @@
+// Metal layer copy of d3d12_vulkan/shims/d3d12_xs.cpp (d3d12_metal/ORIGIN.md): only configure_virtual_memory differs.
+// Xbox Series D3D12 imports forwarded to the Windows D3D12 exports.
+// The SDK types describe the Windows side. The measured guest ABI differs in the root-signature flag word: Xbox
+// sets bits in the high byte (observed 0x03000000) and the PC serializer rejects them, so descriptors are copied
+// with that byte cleared before forwarding. On a host that serializes only up to 1.1 (Windows 10's built-in
+// d3d12.dll), version 1.2 descriptions are rewritten as 1.1 when no static sampler uses 1.2's flags, and the same
+// host refuses the two heap-directly-indexed flags at every version, so they are serialized without them and put
+// back into the blob (d3d12_xs_rootsig.h).
+// D3D12XboxCreateDevice returns an Xbox-ABI proxy (d3d12_xs_device.h) over the PC device; only the measured slots
+// are overridden, the rest follow the PC vtable.
+#include <windows.h>
+#include <d3d12.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <type_traits>
+
+#ifdef LEONIDA_VULKAN_DEVICE
+#include "d3d12_com.h"
+#include "package_splash.h"
+
+#include <gta6rt/os.h>
+
+#include <mutex>
+#endif
+#include "d3d12_trace.h"
+#include "d3d12_xs_device.h"
+#include "d3d12_xs_rootsig.h"
+#include "rts0_serializer.h"
+#include "rts0_deserializer.h"
+#include "shims.h"
+
+namespace {
+
+// macOS: there is no host d3d12.dll; the serializer and deserializer entry points fall back to the layer's own RTS0
+// writer and reader (platform/rts0_serializer.cpp, platform/rts0_deserializer.cpp).
+FARPROC host(const char* name) {
+    static HMODULE d3d12 = LoadLibraryExA("d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    FARPROC p = d3d12 ? GetProcAddress(d3d12, name) : nullptr;
+    if (!p) std::fprintf(stderr, "[rt] d3d12_xs: host d3d12.dll has no %s\n", name);
+    return p;
+}
+
+using SerializeFn = decltype(&::D3D12SerializeVersionedRootSignature);
+using DeserializerFn = decltype(&::D3D12CreateRootSignatureDeserializer);
+using VersionedDeserializerFn = decltype(&::D3D12CreateVersionedRootSignatureDeserializer);
+using LegacySerializeFn = decltype(&::D3D12SerializeRootSignature);
+using CreateDeviceFn = decltype(&::D3D12CreateDevice);
+
+// Asked once: does the host serializer take version 1.2 at all? An empty 1.2 description is valid everywhere 1.2 is
+// supported; Windows 10's built-in d3d12.dll rejects it with E_INVALIDARG.
+bool host_serializes_1_2(SerializeFn fn) {
+    static const bool supported = [fn] {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC empty{};
+        empty.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* error = nullptr;
+        const HRESULT hr = fn(&empty, &blob, &error);
+        if (blob) blob->Release();
+        if (error) error->Release();
+        return SUCCEEDED(hr);
+    }();
+    return supported;
+}
+
+HRESULT WINAPI serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
+                                        ID3DBlob** blob, ID3DBlob** error) {
+    static auto fn = reinterpret_cast<SerializeFn>(host("D3D12SerializeVersionedRootSignature"));
+    if (!fn) return rt::d3d12_vulkan::serialize_root_signature_rts0(desc, blob, error);
+    if (!desc) return fn(desc, blob, error);
+
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC cleared{};
+    if (!rt::d3d12_xs::copy_versioned_root_signature_desc_clear_xbox_flags(*desc, cleared)) {
+        std::fprintf(stderr,
+                     "[rt] d3d12_xs: D3D12SerializeVersionedRootSignature: unknown descriptor version %d; "
+                     "forwarding unchanged (Xbox flags not cleared)\n",
+                     static_cast<int>(desc->Version));
+        return fn(desc, blob, error);
+    }
+    if (cleared.Version == D3D_ROOT_SIGNATURE_VERSION_1_2 && !host_serializes_1_2(fn)) {
+        // Windows 10's d3d12.dll stops at 1.1 (d3d12_xs_rootsig.h). Rewrite as 1.1 when nothing is lost.
+        std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC v11{};
+        if (!rt::d3d12_xs::downgrade_root_signature_1_2_to_1_1(cleared, samplers, v11)) {
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: D3D12SerializeVersionedRootSignature: version 1.2 with static sampler flags, "
+                         "and the host d3d12.dll serializes only up to 1.1; refused\n");
+            if (blob) *blob = nullptr;
+            if (error) *error = nullptr;
+            return E_INVALIDARG;
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: the host d3d12.dll serializes root signatures only up to 1.1; version 1.2 "
+                         "descriptions without static sampler flags are serialized as 1.1\n");
+        return rt::d3d12_xs::serialize_versioned_keeping_heap_flags(fn, v11, blob, error);
+    }
+    return rt::d3d12_xs::serialize_versioned_keeping_heap_flags(fn, cleared, blob, error);
+}
+
+// The package DLLs import the versioned serializer; the legacy entry point is kept because it is trivial to forward
+// with the same flag fix and the test uses it.
+HRESULT WINAPI serialize_root_signature_legacy(const D3D12_ROOT_SIGNATURE_DESC* desc,
+                                               D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob** blob,
+                                               ID3DBlob** error) {
+    static auto fn = reinterpret_cast<LegacySerializeFn>(host("D3D12SerializeRootSignature"));
+    if (!fn) return rt::d3d12_vulkan::serialize_root_signature_rts0_legacy(desc, version, blob, error);
+    if (!desc) return fn(desc, version, blob, error);
+
+    D3D12_ROOT_SIGNATURE_DESC cleared{};
+    rt::d3d12_xs::copy_root_signature_desc_clear_xbox_flags(*desc, cleared);
+    return rt::d3d12_xs::serialize_legacy_keeping_heap_flags(fn, cleared, version, blob, error);
+}
+
+HRESULT WINAPI create_root_signature_deserializer(const void* data, SIZE_T size, REFIID iid, void** out) {
+    static auto fn = reinterpret_cast<DeserializerFn>(host("D3D12CreateRootSignatureDeserializer"));
+    if (!fn) return rt::d3d12_vulkan::create_root_signature_deserializer_rts0(data, size, iid, out);
+
+    // The host deserializer rejects a blob whose RTS0 flags carry the Xbox high
+    // byte, so forward a copy with that byte cleared when present (the same fix
+    // the serializer applies to descriptors).
+    std::vector<uint8_t> cleared;
+    if (rt::d3d12_xs::copy_rts0_blob_clear_xbox_flags(data, static_cast<size_t>(size), cleared)) {
+        return fn(cleared.data(), cleared.size(), iid, out);
+    }
+    return fn(data, size, iid, out);
+}
+
+HRESULT WINAPI create_versioned_root_signature_deserializer(const void* data, SIZE_T size, REFIID iid, void** out) {
+    static auto fn = reinterpret_cast<VersionedDeserializerFn>(host("D3D12CreateVersionedRootSignatureDeserializer"));
+    if (!fn) return rt::d3d12_vulkan::create_versioned_root_signature_deserializer_rts0(data, size, iid, out);
+
+    std::vector<uint8_t> cleared;
+    if (rt::d3d12_xs::copy_rts0_blob_clear_xbox_flags(data, static_cast<size_t>(size), cleared)) {
+        return fn(cleared.data(), cleared.size(), iid, out);
+    }
+    return fn(data, size, iid, out);
+}
+
+void* xmem_descriptor_heap_alloc(std::size_t byte_size, std::uint64_t attributes) {
+    const rt::shims::XMemAllocationHooks* hooks = rt::shims::xmem_allocation_hooks();
+    return (hooks && hooks->alloc) ? hooks->alloc(byte_size, attributes) : nullptr;
+}
+
+void xmem_descriptor_heap_free(void* ptr, std::uint64_t attributes) {
+    const rt::shims::XMemAllocationHooks* hooks = rt::shims::xmem_allocation_hooks();
+    if (hooks && hooks->free) hooks->free(ptr, attributes);
+}
+
+// Measured shape: D3D12XboxCreateDevice(adapter, params, riid, out), where params is a 24-word block that is only
+// logged and not used to create the device. The struct's total size is unknown, so the log reads 24 x 32-bit words
+// (96 bytes) and no more. The PC D3D12CreateDevice needs a minimum feature level instead: create_host_device asks for
+// 11_0, the least restrictive one (BL-2; 12_0 refused an adapter that tops out at 11_x), and the device still has its
+// highest level. Wine's d3d12 (vkd3d) reports at most 11_1, so a 12_0 floor makes the host device fail there with
+// E_INVALIDARG even on a 12_x GPU.
+HRESULT WINAPI D3D12XboxCreateDevice(IUnknown* adapter, const void* params, const IID* riid, void** out) {
+    rt::d3d12_xs::set_default_descriptor_heap_allocator(&xmem_descriptor_heap_alloc, &xmem_descriptor_heap_free);
+    // port/: leonida's main configures the package splash from the game folder; here no host call does, so the
+    // package is found through GAME:\ (gta6rt_path_to_host) when the first device is made. The splash is then shown at
+    // the first direct queue (present_state_for) and kept on screen while the title presents black frames.
+    static std::once_flag splash_once;
+    std::call_once(splash_once, [] {
+        char game[4096] = {};
+        if (gta6rt_path_to_host("GAME:\\", game, sizeof(game)) == GTA6RT_OK && game[0])
+            rt::package_splash::configure(std::filesystem::u8path(game));
+        std::fprintf(stderr, "[rt] d3d12_xs: package splash %s (package %s)\n",
+                     rt::package_splash::configured() ? "configured" : "off (none declared, LEONIDA_PACKAGE_SPLASH=0, or a hidden window)",
+                     game[0] ? game : "?");
+    });
+    constexpr auto method = "D3D12XboxCreateDevice";
+    using rt::d3d12_trace::result;
+    if (!out) return result(method, E_POINTER);
+    *out = nullptr;
+    if (!riid) return result(method, E_POINTER);
+
+    const bool tracing = rt::d3d12_trace::enabled();
+    if (!tracing)
+        std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice adapter=%p params=%p riid=%08lx-%04x-%04x\n",
+                     adapter, params, static_cast<unsigned long>(riid->Data1), riid->Data2, riid->Data3);
+    // The 24 words are the title's device parameters (docs/boot.md, question 1). Unlike the pointers above they are the
+    // same on every run, so they are printed with --trace-d3d12 as well, and one traced run shows them.
+    if (params) {
+        const uint32_t* words = static_cast<const uint32_t*>(params);
+        char line[24 * 11 + 1];
+        line[0] = '\0';
+        size_t used = 0;
+        for (int i = 0; i < 24 && used < sizeof(line); ++i) {
+            int n = std::snprintf(line + used, sizeof(line) - used, "%s%08x", i ? " " : "",
+                                  static_cast<unsigned>(words[i]));
+            if (n < 0) break;
+            used += static_cast<size_t>(n);
+        }
+        std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice params[24] =%s\n", line);
+    } else {
+        std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice params = null\n");
+    }
+
+    static std::atomic<bool> proxy_logged{false};
+    if (!proxy_logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[rt] d3d12_xs: D3D12XboxCreateDevice: wrapping the PC ID3D12Device in the Xbox-ABI proxy "
+                     "(slot 62 -> CreateComputePipelineState, slot 76 -> CreateCommittedResource).\n");
+        // A console method whose slot is another PC method (61) is served only to the title: a caller in an image
+        // this loader mapped.
+        rt::d3d12_xs::set_console_caller([](std::uint64_t address) {
+            std::uint64_t base = 0;
+            return rt::shims::mapped_image_base(address, base);
+        });
+    }
+
+    // A console title gets the console-shaped list the Xbox ABI calls. A guest compiled against the PC
+    // headers (the tiny fixtures, which call the list through PC vtable indices) asks for PC-shaped lists
+    // with LEONIDA_D3D12_LISTS=pc — the device, queue and friends stay console-shaped either way.
+    char lists_mode[8] = {};
+    size_t lists_length = 0;
+    const bool pc_lists = getenv_s(&lists_length, lists_mode, "LEONIDA_D3D12_LISTS") == 0 &&
+                          std::strcmp(lists_mode, "pc") == 0;
+
+#ifdef LEONIDA_VULKAN_DEVICE
+    // macOS: the Vulkan-backed device is the only backend (no host D3D12); LEONIDA_D3D12=host asks for the host
+    // device anyway, which fails here.
+    char backend[16] = {};
+    size_t backend_length = 0;
+    if (getenv_s(&backend_length, backend, "LEONIDA_D3D12") != 0 || std::strcmp(backend, "host") != 0) {
+        ID3D12Device* vulkan = nullptr;
+        HRESULT vhr = rt::d3d12::create_vulkan_device_standalone(
+            __uuidof(ID3D12Device), reinterpret_cast<void**>(&vulkan), rt::d3d12::QueueTestSettings::ignore);
+        if (FAILED(vhr)) {
+            std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice: Vulkan device failed (hr=0x%08lx)\n",
+                         static_cast<unsigned long>(vhr));
+            return result(method, vhr);
+        }
+        vhr = rt::d3d12_xs::create_device_proxy(vulkan, *riid, out, /*console_lists=*/!pc_lists);
+        if (FAILED(vhr)) {
+            vulkan->Release();
+            std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice: proxy over the Vulkan device failed "
+                                 "(hr=0x%08lx)\n", static_cast<unsigned long>(vhr));
+            return result(method, vhr);
+        }
+        rt::d3d12::set_device_outer(vulkan, static_cast<IUnknown*>(*out));
+        if (!tracing)
+            std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice -> proxy %p (Vulkan device %p)\n", *out,
+                         static_cast<void*>(vulkan));
+        return result(method, S_OK);
+    }
+#endif
+
+    static auto create = reinterpret_cast<CreateDeviceFn>(host("D3D12CreateDevice"));
+    if (!create) return result(method, E_NOTIMPL);
+
+    ID3D12Device* real = nullptr;
+    HRESULT hr = rt::d3d12_xs::create_host_device(create, adapter, &real);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice: PC D3D12CreateDevice failed (hr=0x%08lx)\n",
+                     static_cast<unsigned long>(hr));
+        return result(method, hr);
+    }
+
+    hr = rt::d3d12_xs::create_device_proxy(real, *riid, out, /*console_lists=*/!pc_lists);
+    if (FAILED(hr)) {
+        // create_device_proxy keeps the caller's reference on failure.
+        real->Release();
+        std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice: proxy creation failed (hr=0x%08lx)\n",
+                     static_cast<unsigned long>(hr));
+        return result(method, hr);
+    }
+    if (!tracing)
+        std::fprintf(stderr, "[rt] d3d12_xs: D3D12XboxCreateDevice -> proxy %p (PC device %p)\n", *out,
+                     static_cast<void*>(real));
+    return result(method, S_OK);
+}
+
+static_assert(std::is_same_v<decltype(&serialize_root_signature), SerializeFn>);
+static_assert(std::is_same_v<decltype(&create_root_signature_deserializer), DeserializerFn>);
+static_assert(std::is_same_v<decltype(&create_versioned_root_signature_deserializer), VersionedDeserializerFn>);
+static_assert(std::is_same_v<decltype(&serialize_root_signature_legacy), LegacySerializeFn>);
+
+// Measured call (RT-5, 1.0.2.1): the title calls it once at startup with one pointer to a zeroed 32-byte block whose
+// dword at +4 it sets (a count), and only checks the result for failure. The PC/Vulkan side owns virtual memory,
+// so the policy is accepted and ignored.
+// GTA6RT_VM_CONFIG=console (Metal layer only; off by default): fills the two out fields of the structure the console
+// documents (Flags +0, PageTableMemory4MBPageCount +4, FrameBufferPreserveMemorySizeBytes +8, MinimumValidGraphicsAddress
+// +16, MaximumValidGraphicsAddress +24): the minimum is 2 GiB, the maximum scales with the page table count (the
+// default 5 pages give 159.375 GiB; the per-page step is that figure divided by 5, and other counts extrapolate it).
+// A null pointer is E_INVALIDARG there. Without the switch nothing is written, as before.
+HRESULT WINAPI configure_virtual_memory(void* desc) {
+    static const bool console = [] {
+        const char* v = std::getenv("GTA6RT_VM_CONFIG");
+        return v && !std::strcmp(v, "console");
+    }();
+    if (!console) return S_OK;
+    if (!desc) return E_INVALIDARG;
+    constexpr std::uint64_t kGiB = 1ull << 30, kMiB = 1ull << 20;
+    constexpr std::uint64_t kPerPage = 32 * kGiB - 128 * kMiB;
+    auto* const bytes = static_cast<std::uint8_t*>(desc);
+    std::uint32_t pages = 0, flags = 0, preserve = 0;
+    std::memcpy(&flags, bytes, 4);
+    std::memcpy(&pages, bytes + 4, 4);
+    std::memcpy(&preserve, bytes + 8, 4);
+    const std::uint32_t asked = pages;
+    pages = pages == 0 || pages == 0xFFFFFFFFu ? 5u : std::min(pages, 33u);
+    const std::uint64_t minimum = 2 * kGiB, maximum = pages * kPerPage;
+    std::memcpy(bytes + 16, &minimum, 8);
+    std::memcpy(bytes + 24, &maximum, 8);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 3)
+        std::fprintf(stderr, "[rt] d3d12_xs: D3D12ConfigureVirtualMemoryX flags 0x%x page tables %u (using %u) preserve %u: "
+                             "valid graphics addresses [%#llx, %#llx)\n",
+                     flags, asked, pages, preserve, static_cast<unsigned long long>(minimum),
+                     static_cast<unsigned long long>(maximum));
+    return S_OK;
+}
+
+}  // namespace
+
+// Registered with gta6rt_shims_register_dll by platform/register.cpp (no leonida shim registry on this host).
+namespace rt::d3d12_vulkan {
+extern const rt::shims::Entry kD3d12XsExports[] = {
+    {"d3d12_xs.dll", "D3D12SerializeVersionedRootSignature", reinterpret_cast<void*>(&serialize_root_signature)},
+    {"d3d12_xs.dll", "D3D12SerializeRootSignature", reinterpret_cast<void*>(&serialize_root_signature_legacy)},
+    {"d3d12_xs.dll", "D3D12CreateRootSignatureDeserializer",
+     reinterpret_cast<void*>(&create_root_signature_deserializer)},
+    {"d3d12_xs.dll", "D3D12CreateVersionedRootSignatureDeserializer",
+     reinterpret_cast<void*>(&create_versioned_root_signature_deserializer)},
+    {"d3d12_xs.dll", "#7", reinterpret_cast<void*>(&create_versioned_root_signature_deserializer)},
+    {"d3d12_xs.dll", "D3D12XboxCreateDevice", reinterpret_cast<void*>(&D3D12XboxCreateDevice)},
+    {"d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX", reinterpret_cast<void*>(&configure_virtual_memory)},
+};
+extern const std::size_t kD3d12XsExportCount = sizeof(kD3d12XsExports) / sizeof(kD3d12XsExports[0]);
+}  // namespace rt::d3d12_vulkan

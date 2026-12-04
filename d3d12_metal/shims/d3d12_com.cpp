@@ -2451,6 +2451,14 @@ bool relay(ID3D12CommandQueue* queue, ID3D12Fence* gate, std::uint64_t value, ID
     }
     return q->metal_queue().relay_gate(g->fence(), value, writers);
 }
+
+bool held_work(ID3D12CommandQueue* queue, std::uint64_t* out, std::size_t count) {
+    CommandQueue* q = queue ? CommandQueue::from(queue) : nullptr;
+    std::uint64_t census[5] = {};
+    if (!q || !out || !q->metal_queue().hold_census(census)) return false;
+    for (std::size_t i = 0; i < count && i < 5; ++i) out[i] = census[i];
+    return true;
+}
 }  // namespace metal_gates
 
 bool record_gpu_label(ID3D12GraphicsCommandList* list,const leonida::label::Write& write) {

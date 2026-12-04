@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdio>
@@ -730,9 +731,30 @@ uint64_t __stdcall XSystemGetAppMemoryUsageLimit() {
     return 12ULL * 1024 * 1024 * 1024;
 }
 
-// uint64_t XSystemGetAppMemoryUsage()
+// uint64_t XSystemGetAppMemoryUsage(). 0 unless GTA6RT_XMEM_STATS is console or console-xmem, which answers the title
+// usage XMemGetWorkingSetStatistics reports (the page for this call is not in the reference; the value is the title
+// partition's use).
 uint64_t __stdcall XSystemGetAppMemoryUsage() {
-    return 0;
+    static std::atomic<uint64_t> calls{0};
+    static std::atomic<uint64_t> last_log_ns{0};
+    const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string mode = rt::gdk::env_bounded("GTA6RT_XMEM_STATS", 32);
+    uint64_t used = 0;
+    if (mode == "console" || mode == "console-xmem") {
+        using StatsFn = int(__stdcall*)(uint32_t, void*);
+        if (const auto stats = reinterpret_cast<StatsFn>(rt::shims::find("xmem.dll", "XMemGetWorkingSetStatistics"))) {
+            uint64_t words[16] = {};
+            if (stats(1, words)) used = words[1];
+        }
+    }
+    const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now().time_since_epoch()).count());
+    uint64_t prev = last_log_ns.load(std::memory_order_relaxed);
+    if ((!prev || now - prev >= 10'000'000'000ull) && last_log_ns.compare_exchange_strong(prev, now))
+        std::fprintf(stderr, "[rt] xgameruntime: XSystemGetAppMemoryUsage #%llu -> %llu MiB (GTA6RT_XMEM_STATS=%s)\n",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(used >> 20),
+                     mode.empty() ? "unset" : mode.c_str());
+    return used;
 }
 
 // ---- XSystemImpl (asked for as IXSystemImpl5), offline ----

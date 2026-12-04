@@ -452,7 +452,8 @@ private:
         else if (!now && !was && changed)
             depth_uav_transition(c.resource, span, step_written | changed, false);
         if (discard)
-            if (const MetalBinding* b = binding(c.resource, false); b && b->texture) out_.discard(b->texture);
+            if (const MetalBinding* b = binding(c.resource, false); b && b->texture)
+                discard_texture(*b, discard_covers_all(*b, c.range), true);
         enhanced(c.access_before, c.access_after, c.resource);
         if (was && !now)
             depth_uav_transition(c.resource, span,
@@ -719,9 +720,55 @@ private:
     }
     void record(const DiscardResource& c) {
         if (const MetalBinding* b = binding(c.resource, false); b && b->texture) {
-            out_.discard(b->texture);
+            const bool all = c.whole || (!c.partial && c.first_subresource == 0 &&
+                                         (c.count == all_subresources || c.count >= discard_subresources(*b)));
+            discard_texture(*b, all, false);
             rt_dirty_ = true;
         }
+    }
+    // GTA6RT_METAL_DISCARD_EXACT=1: a discard that names only some subresources (or part of one) leaves the texture
+    // unmarked, so the pass after it loads every layer, mip and plane instead of DontCare. Unset: every discard marks
+    // the whole texture (the old behaviour). Per-subresource marks would need a ranged discard in gpu.h.
+    static bool discard_exact() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_DISCARD_EXACT");
+            const bool set = v && *v && *v != '0';
+            if (set) std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_DISCARD_EXACT: only discards of every subresource mark a texture\n");
+            return set;
+        }();
+        return on;
+    }
+    static std::uint32_t discard_subresources(const MetalBinding& b) {
+        return std::max(1u, b.mip_levels) * std::max(1u, b.array_layers) * (b.stencil ? 2u : 1u);
+    }
+    static bool discard_covers_all(const MetalBinding& b, const BarrierSubresourceRange& r) {
+        if (!r.mip_count)
+            return r.index_or_first_mip == all_subresources || (r.index_or_first_mip == 0 && discard_subresources(b) == 1);
+        return r.index_or_first_mip == 0 && r.mip_count >= std::max(1u, b.mip_levels) && r.first_layer == 0 &&
+               r.layer_count >= std::max(1u, b.array_layers) && r.first_plane == 0 &&
+               r.plane_count >= (b.stencil ? 2u : 1u);
+    }
+    void discard_texture(const MetalBinding& b, bool all, bool barrier) {
+        const bool exact = discard_exact();
+        discard_census(barrier, all, exact);
+        if (!all && exact) return;
+        out_.discard(b.texture);
+    }
+    // Log only, always on: one cumulative line at most every 10 s, from a thread that records a discard.
+    static void discard_census(bool barrier, bool all, bool exact) {
+        static std::atomic<std::uint64_t> barriers{0}, barriers_ranged{0}, calls{0}, calls_ranged{0};
+        static std::atomic<std::int64_t> next_ns{0};
+        (barrier ? barriers : calls).fetch_add(1, std::memory_order_relaxed);
+        if (!all) (barrier ? barriers_ranged : calls_ranged).fetch_add(1, std::memory_order_relaxed);
+        const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::int64_t due = next_ns.load(std::memory_order_relaxed);
+        if (now < due || !next_ns.compare_exchange_strong(due, now + 10'000'000'000ll)) return;
+        std::fprintf(stderr, "[rt] d3d12-metal: discard census: DISCARD barriers %llu (ranged %llu), DiscardResource %llu "
+                             "(ranged %llu); ranged ones %s\n",
+                     static_cast<unsigned long long>(barriers.load()), static_cast<unsigned long long>(barriers_ranged.load()),
+                     static_cast<unsigned long long>(calls.load()), static_cast<unsigned long long>(calls_ranged.load()),
+                     exact ? "leave the texture unmarked (exact)" : "mark the whole texture");
     }
     void record(const WriteImmediate& c) {
         gpu::Buffer* buffer = nullptr;

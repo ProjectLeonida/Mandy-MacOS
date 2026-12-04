@@ -1772,6 +1772,38 @@ void budget_cb_done(int window, const std::string& queue, const void* key, std::
     PassTiming::get().cb_done(window, queue, key, serial, done, summary, encoded_at, held_ms);
 }
 
+// A discard marks a texture so the next pass that attaches it loads DontCare. GTA6RT_METAL_DISCARD_EXACT=1: a compute
+// dispatch (direct or indirect) forgets every mark of its command list, because the encoder cannot tell which textures
+// a bindless shader writes (conservative: some passes load what they could have dropped); =2: draws do too (pixel
+// shader UAV writes). Unset: marks go only at an attachment, clear or copy. The census line is log only, always on.
+struct DiscardMarks {
+    int mode = 0;
+    std::atomic<std::uint64_t> marked{0}, passes{0}, colour{0}, depth{0}, by_dispatch{0}, by_draw{0}, clears{0};
+    std::atomic<std::int64_t> next_ns{0};
+    static DiscardMarks& get() {
+        static DiscardMarks m;
+        return m;
+    }
+    DiscardMarks() {
+        if (const char* v = std::getenv("GTA6RT_METAL_DISCARD_EXACT"); v && *v && *v != '0') {
+            mode = *v == '2' ? 2 : 1;
+            log("GTA6RT_METAL_DISCARD_EXACT=%d: discard marks are forgotten at every dispatch%s", mode,
+                mode == 2 ? " and draw" : "");
+        }
+    }
+    void report() {
+        const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::int64_t due = next_ns.load(std::memory_order_relaxed);
+        if (now < due || !next_ns.compare_exchange_strong(due, now + 10'000'000'000ll)) return;
+        log("discard marks: marked %llu, passes loading DontCare from a mark %llu (colour %llu, depth %llu), marks "
+            "forgotten by dispatch %llu, by draw %llu (%llu times; exact mode %d)",
+            (unsigned long long)marked.load(), (unsigned long long)passes.load(), (unsigned long long)colour.load(),
+            (unsigned long long)depth.load(), (unsigned long long)by_dispatch.load(), (unsigned long long)by_draw.load(),
+            (unsigned long long)clears.load(), mode);
+    }
+};
+
 class Encoder {
 public:
     Encoder(MetalQueue* queue) : q_(queue), d_(queue->device()) {}
@@ -1801,6 +1833,7 @@ private:
     bool bind_tables(const DrawState& s, const StagePlan& plan, int stage);
     std::vector<std::uint8_t> push_block(const DrawState& s, const RootLayout* fallback) const;
     bool discard_follows(const gpu::Resource* r) const;
+    void forget_discards(bool compute);
     void dispatch(const CmdDispatch& c);
     bool bind_compute(const DrawState& s, MetalComputePipeline* p);
     void draw_mesh(const CmdDrawMesh& c);
@@ -2307,8 +2340,11 @@ void Encoder::visit(const Cmd& cmd) {
         for (std::uint32_t i = 0; i < pass_count_; ++i) attached |= pass_targets_[i].texture == c->resource;
         if (render_ && !explicit_ && attached) end_encoder();
         discarded_.insert(c->resource);
+        DiscardMarks::get().marked.fetch_add(1, std::memory_order_relaxed);
+        DiscardMarks::get().report();
     } else if (auto* c = std::get_if<CmdDraw>(&cmd)) {
         draw(*c);
+        forget_discards(false);
     } else if (auto* c = std::get_if<CmdCopyBuffer>(&cmd)) {
         if (render_) end_encoder();
         flush_clears();
@@ -2457,11 +2493,16 @@ void Encoder::visit(const Cmd& cmd) {
             }
         }
     } else if (auto* c = std::get_if<CmdDispatch>(&cmd)) {
+        forget_discards(true);
         dispatch(*c);
     } else if (auto* c = std::get_if<CmdDrawMesh>(&cmd)) {
         draw_mesh(*c);
+        forget_discards(false);
     } else if (auto* c = std::get_if<CmdIndirect>(&cmd)) {
+        const bool compute = c->desc.kind == IndirectKind::dispatch;
+        if (compute) forget_discards(true);
         indirect(*c);
+        if (!compute) forget_discards(false);
     } else if (auto* c = std::get_if<CmdQuery>(&cmd)) {
         query(*c);
     } else if (auto* c = std::get_if<CmdResolveQueries>(&cmd)) {
@@ -2525,6 +2566,16 @@ id<MTLComputeCommandEncoder> Encoder::compute() {
         open_record('C', timed, sample);
     }
     return compute_;
+}
+
+void Encoder::forget_discards(bool compute) {
+    if (discarded_.empty()) return;
+    DiscardMarks& m = DiscardMarks::get();
+    if (!m.mode || (!compute && m.mode < 2)) return;
+    (compute ? m.by_dispatch : m.by_draw).fetch_add(discarded_.size(), std::memory_order_relaxed);
+    m.clears.fetch_add(1, std::memory_order_relaxed);
+    discarded_.clear();
+    m.report();
 }
 
 bool Encoder::discard_follows(const gpu::Resource* r) const {
@@ -2757,6 +2808,7 @@ void Encoder::open_implicit() {
         }
         return std::nullopt;
     };
+    bool marked_dont_care = false;
     pass_count_ = bound_.count;
     for (std::uint32_t i = 0; i < bound_.count; ++i) {
         const TargetView& v = bound_.targets[i];
@@ -2770,6 +2822,8 @@ void Encoder::open_implicit() {
             rgba = p->rgba;
         } else if (was_discarded) {
             load = MTLLoadActionDontCare;
+            DiscardMarks::get().colour.fetch_add(1, std::memory_order_relaxed);
+            marked_dont_care = true;
         }
         attach(rp, v, i, load, MTLStoreActionUnknown, rgba);
         w = std::max(1u, v.texture->desc().width >> v.mip);
@@ -2803,11 +2857,17 @@ void Encoder::open_implicit() {
         } else if (was_discarded) {
             rp.depthAttachment.loadAction = MTLLoadActionDontCare;
             if (pass_depth_stencil_) rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
+            DiscardMarks::get().depth.fetch_add(1, std::memory_order_relaxed);
+            marked_dont_care = true;
         }
         w = t->desc().width;
         h = t->desc().height;
         keep(t->mtl());
         note_att(t, 0, rp.depthAttachment.loadAction, MTLStoreActionUnknown, true);
+    }
+    if (marked_dont_care) {
+        DiscardMarks::get().passes.fetch_add(1, std::memory_order_relaxed);
+        DiscardMarks::get().report();
     }
     explicit_ = false;
     begin_render(rp, w, h);

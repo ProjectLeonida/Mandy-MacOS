@@ -59,6 +59,11 @@ PoolInfo pool_info();
 // Host ranges of the windows physical pages are mapped into (aliases of pool slots).
 std::vector<std::pair<uintptr_t, uint64_t>> window_ranges();
 
+// The bytes DirectStorage holds for its staging buffer, for XMEM_WORKING_SET_STATISTICS::DirectStorageUsed (set by the
+// DirectStorage shim when its factory is made; no function, 0).
+using DirectStorageUsedFn = std::uint64_t (*)();
+void set_directstorage_used_fn(DirectStorageUsedFn fn);
+
 // Live physical pages, windows and mapped pages (tests and diagnostics).
 size_t live_physical_pages();
 size_t window_count();
