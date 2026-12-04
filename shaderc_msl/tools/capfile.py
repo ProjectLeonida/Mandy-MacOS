@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 TEX_STATUS = ["captured", "too_big", "unbound", "multisampled", "stencil_view", "budget", "no_buffer",
-              "unsupported_format", "no_layout"]
+              "unsupported_format", "no_layout", "capture_cap"]
 MTL_TYPE = {0: "1d", 1: "1d_array", 2: "2d", 3: "2d_array", 4: "2d_ms", 5: "cube", 6: "cube_array", 7: "3d",
             8: "2d_ms_array", 9: "buffer"}
 

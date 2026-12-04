@@ -8,7 +8,11 @@
 //     GTA6RT_METAL_MS_CAPTURE_TEX=0: no textures.
 //   GTA6RT_METAL_CS_CAPTURE_TEX=1 (with GTA6RT_METAL_CS_CAPTURE): each .cap gets a .tex of the textures its tables name.
 //   GTA6RT_METAL_CAPTURE_TOTAL_MB (512) caps everything these write, GTA6RT_METAL_CAPTURE_TEX_MAX_MB (16) each texture
-//   (a larger one is listed as skipped), GTA6RT_METAL_CAPTURE_INFLIGHT_MB (768) what captures not yet written may hold.
+//   (a larger one is listed as skipped), GTA6RT_METAL_CAPTURE_TEX_PER_MB (64) the textures of one capture (the largest
+//   are skipped first and listed), GTA6RT_METAL_CAPTURE_INFLIGHT_MB (768) what captures not yet written may hold.
+//   GTA6RT_METAL_CAPTURE_GIVEUP_S (15): a capture whose command buffer has not completed by then is given up loudly
+//   and its bytes leave the in-flight count. GTA6RT_METAL_CAPTURE_LIVE_S (2, 0: off): no capture is taken unless the
+//   layer presented within that many seconds (none while the world is stalled).
 
 #include "gfx10_descriptors.h"
 
@@ -26,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -60,11 +65,12 @@ enum class TexStatus : std::uint32_t {
     no_buffer = 6,
     unsupported_format = 7,
     no_layout = 8,
+    capture_cap = 9,
 };
 inline const char* tex_status_name(TexStatus s) {
     static const char* const names[] = {"captured", "too_big", "unbound", "multisampled", "stencil_view",
-                                        "budget", "no_buffer", "unsupported_format", "no_layout"};
-    return std::uint32_t(s) < 9 ? names[std::uint32_t(s)] : "?";
+                                        "budget", "no_buffer", "unsupported_format", "no_layout", "capture_cap"};
+    return std::uint32_t(s) < 10 ? names[std::uint32_t(s)] : "?";
 }
 
 struct ImageView {
@@ -94,26 +100,6 @@ inline void install(Resolver resolve, InfoFn info) {
     std::lock_guard lock(hooks().mutex);
     hooks().resolve = std::move(resolve);
     hooks().info = std::move(info);
-}
-
-// Work recorded by this thread's replays that must wait for its command buffer: run(true) once it completed, run(false)
-// when it never will (the submission failed). MetalQueue::execute_now hands them to the queue's progress fence.
-using Completion = std::function<void(bool)>;
-inline std::vector<Completion>& completions() {
-    thread_local std::vector<Completion> pending;
-    return pending;
-}
-inline void after_gpu(Completion f) { completions().push_back(std::move(f)); }
-inline void drop_completions() {
-    if (completions().empty()) return;
-    std::vector<Completion> stale;
-    stale.swap(completions());
-    for (Completion& f : stale) f(false);
-}
-inline std::vector<Completion> take_completions() {
-    std::vector<Completion> out;
-    out.swap(completions());
-    return out;
 }
 
 struct Budget {
@@ -156,6 +142,157 @@ inline void unreserve(std::uint64_t n) { budget().written.fetch_sub(n); }
 inline bool enter_flight(std::uint64_t n) { return take(budget().inflight, inflight_cap(), n); }
 inline void leave_flight(std::uint64_t n) { budget().inflight.fetch_sub(n); }
 inline bool room() { return budget().written.load() + (1u << 20) < total_cap() && budget().inflight.load() < inflight_cap(); }
+inline std::uint64_t per_capture_tex_cap() {
+    static const std::uint64_t c = env_mb("GTA6RT_METAL_CAPTURE_TEX_PER_MB", 64);
+    return c;
+}
+inline double env_seconds(const char* name, double fallback) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::atof(v) : fallback;
+}
+inline double seconds_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+// ---- captures in flight ----
+
+// One capture from encode until its files are written. Its bytes stay in the in-flight count until then, or until
+// GTA6RT_METAL_CAPTURE_GIVEUP_S pass without its command buffer completing: the watchdog then gives it up (loud line,
+// bytes released); a completion after that still writes the files.
+enum class Stage : int { encoded, submitted, completed, gave_up, dropped };
+struct Flight {
+    std::string what;
+    std::uint64_t bytes = 0;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    std::atomic<Stage> stage{Stage::encoded};
+};
+inline double giveup_s() {
+    static const double s = std::max(0.5, env_seconds("GTA6RT_METAL_CAPTURE_GIVEUP_S", 15.0));
+    return s;
+}
+struct Flights {
+    std::mutex mutex;
+    std::vector<std::shared_ptr<Flight>> live;
+    bool watching = false;
+    std::atomic<std::uint64_t> gave_up{0}, late{0};
+};
+inline Flights& flights() {
+    static Flights* f = new Flights;  // detached writers may outlive static destruction
+    return *f;
+}
+inline void reap() {
+    Flights& fl = flights();
+    std::vector<std::pair<std::shared_ptr<Flight>, Stage>> given;
+    {
+        std::lock_guard lock(fl.mutex);
+        std::erase_if(fl.live, [&](const std::shared_ptr<Flight>& f) {
+            Stage s = f->stage.load();
+            if (s != Stage::encoded && s != Stage::submitted) return true;
+            if (seconds_since(f->since) < giveup_s() || !f->stage.compare_exchange_strong(s, Stage::gave_up)) return false;
+            given.emplace_back(f, s);
+            return true;
+        });
+    }
+    for (const auto& [f, was] : given) {
+        leave_flight(f->bytes);
+        fl.gave_up.fetch_add(1);
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: capture %s GAVE UP after %.1f s: %s; its %.1f MiB leave "
+                     "GTA6RT_METAL_CAPTURE_INFLIGHT_MB (%llu given up so far; files are still written if it completes)\n",
+                     f->what.c_str(), seconds_since(f->since),
+                     was == Stage::encoded ? "encoded but never submitted (the execute holding it did not reach its queue)"
+                                           : "submitted, but its command buffer has not completed",
+                     double(f->bytes) / 1048576.0, static_cast<unsigned long long>(fl.gave_up.load()));
+    }
+}
+inline std::shared_ptr<Flight> track(std::string what, std::uint64_t bytes) {
+    auto f = std::make_shared<Flight>();
+    f->what = std::move(what);
+    f->bytes = bytes;
+    Flights& fl = flights();
+    std::lock_guard lock(fl.mutex);
+    fl.live.push_back(f);
+    if (!fl.watching) {
+        fl.watching = true;
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                reap();
+                Flights& w = flights();
+                std::lock_guard l(w.mutex);
+                if (w.live.empty()) {
+                    w.watching = false;
+                    return;
+                }
+            }
+        }).detach();
+    }
+    return f;
+}
+// The command buffer completed (done) or never will (!done). False when the capture had been given up: its bytes
+// already left the in-flight count.
+inline bool settle(const std::shared_ptr<Flight>& f, bool done) {
+    if (!f) return true;
+    Stage s = f->stage.load();
+    while (s == Stage::encoded || s == Stage::submitted)
+        if (f->stage.compare_exchange_weak(s, done ? Stage::completed : Stage::dropped)) return true;
+    if (done) flights().late.fetch_add(1);
+    return false;
+}
+
+// Work recorded by this thread's replays that must wait for its command buffer: run(true) once it completed, run(false)
+// when it never will (the submission failed). MetalQueue::execute_now hands them to the queue's progress fence.
+using Completion = std::function<void(bool)>;
+inline std::vector<Completion>& completions() {
+    thread_local std::vector<Completion> pending;
+    return pending;
+}
+inline std::vector<std::shared_ptr<Flight>>& pending_flights() {
+    thread_local std::vector<std::shared_ptr<Flight>> pending;
+    return pending;
+}
+inline void after_gpu(Completion f, std::shared_ptr<Flight> flight = nullptr) {
+    completions().push_back(std::move(f));
+    if (flight) pending_flights().push_back(std::move(flight));
+}
+inline void drop_completions() {
+    pending_flights().clear();
+    if (completions().empty()) return;
+    std::vector<Completion> stale;
+    stale.swap(completions());
+    for (Completion& f : stale) f(false);
+}
+inline std::vector<Completion> take_completions() {
+    for (const std::shared_ptr<Flight>& f : pending_flights()) {
+        Stage s = Stage::encoded;
+        f->stage.compare_exchange_strong(s, Stage::submitted);
+    }
+    pending_flights().clear();
+    std::vector<Completion> out;
+    out.swap(completions());
+    return out;
+}
+
+// GTA6RT_METAL_CAPTURE_LIVE_S: has the layer presented in that many seconds? `presents` is its present counter.
+inline bool frames_flowing(std::uint64_t presents) {
+    static const double live = env_seconds("GTA6RT_METAL_CAPTURE_LIVE_S", 2.0);
+    if (live <= 0) return true;
+    using clock = std::chrono::steady_clock;
+    static std::atomic<std::uint64_t> seen{~0ull};
+    static std::atomic<std::int64_t> changed{std::numeric_limits<std::int64_t>::min() / 2};
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();
+    const std::uint64_t prev = seen.exchange(presents);
+    if (prev != ~0ull && prev != presents) changed.store(now);
+    if (double(now - changed.load()) < live * 1e9) return true;
+    static std::atomic<unsigned> told{0};
+    static std::atomic<std::int64_t> last_told{std::numeric_limits<std::int64_t>::min() / 2};
+    if (now - last_told.load() > 10'000'000'000ll && told.fetch_add(1) < 8) {
+        last_told.store(now);
+        std::fprintf(stderr, "[rt] d3d12-metal: capture held back: no present in the last %.1f s "
+                             "(GTA6RT_METAL_CAPTURE_LIVE_S)\n", live);
+    }
+    return false;
+}
 
 inline bool cs_textures_on() {
     static const bool on = std::getenv("GTA6RT_METAL_CS_CAPTURE") && env_on("GTA6RT_METAL_CS_CAPTURE_TEX", false);
@@ -191,7 +328,22 @@ struct TexJob {
     std::vector<TexEntry> entries;
     std::shared_ptr<cgpu::Buffer> readback;
     std::uint64_t staged = 0;  // texture bytes, reserved in the budget and in flight
+    std::shared_ptr<Flight> flight;  // a capture of its own (compute), else the mesh capture's
+    std::size_t found = 0, bound = 0, over_cap = 0;
+    std::uint64_t over_cap_bytes = 0, largest_over = 0;
 };
+inline std::string tex_summary(const TexJob& j) {
+    std::size_t n[10] = {};
+    for (const TexEntry& e : j.entries) ++n[std::min<std::uint32_t>(std::uint32_t(e.status), 9)];
+    char t[512];
+    std::snprintf(t, sizeof t,
+                  "%zu T#s in reach, %zu bound, %zu captured (%.1f MiB); skipped: %zu over the per-capture cap "
+                  "GTA6RT_METAL_CAPTURE_TEX_PER_MB (%.1f MiB, largest %.1f MiB), %zu too big, %zu budget, %zu no buffer, "
+                  "%zu unbound, %zu other",
+                  j.found, j.bound, n[0], double(j.staged) / 1048576.0, j.over_cap, double(j.over_cap_bytes) / 1048576.0,
+                  double(j.largest_over) / 1048576.0, n[1], n[5], n[6], n[2], n[3] + n[4] + n[7] + n[8]);
+    return t;
+}
 struct Span {
     const std::uint8_t* data = nullptr;
     std::size_t size = 0;
@@ -204,6 +356,7 @@ inline constexpr std::size_t kMaxTexEntries = 4096;
 
 // Lays out the copies of every texture the layer binds for a T# found at a 16-byte step of `tables` (the T#s an
 // unbound T# would name are listed as unbound when they decode), reserving their bytes; one readback buffer holds all.
+// Smallest first while the per-capture cap, the in-flight cap and the total cap allow: the largest are skipped.
 inline std::shared_ptr<TexJob> plan_textures(cgpu::Device& device, const std::vector<Span>& tables) {
     auto job = std::make_shared<TexJob>();
     Resolver resolve;
@@ -224,7 +377,8 @@ inline std::shared_ptr<TexJob> plan_textures(cgpu::Device& device, const std::ve
         }
     std::vector<ImageView> views(keys.size());
     if (resolve && !keys.empty()) resolve(keys, views);
-    std::uint64_t at = 0;
+    job->found = keys.size();
+    std::vector<std::size_t> wanted;
     for (std::size_t k = 0; k < keys.size() && job->entries.size() < kMaxTexEntries; ++k) {
         const Key& key = keys[k];
         const ImageView& v = views[k];
@@ -238,6 +392,7 @@ inline std::shared_ptr<TexJob> plan_textures(cgpu::Device& device, const std::ve
         job->entries.push_back(e);
         TexEntry& x = job->entries.back();
         if (!bound) continue;
+        ++job->bound;
         x.index = v.index, x.dimension = v.dimension, x.sampled_class = v.sampled_class, x.address = v.address;
         const std::shared_ptr<cgpu::Texture>& tex = v.sampled ? v.sampled : v.storage;
         gta6rt::metal::TextureLayout storage{};
@@ -272,34 +427,61 @@ inline std::shared_ptr<TexJob> plan_textures(cgpu::Device& device, const std::ve
             x.status = TexStatus::unsupported_format;
             continue;
         }
-        std::uint64_t off = at;
         for (std::uint32_t m = 0; m < x.mips; ++m) {
             const std::uint32_t w = std::max(1u, x.width >> m), h = std::max(1u, x.height >> m);
             const std::uint32_t zs = volume ? std::max(1u, x.depth >> m) : x.slices;
-            for (std::uint32_t s = 0; s < zs; ++s) {
-                TexSub sub{m, s, w, h, bb * ((w + bd - 1) / bd), (h + bd - 1) / bd, off};
-                off += (sub.bytes() + 255) & ~255ull;
-                x.subs.push_back(sub);
-            }
+            for (std::uint32_t s = 0; s < zs; ++s) x.subs.push_back({m, s, w, h, bb * ((w + bd - 1) / bd), (h + bd - 1) / bd, 0});
         }
-        const std::uint64_t bytes = x.bytes();
-        if (bytes > texture_cap()) {
+        if (x.bytes() > texture_cap()) {
             x.status = TexStatus::too_big, x.subs.clear();
-            continue;
-        }
-        if (!reserve(bytes)) {
-            x.status = TexStatus::budget, x.subs.clear();
-            continue;
-        }
-        if (!enter_flight(bytes)) {
-            unreserve(bytes);
-            x.status = TexStatus::budget, x.subs.clear();
             continue;
         }
         x.status = TexStatus::captured;
         x.keep = tex;
-        job->staged += bytes;
-        at = off;
+        wanted.push_back(job->entries.size() - 1);
+    }
+    std::stable_sort(wanted.begin(), wanted.end(),
+                     [&](std::size_t a, std::size_t b) { return job->entries[a].bytes() < job->entries[b].bytes(); });
+    const auto left = [](std::uint64_t used, std::uint64_t cap) { return cap > used ? cap - used : 0; };
+    const std::uint64_t room_flight = left(budget().inflight.load(), inflight_cap());
+    const std::uint64_t room_total = left(budget().written.load(), total_cap());
+    std::uint64_t sum = 0;
+    std::vector<std::size_t> taken;
+    for (std::size_t i : wanted) {
+        TexEntry& x = job->entries[i];
+        const std::uint64_t n = x.bytes();
+        if (sum + n > per_capture_tex_cap()) {
+            ++job->over_cap, job->over_cap_bytes += n, job->largest_over = std::max(job->largest_over, n);
+            x.status = TexStatus::capture_cap;
+        } else if (sum + n > room_flight || sum + n > room_total) {
+            x.status = TexStatus::budget;
+        } else {
+            sum += n;
+            taken.push_back(i);
+            continue;
+        }
+        x.subs.clear(), x.keep.reset();
+    }
+    const auto drop_taken = [&](TexStatus why) {
+        for (std::size_t i : taken) {
+            TexEntry& x = job->entries[i];
+            x.status = why, x.subs.clear(), x.keep.reset();
+        }
+    };
+    if (sum && !reserve(sum)) {
+        drop_taken(TexStatus::budget);
+        return job;
+    }
+    if (sum && !enter_flight(sum)) {
+        unreserve(sum);
+        drop_taken(TexStatus::budget);
+        return job;
+    }
+    job->staged = sum;
+    std::uint64_t at = 0;
+    for (TexEntry& x : job->entries) {
+        if (x.status != TexStatus::captured) continue;
+        for (TexSub& s : x.subs) s.offset = at, at += (s.bytes() + 255) & ~255ull;
     }
     if (!at) return job;
     cgpu::BufferDesc bd;
@@ -490,6 +672,7 @@ struct MeshCapture {
     std::shared_ptr<cgpu::Buffer> readback;
     std::shared_ptr<TexJob> tex;
     std::uint64_t reserved = 0;
+    std::shared_ptr<Flight> flight;
 };
 
 // The regions of a draw or dispatch, as GTA6RT_METAL_CS_CAPTURE takes them: each user-data word >= 0x10000 read as a
@@ -667,30 +850,38 @@ struct Taken {
     int index = -1;
 };
 struct TakenMap {
+    struct Slot {
+        int made = 0;
+        double last = 0, not_before = 0;
+    };
     std::mutex mutex;
-    std::map<std::string, std::pair<int, double>> by_stage;  // captures made, when the last was taken
+    std::map<std::string, Slot> by_stage;
 };
 inline TakenMap& taken_map() {
     static TakenMap m;
     return m;
 }
-// A slot for a capture of this pipeline's draw now, or index -1.
-inline Taken mesh_take(const char* label) {
+inline double capture_clock() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return seconds_since(t0);
+}
+// A slot for a capture of this pipeline's draw now, or index -1. `presents`: the layer's present counter.
+inline Taken mesh_take(const char* label, std::uint64_t presents) {
     const MeshConfig& cfg = mesh_config();
     Taken t;
     if (cfg.names.empty() || !label) return t;
     const std::string stage = mesh_stage(label);
     if (!cfg.names.count(stage) && !cfg.names.count(label)) return t;
-    static const auto t0 = std::chrono::steady_clock::now();
-    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (now < cfg.after_s || !room()) return t;
+    static const double t0 = capture_clock();
+    const double now = capture_clock();
+    if (now - t0 < cfg.after_s || !room()) return t;
     TakenMap& m = taken_map();
     std::lock_guard lock(m.mutex);
-    auto& [n, last] = m.by_stage[stage];
-    if (n >= cfg.max || (n && now - last < 3.0)) return t;
+    TakenMap::Slot& s = m.by_stage[stage];
+    if (s.made >= cfg.max || (s.made && now - s.last < 3.0) || now < s.not_before || !frames_flowing(presents)) return t;
     t.name = stage;
-    t.index = n++;
-    last = now;
+    t.index = s.made++;
+    s.last = now;
     return t;
 }
 // The capture was not made: with `retry` (captures in flight hold too much now) a draw 3 s later takes the slot
@@ -699,12 +890,13 @@ inline void mesh_give_back(const Taken& t, const char* why, bool retry) {
     if (t.index < 0) return;
     TakenMap& m = taken_map();
     std::lock_guard lock(m.mutex);
-    if (retry) --m.by_stage[t.name].first;
-    else m.by_stage[t.name].first = mesh_config().max;
+    TakenMap::Slot& s = m.by_stage[t.name];
+    if (retry) --s.made, s.not_before = capture_clock() + 3.0;
+    else s.made = mesh_config().max;
     static unsigned told = 0;
     if (told++ < 16)
         std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s_%d not made: %s%s\n", t.name.c_str(), t.index, why,
-                     retry ? " (retried later)" : " (no more of this pipeline)");
+                     retry ? " (retried 3 s later)" : " (no more of this pipeline)");
 }
 inline std::string file_stem(const std::string& dir, const std::string& name, int index) {
     std::string f = name;
@@ -713,16 +905,25 @@ inline std::string file_stem(const std::string& dir, const std::string& name, in
     return dir + "/" + f + "_" + std::to_string(index);
 }
 
+inline std::string late_note(const std::shared_ptr<Flight>& f, bool owned) {
+    if (owned || !f) return "";
+    char t[96];
+    std::snprintf(t, sizeof t, " (LATE: completed %.1f s after encode, after the give-up)", seconds_since(f->since));
+    return t;
+}
+
 // After the GPU copies completed: the staged bytes into the regions and arguments, both files written, the bytes
-// left in flight released.
+// left in flight released (unless the watchdog gave the capture up and released them already).
 inline void finish_mesh(const std::shared_ptr<MeshCapture>& c, bool done) {
     const std::uint64_t tex_bytes = c->tex ? c->tex->staged : 0;
+    const bool owned = settle(c->flight, done);
     if (!done) {
         unreserve(c->reserved + tex_bytes);
-        leave_flight(c->reserved + tex_bytes);
+        if (owned) leave_flight(c->reserved + tex_bytes);
+        std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s not written: its submission failed\n", c->path.c_str());
         return;
     }
-    std::thread([c, tex_bytes] {
+    std::thread([c, tex_bytes, owned] {
         const auto* rb = c->readback ? static_cast<const std::uint8_t*>(c->readback->cpu_pointer()) : nullptr;
         for (Region& r : c->regions)
             if (r.staged >= 0 && rb) r.bytes.assign(rb + r.staged, rb + r.staged + r.size);
@@ -741,33 +942,37 @@ inline void finish_mesh(const std::shared_ptr<MeshCapture>& c, bool done) {
         std::size_t staged = 0;
         for (const Region& r : c->regions) staged += r.staged >= 0;
         std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s.mscap%s: groups %ux%ux%u%s, %u tables, %zu ranges (%zu read "
-                             "on the GPU before the draw), %.1f MiB; textures %zu of %zu T#s, %.1f MiB%s\n",
+                             "on the GPU before the draw), %.1f MiB; textures %zu of %zu T#s, %.1f MiB%s%s\n",
                      c->path.c_str(), ok && tok ? "" : " WRITE FAILED", c->grid[0], c->grid[1], c->grid[2],
                      c->indirect ? " (indirect, first record)" : "", c->tables, c->regions.size() - c->tables, staged,
                      double(c->reserved) / 1048576.0, tex_ok, tex_n, double(tex_bytes) / 1048576.0,
-                     c->split ? "; split64 route" : "");
+                     c->split ? "; split64 route" : "", late_note(c->flight, owned).c_str());
         c->readback.reset();
         if (c->tex) c->tex->readback.reset();
-        leave_flight(c->reserved + tex_bytes);
+        if (owned) leave_flight(c->reserved + tex_bytes);
         budget().finished.fetch_add(1);
     }).detach();
 }
 
 inline void finish_textures(const std::shared_ptr<TexJob>& job, const std::string& path, bool done) {
+    const bool owned = settle(job->flight, done);
     if (!done) {
         unreserve(job->staged);
-        leave_flight(job->staged);
+        if (owned) leave_flight(job->staged);
+        if (job->staged)
+            std::fprintf(stderr, "[rt] d3d12-metal: capture textures %s not written: its submission failed\n", path.c_str());
         return;
     }
-    std::thread([job, path] {
+    std::thread([job, path, owned] {
         const auto* td = job->readback ? static_cast<const std::uint8_t*>(job->readback->cpu_pointer()) : nullptr;
         const bool ok = write_textures(path, *job, td);
         std::size_t n = 0;
         for (const TexEntry& e : job->entries) n += e.status == TexStatus::captured;
-        std::fprintf(stderr, "[rt] d3d12-metal: capture textures %s%s: %zu of %zu T#s, %.1f MiB\n", path.c_str(),
-                     ok ? "" : " WRITE FAILED", n, job->entries.size(), double(job->staged) / 1048576.0);
+        std::fprintf(stderr, "[rt] d3d12-metal: capture textures %s%s: %zu of %zu T#s, %.1f MiB%s\n", path.c_str(),
+                     ok ? "" : " WRITE FAILED", n, job->entries.size(), double(job->staged) / 1048576.0,
+                     late_note(job->flight, owned).c_str());
         job->readback.reset();
-        leave_flight(job->staged);
+        if (owned) leave_flight(job->staged);
         budget().finished.fetch_add(1);
     }).detach();
 }

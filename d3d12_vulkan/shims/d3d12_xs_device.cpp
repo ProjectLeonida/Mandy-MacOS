@@ -3108,6 +3108,18 @@ void describe_slot_arg(ListProxy* self, std::uint64_t value, char* out, std::siz
     if (!value) return void(std::snprintf(out, room, "0"));
     if (value < 0x100000) return void(std::snprintf(out, room, "int"));
     const void* p = reinterpret_cast<const void*>(value);
+    if (!accessible_range(p, 64, false)) {
+        DeviceProxy* dev = self->device;
+        std::uint64_t start = 0, size = 0;
+        if (dev && dev->resource_provider)
+            if (ID3D12Resource* r = dev->resource_provider(dev->real, value, 1, &start, &size)) {
+                r->Release();
+                return void(std::snprintf(out, room, "gpu-va in buffer (+0x%llx of 0x%llx)",
+                                          static_cast<unsigned long long>(value - start),
+                                          static_cast<unsigned long long>(size)));
+            }
+        return void(std::snprintf(out, room, "unmapped"));
+    }
     if (is_heap_proxy(p)) return void(std::snprintf(out, room, "heap-proxy"));
     if (is_list_proxy_impl(p)) return void(std::snprintf(out, room, "list-proxy"));
     if (proxy_real_object(p)) return void(std::snprintf(out, room, "proxy"));

@@ -1117,6 +1117,7 @@ private:
         static const auto t0 = std::chrono::steady_clock::now();
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (now < after_s) return;
+        if (!capture::frames_flowing(context_.stats().presents.load(std::memory_order_relaxed))) return;
         int index = 0;
         {
             std::lock_guard lock(mutex);
@@ -1170,6 +1171,11 @@ private:
         std::string file = label.substr(0, label.find(' '));
         std::replace(file.begin(), file.end(), '/', '_');
         file = cfg.dir + "/" + file + "_" + std::to_string(index) + ".cap";
+        if (!capture::reserve(total)) {
+            std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s not made: GTA6RT_METAL_CAPTURE_TOTAL_MB reached\n",
+                         file.c_str());
+            return;
+        }
         if (capture::cs_textures_on()) {
             std::vector<capture::Span> spans;
             for (std::size_t r = 0; r < tables; ++r) spans.push_back({regions[r].bytes.data(), regions[r].bytes.size()});
@@ -1211,11 +1217,12 @@ private:
         job->first = std::move(regions);
         const std::array<std::uint32_t, 32> ud = user_data;
         const std::uint32_t staged = std::uint32_t(job->second.size());
+        const bool gpu_part = !job->second.empty() || args_copy;
         auto write = [job, file, label, ud, x, y, z, indirect, tables, total, staged,
-                      args_copy = std::shared_ptr<gpu::Buffer>(std::move(args_copy))]() mutable {
+                      args_copy = std::shared_ptr<gpu::Buffer>(std::move(args_copy))](bool gpu_done) mutable {
             std::uint32_t gx = x, gy = y, gz = z;
-            if (!job->second.empty() || args_copy) {
-                std::this_thread::sleep_for(std::chrono::seconds(3));
+            const bool cpu_view = !gpu_done && (!job->second.empty() || args_copy);
+            if (gpu_done) {
                 for (Staged& s : job->second)
                     std::memcpy(job->first[s.region].bytes.data(), s.buffer->cpu_pointer(), job->first[s.region].bytes.size());
                 if (args_copy) {
@@ -1224,7 +1231,10 @@ private:
                 }
             }
             std::FILE* f = std::fopen(file.c_str(), "wb");
-            if (!f) return;
+            if (!f) {
+                std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s: WRITE FAILED (cannot open)\n", file.c_str());
+                return;
+            }
             const auto put32 = [&](std::uint32_t w) { std::fwrite(&w, 4, 1, f); };
             std::fwrite("CSCAP001", 1, 8, f);
             put32(std::uint32_t(label.size()));
@@ -1239,14 +1249,26 @@ private:
                 put32(r.kind);
                 std::fwrite(r.bytes.data(), 1, r.bytes.size(), f);
             }
-            std::fclose(f);
-            std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s: %ux%ux%u%s, %zu tables, %zu buffers (%u read on the GPU "
-                                 "before the dispatch), %.1f MiB\n",
-                         file.c_str(), gx, gy, gz, indirect ? " (indirect, first record)" : "", tables,
-                         job->first.size() - tables, staged, double(total) / 1048576.0);
+            const bool ok = !std::ferror(f);
+            const bool closed = std::fclose(f) == 0;
+            std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s%s: %ux%ux%u%s, %zu tables, %zu buffers (%u read on the GPU "
+                                 "before the dispatch), %.1f MiB%s\n",
+                         file.c_str(), ok && closed ? "" : " WRITE FAILED", gx, gy, gz,
+                         indirect ? " (indirect, first record)" : "", tables, job->first.size() - tables,
+                         cpu_view ? 0u : staged, double(total) / 1048576.0,
+                         cpu_view ? "; its GPU copies never ran: the CPU's view at encode" : "");
         };
-        if (on_gpu) std::thread(std::move(write)).detach();
-        else write();
+        if (on_gpu && gpu_part) {
+            std::shared_ptr<capture::Flight> flight = capture::track("cs " + file, 0);
+            capture::after_gpu(
+                [write, flight](bool done) mutable {
+                    capture::settle(flight, done);
+                    std::thread([write, done]() mutable { write(done); }).detach();
+                },
+                flight);
+        } else {
+            std::thread([write]() mutable { write(false); }).detach();
+        }
     }
 
     // capture::plan_textures over `tables`, copied on the GPU here (before the dispatch or draw), written to `path`.
@@ -1257,14 +1279,18 @@ private:
             capture::record_texture_copies(out_, *job);
             barrier_all(d3d12_state::copy_source, d3d12_state::unordered_access);
         }
-        capture::after_gpu([job, path](bool done) { capture::finish_textures(job, path, done); });
+        job->flight = capture::track("textures " + path, job->staged);
+        std::fprintf(stderr, "[rt] d3d12-metal: capture textures %s: encoded: %s\n", path.c_str(),
+                     capture::tex_summary(*job).c_str());
+        capture::after_gpu([job, path](bool done) { capture::finish_textures(job, path, done); }, job->flight);
     }
 
     // GTA6RT_METAL_MS_CAPTURE (metal_capture.h): one draw of a listed mesh pipeline, everything it reads copied on the
     // GPU right before it. `a`: its indirect arguments (the first records and the count word are copied too).
     void ms_capture(const Draw& draw, const MetalGraphicsPipeline& p, const IndirectDrawArgs* a) {
-        const capture::Taken taken = capture::mesh_take(p.name);
+        const capture::Taken taken = capture::mesh_take(p.name, context_.stats().presents.load(std::memory_order_relaxed));
         if (taken.index < 0) return;
+        const auto encode_start = std::chrono::steady_clock::now();
         auto c = std::make_shared<capture::MeshCapture>();
         c->label = p.name;
         c->path = capture::file_stem(capture::mesh_config().dir, taken.name, taken.index);
@@ -1343,7 +1369,17 @@ private:
         if (c->count_staged >= 0) out_.copy_buffer(c->readback.get(), std::uint64_t(c->count_staged), count.buffer, count.offset, 4);
         if (c->tex) capture::record_texture_copies(out_, *c->tex);
         barrier_all(d3d12_state::copy_source, d3d12_state::unordered_access);
-        capture::after_gpu([c](bool done) { capture::finish_mesh(c, done); });
+        const std::uint64_t tex_bytes = c->tex ? c->tex->staged : 0;
+        c->flight = capture::track(c->path, c->reserved + tex_bytes);
+        std::size_t staged = 0;
+        for (const capture::Region& r : c->regions) staged += r.staged >= 0;
+        std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s: encoded in %.1f ms (%u tables, %zu ranges, %zu on the GPU, "
+                             "%.1f MiB); textures: %s; written when its command buffer completes\n",
+                     c->path.c_str(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - encode_start).count(),
+                     c->tables, c->regions.size() - c->tables, staged, double(c->reserved) / 1048576.0,
+                     c->tex ? capture::tex_summary(*c->tex).c_str() : "off");
+        capture::after_gpu([c](bool done) { capture::finish_mesh(c, done); }, c->flight);
     }
 
     // GTA6RT_METAL_STALE_PROBE=<part of a pipeline name>[,...] (diagnostic): the T#s in the first 256 bytes of each

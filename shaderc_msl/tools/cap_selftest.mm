@@ -3,7 +3,11 @@
 // planned from a synthetic table, copied by the backend's command lists after GPU work that rewrites one of them,
 // written by the completion path, read back by the C++ reader and by cap_textures.h (the offline loader), and
 // compared texel for texel; then a synthetic mesh capture (regions found through user data -> table -> V#s, one range
-// staged on the GPU, indirect arguments) goes through finish_mesh and read_mesh.
+// staged on the GPU, indirect arguments) goes through finish_mesh and read_mesh. Then a capture whose queue is held at
+// the commit gate (a wait the CPU signals late) while the compute and copy queues have work in flight: it must be given
+// up after GTA6RT_METAL_CAPTURE_GIVEUP_S with its bytes released, a capture on another queue must still complete and be
+// written meanwhile, the late completion must write the same file without releasing the bytes twice, and a dropped
+// submission must release everything.
 //   cap_selftest OUTDIR          (run through tmem_slot.sh; prints PASS/FAIL lines, exit 0 when all pass)
 #include "metal_capture.h"
 #include "cap_textures.h"
@@ -71,6 +75,8 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) return 2;
         const std::string out = argv[1];
+        setenv("GTA6RT_METAL_CAPTURE_GIVEUP_S", "2", 1);
+        setenv("GTA6RT_METAL_CAPTURE_TEX_PER_MB", "2", 1);
         auto dev = gta6rt::metal::create_device();
         if (!dev) {
             std::printf("FAIL no device\n");
@@ -129,6 +135,12 @@ int main(int argc, char** argv) {
         {
             Case& c = add("too big (20 MiB)", TD::tex2d, gpu::format::r8g8b8a8_unorm, 2048, 2560, 1, 1, 4, 1);
             c.upload = false, c.want = C::TexStatus::too_big;
+        }
+        add("rgba8 768 KiB (inside the 2 MiB per-capture cap)", TD::tex2d, gpu::format::r8g8b8a8_unorm, 512, 384, 1, 1, 4, 1);
+        {
+            Case& c = add("rgba8 1.5 MiB (the largest: over the per-capture cap)", TD::tex2d, gpu::format::r8g8b8a8_unorm,
+                          768, 512, 1, 1, 4, 1);
+            c.want = C::TexStatus::capture_cap;
         }
 
         std::map<C::Key, std::shared_ptr<gpu::Texture>> bound;
@@ -214,6 +226,9 @@ int main(int argc, char** argv) {
         const std::string tex_path = out + "/selftest.tex";
         std::shared_ptr<C::TexJob> job = C::plan_textures(*dev, {C::Span{table.data(), table.size()}});
         EXPECT(job->readback != nullptr, "readback buffer");
+        EXPECT(job->over_cap == 1 && job->largest_over == 768ull * 512 * 4, "per-capture cap: %zu over, largest %llu",
+               job->over_cap, (unsigned long long)job->largest_over);
+        std::printf("plan: %s\n", C::tex_summary(*job).c_str());
         C::record_texture_copies(*list, *job);
         C::after_gpu([job, tex_path](bool done) { C::finish_textures(job, tex_path, done); });
         EXPECT(list->close() == gpu::Status::ok, "close");
@@ -391,6 +406,93 @@ int main(int argc, char** argv) {
                    mt.entries[0].status == C::TexStatus::captured,
                "mesh capture texture");
         if (!failures) std::printf("PASS mesh capture round trip (%zu regions, 1 staged, args, 1 texture)\n", m.regions.size());
+
+        // A capture held at the commit gate while other queues have work in flight.
+        {
+            const int before = failures;
+            auto qc = dev->create_queue(gpu::QueueType::compute, "cap selftest compute");
+            auto qy = dev->create_queue(gpu::QueueType::copy, "cap selftest copy");
+            auto gate = dev->create_fence(0), fq = dev->create_fence(0), fc = dev->create_fence(0), fy = dev->create_fence(0);
+            const std::uint64_t big = 64ull << 20;
+            auto ba = dev->create_buffer({big, gpu::MemoryKind::device_local, gpu::usage::copy, "busy a"});
+            auto bb = dev->create_buffer({big, gpu::MemoryKind::device_local, gpu::usage::copy, "busy b"});
+            auto busy = [&](gpu::QueueType t) {
+                auto l = dev->create_command_list(t);
+                for (int i = 0; i < 16; ++i) l->copy_buffer(i & 1 ? ba.get() : bb.get(), 0, i & 1 ? bb.get() : ba.get(), 0, big);
+                EXPECT(l->close() == gpu::Status::ok, "busy close");
+                return l;
+            };
+            auto lc = busy(gpu::QueueType::compute), ly = busy(gpu::QueueType::copy);
+            gpu::CommandList* lcs[] = {lc.get()};
+            gpu::CommandList* lys[] = {ly.get()};
+            EXPECT(qc->execute(lcs) == gpu::Status::ok, "compute busy execute");
+            EXPECT(qy->wait(gate.get(), 1) == gpu::Status::ok && qy->execute(lys) == gpu::Status::ok, "copy busy execute");
+            qy->signal(fy.get(), 1);
+
+            const auto capture_on = [&](gpu::Queue& queue, gpu::QueueType type, gpu::Fence& done, std::uint64_t value,
+                                        const std::string& path) {
+                auto l = dev->create_command_list(type);
+                std::shared_ptr<C::TexJob> j = C::plan_textures(*dev, {C::Span{table.data(), table.size()}});
+                C::record_texture_copies(*l, *j);
+                j->flight = C::track(path, j->staged);
+                C::after_gpu([j, path](bool ok) { C::finish_textures(j, path, ok); }, j->flight);
+                EXPECT(l->close() == gpu::Status::ok, "capture close");
+                gpu::CommandList* one[] = {l.get()};
+                EXPECT(queue.execute(one) == gpu::Status::ok, "capture execute");
+                queue.signal(&done, value);
+                for (C::Completion& f : C::take_completions()) done.on_completion(value, [f] { f(true); });
+                return j;
+            };
+            const std::uint64_t finished0 = C::budget().finished.load();
+            const std::string held_path = out + "/selftest_held.tex", free_path = out + "/selftest_free.tex";
+            std::remove(held_path.c_str());
+            EXPECT(q->wait(gate.get(), 1) == gpu::Status::ok, "wait");
+            auto held = capture_on(*q, gpu::QueueType::direct, *fq, 1, held_path);
+            EXPECT(held->staged > 0 && C::budget().inflight.load() == held->staged, "held capture in flight: %llu",
+                   (unsigned long long)C::budget().inflight.load());
+            EXPECT(held->flight->stage.load() == C::Stage::submitted, "held capture marked submitted");
+            bool gave_up = false;
+            for (int i = 0; i < 600 && !gave_up; ++i) {
+                gave_up = held->flight->stage.load() == C::Stage::gave_up;
+                if (!gave_up) usleep(10000);
+            }
+            EXPECT(gave_up && C::flights().gave_up.load() == 1, "held capture given up after GTA6RT_METAL_CAPTURE_GIVEUP_S");
+            EXPECT(C::budget().inflight.load() == 0, "its bytes left the in-flight count: %llu",
+                   (unsigned long long)C::budget().inflight.load());
+            EXPECT(fq->completed_value() == 0 && access(held_path.c_str(), F_OK) != 0, "nothing written while held");
+
+            auto free_job = capture_on(*qc, gpu::QueueType::compute, *fc, 1, free_path);
+            EXPECT(wait_written(finished0 + 1), "a capture on another queue is written while the first is held");
+            EXPECT(fq->completed_value() == 0, "the held queue is still held");
+            EXPECT(access(free_path.c_str(), F_OK) == 0, "free capture file");
+
+            EXPECT(gate->signal_cpu(1) == gpu::Status::ok, "gate opened");
+            EXPECT(wait_written(finished0 + 2), "the late completion is written");
+            EXPECT(C::flights().late.load() == 1, "one late completion: %llu", (unsigned long long)C::flights().late.load());
+            EXPECT(C::budget().inflight.load() == 0, "in-flight count after the late completion: %llu (not released twice)",
+                   (unsigned long long)C::budget().inflight.load());
+            std::vector<std::uint8_t> h, f, ref;
+            C::slurp(held_path, h), C::slurp(free_path, f), C::slurp(tex_path, ref);
+            EXPECT(!h.empty() && h == f && h == ref, "late, free and first files hold the same bytes (%zu %zu %zu)", h.size(),
+                   f.size(), ref.size());
+            EXPECT(fy->wait_cpu(1, 10'000'000'000ull) == gpu::Status::ok && qc->wait_idle(10'000'000'000ull) == gpu::Status::ok,
+                   "busy queues drained");
+
+            const std::uint64_t written0 = C::budget().written.load();
+            auto dl = dev->create_command_list(gpu::QueueType::direct);
+            std::shared_ptr<C::TexJob> dj = C::plan_textures(*dev, {C::Span{table.data(), table.size()}});
+            C::record_texture_copies(*dl, *dj);
+            dj->flight = C::track("dropped", dj->staged);
+            C::after_gpu([dj](bool ok) { C::finish_textures(dj, "unused", ok); }, dj->flight);
+            EXPECT(C::budget().written.load() == written0 + dj->staged && dj->staged, "dropped capture reserved");
+            C::drop_completions();
+            EXPECT(dj->flight->stage.load() == C::Stage::dropped && C::budget().inflight.load() == 0 &&
+                       C::budget().written.load() == written0,
+                   "a dropped submission releases its bytes");
+            if (failures == before)
+                std::printf("PASS held capture: given up after 2 s with its bytes released, another queue's capture written "
+                            "meanwhile, the late completion written once (identical bytes), drop releases\n");
+        }
         std::printf("%s: %d failures\n", failures ? "FAIL" : "PASS", failures);
         return failures ? 1 : 0;
     }
