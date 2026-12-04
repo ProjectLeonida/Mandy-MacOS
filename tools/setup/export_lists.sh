@@ -48,6 +48,23 @@ rows "$b/stencil-x86_64/ednk/overlay.tsv" >"$out/ednk.names"
 need "$b/pc7/arch-world/pcache-tier.txt"
 cp "$b/pc7/arch-world/pcache-tier.txt" "$out/world-tier.txt"
 
+defaults="$port/d3d12_metal/tools/default_overlays.txt"
+extra=()
+while read -r kind path; do
+    [ "$kind" = tier ] || continue
+    case "$path" in /*) t="$path" ;; *) t="$port/$path" ;; esac
+    [ "$t/pcache-tier.txt" = "$b/pc7/arch-world/pcache-tier.txt" ] && continue
+    [ -f "$t/pcache-tier.txt" ] && extra+=("$t/pcache-tier.txt")
+done <"$defaults"
+if [ "${#extra[@]}" -gt 0 ]; then
+    { grep '^#' "$out/world-tier.txt" | head -2
+      awk -F'\t' 'NR == FNR {if ($0 !~ /^#/) seen[$1] = 1; next} $0 !~ /^#/ && NF >= 5 && !($1 in seen) {seen[$1] = 1; print}' \
+          "$out/world-tier.txt" "${extra[@]}"
+    } >"$out/tier-extra.txt"
+else
+    rm -f "$out/tier-extra.txt"
+fi
+
 cat >"$out/README.txt" <<'EOF'
 Recipe lists for tools/setup.sh --lists (game-derived: shader names and pipeline descriptions; do not publish
 without deciding to).
@@ -70,6 +87,8 @@ without deciding to).
   a64.names              64-bit image atomics (fork --image-atomic64, speckle_msl.py --atomic64)
   ednk.names             early-fragment-test pixel shaders without KILL_ENABLE (speckle_msl.py --early-depth)
   world-tier.txt         the world pipeline list (prepare_shaders --manifest) for the pipeline tier
+  tier-extra.txt         pipelines the other tiers of the defaults manifest hold that world-tier.txt lacks (read by the
+                         stages that pick pipelines from the world list; absent when there are none)
 EOF
-wc -l "$out"/*.names "$out/world-tier.txt" | sed 's/^/  /'
+wc -l "$out"/*.names "$out/world-tier.txt" $( [ -f "$out/tier-extra.txt" ] && echo "$out/tier-extra.txt" ) | sed 's/^/  /'
 echo "lists written to $out"

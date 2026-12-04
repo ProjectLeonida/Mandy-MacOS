@@ -151,6 +151,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--s52", default=None, help="spike/s5.2-msl-corpus, to check the scalar model against its MSL")
+    ap.add_argument("--stems", default=None, help="only the mesh shaders listed in this file (one name a line)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     index = json.load(open(os.path.join(a.spirv_dir, "index.json")))
@@ -172,6 +173,9 @@ def main():
             else:
                 ms_ps[msn].add(None)
     mss = sorted(k for k, v in index.items() if v["stage"] == "ms")
+    if a.stems:
+        keep = {l.rstrip("\n") for l in open(a.stems)}
+        mss = [k for k in mss if k in keep]
     ps_needed = sorted({p for k in mss for p in ms_ps.get(k, ()) if p})
     sp = lambda n: os.path.join(a.spirv_dir, n + ".spv")
     with cf.ProcessPoolExecutor(a.jobs) as ex:

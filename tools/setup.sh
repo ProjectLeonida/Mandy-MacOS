@@ -11,7 +11,9 @@
 #                   fmix32 rebuild are skipped, and the game starts with the overlays that exist (slower; the world
 #                   stays dark for a minute or more while its pipelines compile). The overlays and tiers are the
 #                   ones d3d12_metal/tools/default_overlays.txt names (the list the game reads at start); with
-#                   --lists the last stage fails when one is missing, without it it only lists them.
+#                   --lists the last stage fails when one is missing, without it it only lists them. The lists'
+#                   tier-extra.txt (pipelines of the other tiers that the world list lacks) is read by ov-pslink
+#                   (the pairs it links) and tier-sstruct (the one tier that holds them).
 #   --tier-from DIR build the pipeline tier from a run's archive directory (its pcache-manifest.txt) instead
 #   --jobs N        compile jobs, 1-3 (default 3)
 #   --only A,B      run only these stages, even if done; --from A: A and every later stage
@@ -29,7 +31,7 @@ T="$port/shaders_vk/translator/tools"
 S="$port/shaderc_msl/tools"
 D="$port/d3d12_metal/tools"
 
-STAGES="preflight binaries corpus bcpack store-pairs store-fit store-batch store-routes ov-mspeed ov-rectvs ov-mop ov-tmem ov-mcc ov-overrides ov-uintps ov-psni ov-csov ov-sstruct ov-a64 ov-ednk ov-edni catalog tier tier-csov tier-psni tier-sstruct rehash defaults-check config"
+STAGES="preflight binaries corpus bcpack store-pairs store-fit store-batch store-routes ov-mspeed ov-rectvs ov-mop ov-tmem ov-mcc ov-overrides ov-uintps ov-psni ov-csov ov-sstruct ov-pslink ov-a64 ov-ednk ov-edni catalog tier tier-csov tier-psni tier-sstruct tier-pslink rehash defaults-check config"
 
 # no default overlay or tier reads their outputs: a64 and ednk are rows waiting to become default (edni is their code-size
 # rebuild), rehash runs only when the defaults manifest has an fmix32-overlay line
@@ -54,6 +56,7 @@ ov-uintps|18 min at 2 jobs (2,159 job-seconds)|0.25 GiB|M
 ov-psni|about 35 min at 2 jobs (3,913 job-seconds)|1.0 GiB|M job-seconds, I wall time
 ov-csov|about 1.5 h at 3 jobs (15,660 job-seconds)|0.55 GiB|M job-seconds, I wall time
 ov-sstruct|10-20 min (19 mesh shaders through the translator fork, two flag sets)|0.1 GiB|M disk, I time
+ov-pslink|about 5 min at 2 jobs (94 rows; 1.5 min of it measured on 5 rows)|0.1 GiB|M disk, I time
 ov-a64|1-2 min|1 MiB|I
 ov-ednk|5-10 min at 2 jobs|60 MiB|M disk, I time
 ov-edni|1-3 min at 3 jobs (163 job-seconds)|50 MiB|M
@@ -61,12 +64,13 @@ catalog|seconds|70 MiB|M
 tier|1.5-3 h cold at 3 jobs (2,121 world pipelines took 70 min)|3.1 GiB|M part, I total
 tier-csov|about 30 min at 3 jobs (299 pipelines took 30.6 min)|0.9 GiB|M
 tier-psni|10-15 min at 3 jobs (1,668 pipelines; 9.3 min with 877 already built)|0.6 GiB|M part, I total
-tier-sstruct|2-5 min at 3 jobs (75 pipelines)|0.05 GiB|I
+tier-sstruct|2-5 min at 3 jobs (75 pipelines, 223 with tier-extra.txt)|0.05 GiB|I
+tier-pslink|1-3 min at 3 jobs (68 pipelines)|0.04 GiB|M pipelines, I time
 rehash|about 1 h 40 min at 3 jobs (libraries 49 min + pipelines 52 min, estimated from a measured sample)|3-5 GiB|M sample, I total
 defaults-check|under 1 s|0|M
 config|under 1 s|0|M'
 
-usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-64}"; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-64}"; }
 
 package=""; exe=""; data=""; lists=""; tier_from=""; jobs=3; only=""; from=""; redo=0; dry=0; sample=0; no_optional=0
 while [ $# -gt 0 ]; do
@@ -524,13 +528,13 @@ overlay_files() {
 }
 
 # The manifest's overlays except the ones built by the stages that resolve through the others (ov-psni, ov-csov,
-# ov-sstruct): what those stages resolve their shaders through (the workspace built them that way), as a defaults
+# ov-sstruct, ov-pslink): what those stages resolve their shaders through (the workspace built them that way), as a defaults
 # manifest of their own.
 base_defaults() {
     local f="$state/base-overlays.txt" o
     [ "$dry" = 1 ] && { echo "$f"; return 0; }
     : >"$f"
-    manifest_raw overlay | grep -v -e psni -e csov -e sstruct | while read -r o; do echo "overlay $o"; done >>"$f"
+    manifest_raw overlay | grep -v -e psni -e csov -e sstruct -e pslink | while read -r o; do echo "overlay $o"; done >>"$f"
     echo "$f"
 }
 
@@ -587,6 +591,35 @@ st_ov_sstruct() {
         parts+=("$w/ms-fold/overlay.tsv")
     fi
     run "$py" -I "$S/overlay_names.py" merge "$w/mesh/overlay.tsv" "${parts[@]}"
+}
+
+st_ov_pslink() {
+    local ov w src=()
+    ov="$(manifest_pick overlay pslink)"
+    [ -n "$ov" ] || { skip "the defaults manifest names no pslink overlay"; return 0; }
+    [ "$sample" -gt 0 ] && { skip "not a sample stage (its rows come from the whole world pipeline list)"; return 0; }
+    w="$(dirname "$ov")"
+    if [ -n "$tier_from" ]; then
+        src=("$tier_from/pcache-manifest.txt")
+    elif [ -n "$(list world-tier.txt)" ]; then
+        src=("$lists/world-tier.txt")
+    else
+        skip "no world-tier.txt in --lists and no --tier-from: the world pipelines say which pixel shaders are linked"
+        return 0
+    fi
+    [ -n "$(list tier-extra.txt)" ] && src+=("$lists/tier-extra.txt")
+    if [ "$dry" = 0 ] && [ ! -f "$port/build/wired2-x86_64/psni/plan.json" ]; then
+        skip "no psni overlay (stage ov-psni): the rebuilds start from its recipes"
+        return 0
+    fi
+    note "pixel shaders whose inputs the console numbers differently from their producer's outputs, and the mesh rows whose dead-output lists change with them, rebuilt with their rows' own recipes (shaderc_msl/tools/pslink_world.py); needs ov-mspeed, ov-psni, ov-uintps, ov-sstruct and the store"
+    run mkdir -p "$w"
+    run "$py" -I "$S/pslink_world.py" ship "$w" --sources "${src[@]}"
+    run "$py" -I "$S/pslink_world.py" fit "$w"
+    run "$py" -I "$S/pslink_world.py" plan "$w"
+    run "$py" -I "$S/pslink_world.py" prove "$w" --jobs 2
+    run "$py" -I "$S/pslink_world.py" build "$w" --jobs 2
+    run "$py" -I "$S/pslink_world.py" overlay "$w"
 }
 
 st_ov_a64() {
@@ -668,7 +701,9 @@ tier_of() {
     [ "$dry" = 1 ] || [ -f "$ov" ] || { skip "no $ov (stage ov-$key)"; return 0; }
     [ "$dry" = 1 ] || [ -f "$src" ] || { skip "no world tier (stage tier) to take the pipelines from"; return 0; }
     run mkdir -p "$w"
-    run "$py" -I "$S/wired2_rebuild.py" prebuild "$ov" --out "$w/prebuild.manifest.txt" --sources "$src"
+    local srcs=("$src")
+    [ "$key" = sstruct ] && [ "$sample" -eq 0 ] && [ -n "$(list tier-extra.txt)" ] && srcs+=("$lists/tier-extra.txt")
+    run "$py" -I "$S/wired2_rebuild.py" prebuild "$ov" --out "$w/prebuild.manifest.txt" --sources "${srcs[@]}"
     if [ "$dry" = 0 ] && ! grep -qv '^#' "$w/prebuild.manifest.txt"; then
         skip "no pipeline of the world tier uses a shader of $ov"
         return 0
@@ -682,6 +717,7 @@ tier_of() {
 st_tier_csov() { tier_of csov; }
 st_tier_psni() { tier_of psni; }
 st_tier_sstruct() { tier_of sstruct; }
+st_tier_pslink() { tier_of pslink; }
 
 st_rehash() {
     local o
