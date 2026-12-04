@@ -52,6 +52,9 @@ uint64_t deadline_from_timeout(uint64_t timeout_ns);
 uint64_t ms_to_ns(DWORD ms);
 uint64_t filetime_now();
 
+// ---- heap_census.cpp ----
+bool heap_census_snapshot(int64_t* live, int64_t* count, uint64_t* untracked_frees, size_t* entries, uint32_t* buckets);
+
 // ---- vm.cpp ----
 uint32_t win32_to_prot(DWORD protect, bool* ok);
 DWORD prot_to_win32(uint32_t prot);

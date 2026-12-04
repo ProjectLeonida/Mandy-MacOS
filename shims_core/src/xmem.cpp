@@ -119,7 +119,7 @@ struct BlockHeader {
 
 std::atomic<uint64_t> g_heap_live{0};
 
-void* allocate_block(size_t size) {
+void* allocate_block(size_t size, const void* caller) {
     size = size ? size : 1;
     const size_t extra = kAlign + sizeof(BlockHeader);
     if (size > SIZE_MAX - extra) return nullptr;
@@ -130,11 +130,13 @@ void* allocate_block(size_t size) {
     header->raw = raw;
     header->size = size;
     g_heap_live.fetch_add(size, std::memory_order_relaxed);
+    gta6rt_os_heap_census_alloc(reinterpret_cast<void*>(user), size, GTA6RT_HEAP_API_XMEMALLOC, caller);
     return reinterpret_cast<void*>(user);
 }
 
 void free_block(void* p) {
     if (!p) return;
+    gta6rt_os_heap_census_free(p);
     auto* header = reinterpret_cast<BlockHeader*>(p) - 1;
     g_heap_live.fetch_sub(header->size, std::memory_order_relaxed);
     std::free(header->raw);
@@ -155,7 +157,7 @@ void note_attributes(const char* api, uint64_t attributes, size_t size) {
 
 void* WINAPI XMemAlloc(size_t size, uint64_t attributes) {
     note_attributes("XMemAlloc", attributes, size);
-    return allocate_block(size);
+    return allocate_block(size, __builtin_return_address(0));
 }
 void WINAPI XMemFree(void* p, uint64_t attributes) {
     note_attributes("XMemFree", attributes, kNoSize);
@@ -163,7 +165,7 @@ void WINAPI XMemFree(void* p, uint64_t attributes) {
 }
 void* WINAPI XMemAllocDefault(size_t size, uint64_t attributes) {
     note_attributes("XMemAllocDefault", attributes, size);
-    return allocate_block(size);
+    return allocate_block(size, __builtin_return_address(0));
 }
 void WINAPI XMemFreeDefault(void* p, uint64_t attributes) {
     note_attributes("XMemFreeDefault", attributes, kNoSize);

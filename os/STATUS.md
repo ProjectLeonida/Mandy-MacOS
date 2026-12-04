@@ -283,3 +283,18 @@ To `isa/rosetta/REVIEW-round3-perf-policy.md`. The xmem side and the title runs 
   `__builtin_available(macOS 14.4)` guard; only matters if X8 pins the target below 14.4).
 - Tests after these changes: vm 172 (arm64) / 173 (x86_64), sync 166, threads 230, files 247, misc 209, all PASS on
   both arches.
+
+## Heap census (opt-in, `GTA6RT_OS_HEAP_CENSUS=1`)
+
+`os/src/heap_census.cpp`: attributes the live bytes of the title's heap entry points (HeapAlloc/HeapReAlloc/HeapFree,
+LocalAlloc/Free, GlobalAlloc/Free, the CRT's malloc/calloc/realloc/free, XMemAlloc/XMemFree) to the guest return
+address of the call, the next code address of the title's image on the stack (`GTA6RT_OS_HEAP_CENSUS_DEPTH=2`, the
+default; 1 = return address only) and a power-of-two size class. A pointer side table (64 spin-locked shards of
+open-addressing tables in mmap memory, 16 B an entry) finds the bucket again at free. Allocations under 1 KiB are
+tracked one in `GTA6RT_OS_HEAP_CENSUS_SAMPLE` (default 8, 1 = all) and weighted back up; larger ones always. Every
+`GTA6RT_OS_HEAP_CENSUS_S` seconds (default 10) it logs (module `heapcensus`) totals, live bytes by API, the malloc zones
+(`malloc_zone_statistics` per zone, so the host layer's own allocations show as in-use minus census), the top 15 buckets by
+live bytes and by growth since the last report, and the top 8 callers over all size classes, as `module+0xoffset`.
+Allocation behaviour is unchanged; with the switch unset or "0" each hook is one function-local-static test.
+Tests: `os_test_heapcensus` (exact byte accounting with sample 1, untracked frees, table growth through 300k blocks,
+8 threads, the outer-caller split on x86_64).

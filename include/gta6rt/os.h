@@ -347,4 +347,26 @@ typedef struct gta6rt_memory_region_usage {
 void gta6rt_os_memory_report_regions(const char* why, uint64_t min_bytes, uint32_t max_regions,
                                      gta6rt_memory_region_usage* out, size_t cap, size_t* out_count);
 
+/* ---- heap census (additive, opt-in) --------------------------------------- */
+
+/* GTA6RT_OS_HEAP_CENSUS=1 attributes the live bytes of the title's heap entry points (HeapAlloc/ReAlloc/Free,
+ * LocalAlloc, GlobalAlloc, the CRT's malloc/calloc/realloc/free, XMemAlloc) to the guest return address of the call
+ * (and, with GTA6RT_OS_HEAP_CENSUS_DEPTH=2, the default, the next code address on the stack) and a size class, and
+ * logs the top buckets, the growth since the last report and the host malloc zones every GTA6RT_OS_HEAP_CENSUS_S
+ * seconds (default 10). GTA6RT_OS_HEAP_CENSUS_SAMPLE=N tracks one in N allocations under 1 KiB (default 8, 1 =
+ * all; rounded down to a power of two). Allocation behaviour is unchanged; with the switch unset or "0" these are
+ * one flag test. `api` is a tag shown in the report; `caller` is the guest return address (0 = unknown). */
+void gta6rt_os_heap_census_alloc(void* p, size_t size, uint32_t api, const void* caller);
+void gta6rt_os_heap_census_free(void* p);
+enum {
+    GTA6RT_HEAP_API_HEAPALLOC = 1,
+    GTA6RT_HEAP_API_HEAPREALLOC,
+    GTA6RT_HEAP_API_LOCALALLOC,
+    GTA6RT_HEAP_API_GLOBALALLOC,
+    GTA6RT_HEAP_API_MALLOC,
+    GTA6RT_HEAP_API_CALLOC,
+    GTA6RT_HEAP_API_REALLOC,
+    GTA6RT_HEAP_API_XMEMALLOC
+};
+
 GTA6RT_API_END

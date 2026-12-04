@@ -3,6 +3,7 @@ add_library(gta6rt_os STATIC
   src/core.cpp
   src/vm.cpp
   src/win_memory.cpp
+  src/heap_census.cpp
   src/handles.cpp
   src/waits.cpp
   src/inmem_sync.cpp
@@ -26,7 +27,7 @@ if(GTA6RT_ARCH STREQUAL "x86_64" AND GTA6RT_OS_LOW_PAGEZERO)
     "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:LINKER:-pagezero_size,0x10000>")
 endif()
 
-foreach(_t vm sync threads files misc)
+foreach(_t vm sync threads files misc heapcensus)
   add_executable(os_test_${_t} tests/test_${_t}.cpp)
   target_link_libraries(os_test_${_t} PRIVATE gta6rt_os gta6rt_wincompat)
   if(GTA6RT_ARCH STREQUAL "x86_64")

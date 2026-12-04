@@ -348,7 +348,7 @@ HANDLE WINAPI HeapCreate(DWORD, SIZE_T, SIZE_T) {
 
 BOOL WINAPI HeapDestroy(HANDLE) { return TRUE; }
 
-LPVOID WINAPI HeapAlloc(HANDLE, DWORD dwFlags, SIZE_T n) {
+static void* heap_alloc(DWORD dwFlags, SIZE_T n, uint32_t api, const void* caller) {
     void* p = (dwFlags & HEAP_ZERO_MEMORY) ? calloc(1, n ? n : 1) : malloc(n ? n : 1);
     if (!p) {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -357,43 +357,57 @@ LPVOID WINAPI HeapAlloc(HANDLE, DWORD dwFlags, SIZE_T n) {
     // HeapReAlloc(HEAP_ZERO_MEMORY) zeroes from the old usable size, so the slack past n must start zeroed.
     size_t usable = malloc_size(p);
     if (usable > n) memset((char*)p + n, 0, usable - n);
+    gta6rt_os_heap_census_alloc(p, n, api, caller);
     return p;
 }
 
+LPVOID WINAPI HeapAlloc(HANDLE, DWORD dwFlags, SIZE_T n) {
+    return heap_alloc(dwFlags, n, GTA6RT_HEAP_API_HEAPALLOC, __builtin_return_address(0));
+}
+
 LPVOID WINAPI HeapReAlloc(HANDLE, DWORD dwFlags, LPVOID p, SIZE_T n) {
-    if (!p) return HeapAlloc(nullptr, dwFlags, n);
+    if (!p) return heap_alloc(dwFlags, n, GTA6RT_HEAP_API_HEAPREALLOC, __builtin_return_address(0));
     size_t old = malloc_size(p);
     if (dwFlags & HEAP_REALLOC_IN_PLACE_ONLY) {
         if (n <= old) return p;
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
+    gta6rt_os_heap_census_free(p);
     void* q = realloc(p, n ? n : 1);
     if (!q) {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
     if ((dwFlags & HEAP_ZERO_MEMORY) && n > old) memset((char*)q + old, 0, n - old);
+    gta6rt_os_heap_census_alloc(q, n, GTA6RT_HEAP_API_HEAPREALLOC, __builtin_return_address(0));
     return q;
 }
 
 BOOL WINAPI HeapFree(HANDLE, DWORD, LPVOID p) {
+    gta6rt_os_heap_census_free(p);
     free(p);
     return TRUE;
 }
 
 SIZE_T WINAPI HeapSize(HANDLE, DWORD, LPCVOID p) { return p ? malloc_size(p) : (SIZE_T)-1; }
 
-HLOCAL WINAPI LocalAlloc(UINT uFlags, SIZE_T n) { return HeapAlloc(nullptr, (uFlags & LMEM_ZEROINIT) ? HEAP_ZERO_MEMORY : 0, n); }
+HLOCAL WINAPI LocalAlloc(UINT uFlags, SIZE_T n) {
+    return heap_alloc((uFlags & LMEM_ZEROINIT) ? HEAP_ZERO_MEMORY : 0, n, GTA6RT_HEAP_API_LOCALALLOC, __builtin_return_address(0));
+}
 
 HLOCAL WINAPI LocalFree(HLOCAL h) {
+    gta6rt_os_heap_census_free(h);
     free(h);
     return nullptr;
 }
 
-HGLOBAL WINAPI GlobalAlloc(UINT uFlags, SIZE_T n) { return HeapAlloc(nullptr, (uFlags & GMEM_ZEROINIT) ? HEAP_ZERO_MEMORY : 0, n); }
+HGLOBAL WINAPI GlobalAlloc(UINT uFlags, SIZE_T n) {
+    return heap_alloc((uFlags & GMEM_ZEROINIT) ? HEAP_ZERO_MEMORY : 0, n, GTA6RT_HEAP_API_GLOBALALLOC, __builtin_return_address(0));
+}
 
 HGLOBAL WINAPI GlobalFree(HGLOBAL h) {
+    gta6rt_os_heap_census_free(h);
     free(h);
     return nullptr;
 }

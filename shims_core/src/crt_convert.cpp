@@ -7,6 +7,7 @@
 #include <climits>
 
 #include <gta6rt/isa.h>
+#include <gta6rt/os.h>
 
 #include "shims.h"
 #include "util.h"
@@ -115,10 +116,26 @@ void* WINAPI w_bsearch(const void* key, const void* base, size_t count, size_t s
     return nullptr;
 }
 
-void* WINAPI w_malloc(size_t n) { return std::malloc(n); }
-void* WINAPI w_calloc(size_t n, size_t s) { return std::calloc(n, s); }
-void* WINAPI w_realloc(void* p, size_t n) { return std::realloc(p, n); }
-void WINAPI w_free(void* p) { std::free(p); }
+void* WINAPI w_malloc(size_t n) {
+    void* p = std::malloc(n);
+    gta6rt_os_heap_census_alloc(p, n, GTA6RT_HEAP_API_MALLOC, __builtin_return_address(0));
+    return p;
+}
+void* WINAPI w_calloc(size_t n, size_t s) {
+    void* p = std::calloc(n, s);
+    gta6rt_os_heap_census_alloc(p, n * s, GTA6RT_HEAP_API_CALLOC, __builtin_return_address(0));
+    return p;
+}
+void* WINAPI w_realloc(void* p, size_t n) {
+    gta6rt_os_heap_census_free(p);
+    void* q = std::realloc(p, n);
+    gta6rt_os_heap_census_alloc(q, n, GTA6RT_HEAP_API_REALLOC, __builtin_return_address(0));
+    return q;
+}
+void WINAPI w_free(void* p) {
+    gta6rt_os_heap_census_free(p);
+    std::free(p);
+}
 
 int g_new_mode = 0;
 int WINAPI w_set_new_mode(int mode) {

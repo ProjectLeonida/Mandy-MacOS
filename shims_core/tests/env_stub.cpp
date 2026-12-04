@@ -53,6 +53,9 @@ static thread_local uint32_t t_last_error;
 uint32_t gta6rt_last_error_get(void) { return t_last_error; }
 void gta6rt_last_error_set(uint32_t code) { t_last_error = code; }
 
+void gta6rt_os_heap_census_alloc(void*, size_t, uint32_t, const void*) {}
+void gta6rt_os_heap_census_free(void*) {}
+
 const char* gta6rt_env_get(const char* name) { return getenv(name); }
 gta6rt_status gta6rt_env_set(const char* name, const char* value) {
     if (value) setenv(name, value, 1);
