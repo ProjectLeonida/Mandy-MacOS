@@ -6,6 +6,7 @@ every library a world run loads, as one overlay placed first.
                                                        resolve the shaders of the default tiers' pipelines (and of the
                                                        pcache manifests named) through the default overlay list
   rehash_world.py build WORK [--jobs J]                one job per library (resumable: a finished job is skipped)
+  rehash_world.py variants WORK                        give libraries of an older WORK their output-type entries
   rehash_world.py overlay WORK                         WORK/overlay.tsv (rows whose libraries changed) + WORK/report.json
   rehash_world.py manifest WORK                        WORK/prebuild.manifest.txt + WORK/catalog.tsv for prepare_shaders
   rehash_world.py coverage WORK PCACHE_MANIFEST ...    shaders those runs used that the rebuild does not cover
@@ -18,12 +19,14 @@ its fmix32-* lines are not read here.
 A library's MSL comes from its sibling <key>.metal.gz / <key>.msl (the overlays keep the text they compiled), else it
 is rebuilt from the corpus SPIR-V with shaderc_msl.compile_one and the options its result row records (the row's own
 key is recomputed first: a mismatch fails the job). shaderc_msl.hash_fmix32 then wraps every 8-word FNV expression; a
-library with no lookup keeps its metallib. Sources this cannot read fail the job loudly (report.json lists them).
+library with no lookup keeps its metallib; a pixel library whose metallib has output-type entries (main0_ofu, main0_ou)
+is rebuilt from its store row's SPIR-V recipe with every entry (the kept text for main0, its line edits carried over).Sources this cannot read fail the job loudly (report.json lists them).
 Use: "fmix32-overlay WORK/overlay.tsv" and "fmix32-tier WORK/arch" in the defaults manifest (the table then hashes with
 fnv1a_fmix32 and on-demand builds get SHADERC_HASH_KIND); or by hand GTA6RT_METAL_TABLE_HASH=fnv1a_fmix32,
 GTA6RT_METAL_SHADER_OVERLAY=WORK/overlay.tsv:<default list>, GTA6RT_METAL_ARCHIVE_TIERS=WORK/arch:<default tiers>.
 """
 import argparse
+import difflib
 import gzip
 import hashlib
 import json
@@ -248,6 +251,138 @@ def compile_msl(text, out_lib, tmp, airs=()):
     return dt + dt2
 
 
+VARIANT_RE = re.compile(rb"main0_o([fiu]+)")
+_STORE = {}
+
+
+def entry_codes(path):
+    """Output-type codes of the pixel entries main0_o<code> that a metallib carries beside main0."""
+    return sorted({m.decode() for m in VARIANT_RE.findall(open(path, "rb").read())})
+
+
+def store_rows():
+    if not _STORE:
+        root = manifest_root(MAIN)
+        with open(MAIN) as f:
+            for line in f:
+                if line.startswith("#") and "\t" not in line:
+                    continue
+                c = line.rstrip("\n").split("\t")
+                if len(c) > 4 and c[4] not in ("-", ""):
+                    _STORE[c[0]] = os.path.normpath(os.path.join(root, c[4]))
+    return _STORE
+
+
+def hunks(base, kept):
+    sm = difflib.SequenceMatcher(None, base, kept, autojunk=False)
+    return [op for op in sm.get_opcodes() if op[0] != "equal"]
+
+
+def transplant(base, variant, kept, hs):
+    """kept's line edits of base (hunks hs) applied to variant: each edited base range must appear in variant as the
+    same lines matched contiguously; an insertion needs its base neighbour matched. Raises otherwise."""
+    sm = difflib.SequenceMatcher(None, base, variant, autojunk=False)
+    m = {}
+    for a, b, n in sm.get_matching_blocks():
+        for k in range(n):
+            m[a + k] = b + k
+    out = list(variant)
+    edits = []
+    for tag, i1, i2, j1, j2 in hs:
+        if i2 > i1:
+            if any(k not in m for k in range(i1, i2)) or m[i2 - 1] - m[i1] != i2 - 1 - i1:
+                raise RuntimeError("hunk at main0 line %d (%s) has no single match in the variant" % (i1 + 1, tag))
+            edits.append((m[i1], m[i2 - 1] + 1, kept[j1:j2]))
+        elif i1 - 1 in m:
+            edits.append((m[i1 - 1] + 1, m[i1 - 1] + 1, kept[j1:j2]))
+        elif i1 in m:
+            edits.append((m[i1], m[i1], kept[j1:j2]))
+        else:
+            raise RuntimeError("insertion at main0 line %d has no matched neighbour in the variant" % (i1 + 1))
+    for s, e, new in sorted(edits, key=lambda x: -x[0]):
+        out[s:e] = new
+    return out
+
+
+def rebuild_variants(r, work, tmp):
+    """A pixel library whose original metallib has output-type entries (main0_o<code>): compiling the kept main0 text
+    alone would lose them and Metal refuses the pipeline on integer targets. It is rebuilt with compile_one from the
+    store row's SPIR-V recipe (that is where the variant entries come from): main0 = the kept text, every variant
+    text = its recipe text with the kept text's line edits of the recipe's main0 carried over, all with
+    fnv1a_fmix32. The rebuilt entry set must equal the original's."""
+    if r.get("stamp_sites"):
+        raise RuntimeError("desc_stamp is not supported for libraries with output-type entries")
+    lib = r["lib"]
+    stem = lib[:-9]
+    kept = open(stem + ".msl").read() if r["source"] == "msl" else gzip.open(stem + ".metal.gz", "rt").read()
+    codes = entry_codes(lib)
+    store = store_rows()
+    slib = next((store[n] for n in r["names"] if n in store), None)
+    if not slib or not os.path.exists(slib[:-9] + ".json"):
+        raise RuntimeError("no store row with a recipe for " + ",".join(r["names"][:3]))
+    meta = json.load(open(slib[:-9] + ".json"))
+    spv_path = spv_of(meta, r["names"])
+    if not os.path.exists(spv_path):
+        raise RuntimeError("no corpus SPIR-V " + spv_path)
+    import out_types
+    ref = opts_of(meta)
+    signature = out_types.dxbc_targets(R.dxbc_of(spv_path))
+    if "output_variants" in ref:
+        ref["output_signature"] = signature
+    raw = open(spv_path, "rb").read()
+    words = list(R.spv.struct.unpack("<%dI" % (len(raw) // 4), raw))
+    _, passes, extra = R.prepare(words, meta["stage"], ref)
+    translator = next((R.translator_id(d) for d in (SPIRV, os.path.dirname(spv_path))
+                       if R.cache_key(raw, R.translator_id(d), passes, extra) == meta["key"]), None)
+    if translator is None:
+        raise RuntimeError("the store row's options do not give its key back")
+    opts = dict(ref, output_variants=codes, output_signature=signature, hash_kind="fnv1a_fmix32", force=True,
+                desc_stamp=False)
+    orig = R.msl_fixups
+    st = {"base": None, "hunks": None, "sites": [], "texts": []}
+    kl = kept.split("\n")
+
+    def fx(text, ps):
+        t, info = orig(text, [p for p in ps if p["pass"] != "hash_fmix32"])
+        cur = (t if t is not None else text).split("\n")
+        if st["base"] is None:
+            st["base"], st["hunks"] = cur, hunks(cur, kl)
+            res = kl
+        else:
+            res = transplant(st["base"], cur, kl, st["hunks"])
+        new, sites = R.hash_fmix32("\n".join(res))
+        st["sites"].append(sites)
+        st["texts"].append(new)
+        info["hash_fmix32_sites"] = sites
+        return new, info
+
+    scas = os.path.join(tmp, "vcas")
+    R.msl_fixups = fx
+    try:
+        nr = R.compile_one(spv_path, meta["stage"], scas, translator, opts, tmp=tmp)
+    finally:
+        R.msl_fixups = orig
+    if nr.get("status") != "ok":
+        raise RuntimeError("compile_one: %s %s" % (nr.get("status"), nr.get("error", "")[:300]))
+    built = os.path.join(scas, nr["key"][:2], nr["key"] + ".metallib")
+    got = entry_codes(built)
+    if got != codes:
+        raise RuntimeError("entries differ: original main0_o%s, rebuilt main0_o%s" % (codes, got))
+    if not st["sites"] or min(st["sites"]) < 1 or len(set(st["sites"])) != 1:
+        raise RuntimeError("fmix32 sites per entry %s" % st["sites"])
+    h = hashlib.sha256("\0".join(st["texts"]).encode()).hexdigest()
+    out = os.path.join(work, "cas", h[:2], h + ".metallib")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    shutil.move(built, out)
+    with gzip.open(out[:-9] + ".metal.gz", "wt", compresslevel=1) as g:
+        g.write(st["texts"][0])
+    if r["source"] == "msl":
+        open(out[:-9] + ".msl", "w").write(st["texts"][0])
+    shutil.rmtree(scas, ignore_errors=True)
+    r.update(sites=st["sites"][0], new_lib=out, variant_codes=codes, variant_hunks=len(st["hunks"]),
+             variant_sites=st["sites"], compile_s=round(nr.get("total_s", 0), 2))
+
+
 def one(job, work):
     lib = job["lib"]
     key = hashlib.sha256(lib.encode()).hexdigest()[:24]
@@ -270,7 +405,9 @@ def one(job, work):
             if sites and job.get("stamp"):
                 new, r["stamp_sites"] = R.desc_stamp(new)
             r["sites"] = sites
-            if sites:
+            if sites and entry_codes(lib):
+                rebuild_variants(r, work, tmp)
+            elif sites:
                 h = hashlib.sha256(new.encode()).hexdigest()
                 out = os.path.join(work, "cas", h[:2], h + ".metallib")
                 os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -328,6 +465,31 @@ def one(job, work):
         json.dump(r, open(done + ".tmp", "w"))
         os.replace(done + ".tmp", done)
     return r
+
+
+def variants(work):
+    """Gives the libraries of an older WORK (built before one() rebuilt output-type entries) their entries."""
+    ddir = os.path.join(work, "done")
+    n = bad = 0
+    for f in sorted(os.listdir(ddir)):
+        path = os.path.join(ddir, f)
+        r = json.load(open(path))
+        if not (r.get("new_lib") and r["source"] in ("msl", "metal.gz") and not r.get("variant_codes")
+                and entry_codes(r["lib"])):
+            continue
+        tmp = os.path.join(work, "tmp", str(os.getpid()))
+        os.makedirs(tmp, exist_ok=True)
+        try:
+            rebuild_variants(r, work, tmp)
+            json.dump(r, open(path + ".tmp", "w"))
+            os.replace(path + ".tmp", path)
+            n += 1
+        except Exception as e:  # noqa: BLE001
+            bad += 1
+            os.remove(path)
+            print("variants: FAILED %s: %s" % (r["lib"], str(e)[:300]))
+    print("variants: %d rebuilt with their output-type entries, %d failed (rerun build to report them)" % (n, bad))
+    return 1 if bad else 0
 
 
 def build(work, jobs_n):
@@ -721,7 +883,7 @@ def probetest(work, keys_n, spirv_sample=0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["plan", "count", "build", "overlay", "manifest", "coverage", "probetest"])
+    ap.add_argument("cmd", choices=["plan", "count", "build", "overlay", "manifest", "coverage", "probetest", "variants"])
     ap.add_argument("work")
     ap.add_argument("extra", nargs="*")
     ap.add_argument("--limit", type=int, default=0)
@@ -743,6 +905,8 @@ def main():
         return 1 if rep["failed"] or rep["libraries_not_done"] else 0
     elif a.cmd == "manifest":
         manifest(a.work)
+    elif a.cmd == "variants":
+        return variants(a.work)
     elif a.cmd == "count":
         count(a.work)
     elif a.cmd == "probetest":
