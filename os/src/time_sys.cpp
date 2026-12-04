@@ -160,6 +160,37 @@ struct ModEntry {
 pthread_mutex_t g_mod_mx = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ModEntry*>* g_mods;
 ModEntry* g_main;
+
+struct ModRow {
+    gta6rt_gva base;
+    uint64_t size;
+    ModEntry* m;
+};
+
+struct ModSnap {
+    size_t n;
+    ModRow rows[1];
+};
+
+std::atomic<ModSnap*> g_mod_snap{nullptr};
+
+bool mod_locked() {
+    static const bool on = !env_flag("GTA6RT_OS_MODULE_SNAPSHOT");
+    return on;
+}
+
+void mod_publish_locked() {
+    if (mod_locked()) return;
+    const size_t n = g_mods ? g_mods->size() : 0;
+    ModSnap* s = (ModSnap*)malloc(sizeof(ModSnap) + n * sizeof(ModRow));
+    if (!s) return;
+    s->n = n;
+    for (size_t i = 0; i < n; i++) {
+        ModEntry* m = (*g_mods)[i];
+        s->rows[i] = ModRow{m->d.base, m->d.size ? m->d.size : 1, m};
+    }
+    g_mod_snap.store(s, std::memory_order_release);
+}
 gta6rt_module_load_fn g_load_hook;
 void* g_load_user;
 
@@ -315,6 +346,16 @@ uint32_t num_cpus() {
         if (const char* e = getenv("GTA6RT_CPU_COUNT")) c = (uint32_t)strtoul(e, nullptr, 0);
         if (c < 1) c = 1;
         if (c > 64) c = 64;
+        return c;
+    }();
+    return n;
+}
+
+uint32_t perf_cpus() {
+    static uint32_t n = [] {
+        uint32_t c = (uint32_t)sysctl_u64("hw.perflevel0.logicalcpu", 0);
+        if (const char* e = getenv("GTA6RT_PERF_CPU_COUNT")) c = (uint32_t)strtoul(e, nullptr, 0);
+        if (c < 1 || c > num_cpus()) c = num_cpus();
         return c;
     }();
     return n;
@@ -1049,6 +1090,7 @@ gta6rt_status gta6rt_module_register(const gta6rt_module_desc* desc, gta6rt_modu
             return GTA6RT_E_ALREADY_EXISTS;
         }
     g_mods->push_back(m);
+    mod_publish_locked();
     pthread_mutex_unlock(&g_mod_mx);
     if (out) *out = (gta6rt_module*)m;
     return GTA6RT_OK;
@@ -1066,6 +1108,7 @@ gta6rt_status gta6rt_module_unregister(gta6rt_module* mod) {
                 break;
             }
     if (g_main == m) g_main = nullptr;
+    if (found) mod_publish_locked();
     pthread_mutex_unlock(&g_mod_mx);
     if (!found) return GTA6RT_E_NOT_FOUND;
     delete m;
@@ -1087,6 +1130,12 @@ gta6rt_module* gta6rt_module_find_by_name(const char* name_utf8) {
 }
 
 gta6rt_module* gta6rt_module_find_by_address(gta6rt_gva addr) {
+    if (!mod_locked()) {
+        const ModSnap* s = g_mod_snap.load(std::memory_order_acquire);
+        for (size_t i = 0; s && i < s->n; i++)
+            if (addr >= s->rows[i].base && addr < s->rows[i].base + s->rows[i].size) return (gta6rt_module*)s->rows[i].m;
+        return nullptr;
+    }
     pthread_mutex_lock(&g_mod_mx);
     ModEntry* r = nullptr;
     if (g_mods)
@@ -1100,6 +1149,12 @@ gta6rt_module* gta6rt_module_find_by_address(gta6rt_gva addr) {
 }
 
 gta6rt_module* gta6rt_module_find_by_base(gta6rt_gva base) {
+    if (!mod_locked()) {
+        const ModSnap* s = g_mod_snap.load(std::memory_order_acquire);
+        for (size_t i = 0; s && i < s->n; i++)
+            if (s->rows[i].base == base) return (gta6rt_module*)s->rows[i].m;
+        return nullptr;
+    }
     pthread_mutex_lock(&g_mod_mx);
     ModEntry* r = nullptr;
     if (g_mods)

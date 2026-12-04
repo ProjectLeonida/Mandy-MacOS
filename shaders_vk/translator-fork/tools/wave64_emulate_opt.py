@@ -966,10 +966,12 @@ def _is_zero_val(x, zero_pairs):
         return True
     if x.get("k") == "imm" and x.get("v", 1) == 0:
         return True
+    if x.get("k") == "special" and x.get("t") == "vcc":
+        return "vcc" in zero_pairs
     return _sgpr_pair(x) in zero_pairs
 
 
-def _write_preserves_zero(op, a, zero_pairs, *, for_exec):
+def _write_preserves_zero(op, a, zero_pairs, *, for_exec, wide=False):
     """True iff the write produces 0 whenever EXEC == 0 and every pair in `zero_pairs` == 0."""
     if for_exec:
         if op.startswith("v_cmpx") or op in (
@@ -986,6 +988,8 @@ def _write_preserves_zero(op, a, zero_pairs, *, for_exec):
             return True  # saves old EXEC (or ~S0 & EXEC), both 0 when EXEC == 0
         if op == "s_andn2_wrexec_b64":
             return len(a) >= 2 and _is_zero_val(a[1], zero_pairs)
+        if wide and op.startswith("v_cmp") and not op.startswith("v_cmpx"):
+            return True
     if op == "s_and_b64" and len(a) == 3:
         return _is_zero_val(a[1], zero_pairs) or _is_zero_val(a[2], zero_pairs)
     if op == "s_andn2_b64" and len(a) == 3:
@@ -997,7 +1001,7 @@ def _write_preserves_zero(op, a, zero_pairs, *, for_exec):
     return False
 
 
-def _exec_writes_stay_inactive(region_blocks, blk_info, run_live_in):
+def _exec_writes_stay_inactive(region_blocks, blk_info, run_live_in, wide=False):
     """Return True iff every EXEC write in `region_blocks` preserves `active == False` for inactive lanes.
 
     Inductive proof over all execution steps in `region_blocks`: any SGPR pair `s[r:r+1]` not live-in at
@@ -1012,6 +1016,15 @@ def _exec_writes_stay_inactive(region_blocks, blk_info, run_live_in):
             break
     if not has_exec_write:
         return True
+    zero_pairs = _zero_masks(region_blocks, blk_info, run_live_in, wide)
+    for u in region_blocks:
+        for op, a in blk_info[u][3]:
+            if not _write_preserves_zero(op, a, zero_pairs, for_exec=True):
+                return False
+    return True
+
+
+def _zero_masks(region_blocks, blk_info, run_live_in, wide=False):
     sgpr_writers = collections.defaultdict(list)
     for u in region_blocks:
         for item in blk_info[u][4]:
@@ -1029,18 +1042,18 @@ def _exec_writes_stay_inactive(region_blocks, blk_info, run_live_in):
         pair_mask = 3 << r
         if all(s_bits == pair_mask and bool(a) and _sgpr_pair(a[0]) == r for s_bits, _, a in w0):
             zero_pairs.add(r)
+    if wide and not (run_live_in >> _BIT_VCC) & 1:
+        sgpr_writers["vcc"] = [(0, op, a) for u in region_blocks for op, a in blk_info[u][5]]
+        zero_pairs.add("vcc")
     changed = True
     while changed:
         changed = False
         for r in list(zero_pairs):
-            if not all(_write_preserves_zero(op, a, zero_pairs, for_exec=False) for _, op, a in sgpr_writers[r]):
+            if not all(_write_preserves_zero(op, a, zero_pairs, for_exec=False, wide=wide)
+                       for _, op, a in sgpr_writers[r]):
                 zero_pairs.remove(r)
                 changed = True
-    for u in region_blocks:
-        for op, a in blk_info[u][3]:
-            if not _write_preserves_zero(op, a, zero_pairs, for_exec=True):
-                return False
-    return True
+    return zero_pairs
 
 
 def _tree_has_loop(tree):
@@ -1135,6 +1148,67 @@ def _region_has_cycle(region, succ):
                 color[u] = 2
                 stack.pop()
     return False
+
+
+def _exec_tokens(active_blocks, succ):
+    n = len(active_blocks)
+    entry = [None] * n
+    entry[0] = (("e",), frozenset(), {})
+    out = [None] * n
+
+    def run(b):
+        eq, sup, sv = entry[b]
+        sv = dict(sv)
+        for k, ins in enumerate(active_blocks[b]):
+            m = _get_op_meta(ins["op"])
+            if m[1]:
+                break
+            op, a = m[0], ins["args"]
+            _, mw, _ = _scalar_rw_with_meta(ins, m)
+            wr_exec = bool(m[8] & _FLAG_WRITES_EXEC_OP) or (
+                bool(a) and a[0].get("k") == "special" and a[0].get("t", "").startswith("exec"))
+            old = (eq, sup)
+            if wr_exec:
+                src = [x for x in a[1:3] if not _is_exec_op_arg(x)]
+                p = _sgpr_pair(src[0]) if len(src) == 1 else None
+                held = sv.get(p)
+                if op == "s_or_b64" and len(a) == 3 and _is_exec_op_arg(a[0]) and len(src) == 1 \
+                        and held is not None and (held[0] == eq or held[0] in sup):
+                    eq, sup = held
+                elif op == "s_mov_b64" and _is_exec_op_arg(a[0]) and held is not None:
+                    eq, sup = held
+                elif op.startswith("v_cmpx") or op in ("s_and_saveexec_b64", "s_andn1_saveexec_b64",
+                                                       "s_andn1_wrexec_b64") or (
+                        op == "s_and_b64" and _is_exec_op_arg(a[0]) and len(src) < 2) or (
+                        op == "s_andn2_b64" and _is_exec_op_arg(a[0]) and _is_exec_op_arg(a[1])):
+                    eq, sup = ("i", b, k), sup | {eq}
+                else:
+                    eq, sup = ("i", b, k), frozenset()
+            if mw & _ALL_SGPRS:
+                for r in [r for r in sv if (3 << r) & mw]:
+                    del sv[r]
+                d = _sgpr_pair(a[0]) if a else None
+                if d is not None and (op.endswith("_saveexec_b64") or (
+                        op == "s_mov_b64" and len(a) == 2 and _is_exec_op_arg(a[1]))):
+                    sv[d] = old
+        return eq, sup, sv
+
+    work = [0]
+    while work:
+        b = work.pop()
+        out[b] = run(b)
+        eq, sup, sv = out[b]
+        for s in succ[b]:
+            if entry[s] is None:
+                new = (eq, sup, sv)
+            else:
+                e2, s2, v2 = entry[s]
+                new = (eq if eq == e2 else ("j", s), sup & s2 if eq == e2 else frozenset(),
+                       {r: v for r, v in sv.items() if v2.get(r) == v})
+            if new != entry[s]:
+                entry[s] = new
+                work.append(s)
+    return [o[0] if o is not None else None for o in out]
 
 
 def find_local_exec_folds(blocks, raw_edges, succ, lane_masks, scc_live, mask_writes=frozenset()):
@@ -1278,6 +1352,7 @@ def find_local_exec_folds(blocks, raw_edges, succ, lane_masks, scc_live, mask_wr
             blk_info[b] = (False, _EMPTY_MEM_STATS, 0, (), ())
 
     scalar_live_in = _solve_scalar_liveness(use, kill, preds)
+    tok = _exec_tokens(active_blocks, succ) if ANALYSIS_FIXES and own_bit else None
 
     # Gather candidate s_cbranch_execz / s_cbranch_execnz blocks with single-entry/single-exit post-dominated regions.
     candidates = []
@@ -1312,9 +1387,11 @@ def find_local_exec_folds(blocks, raw_edges, succ, lane_masks, scc_live, mask_wr
             continue
         # Single-entry check: no external edge into any block of R except B -> run.
         for u in region:
-            allowed_ext = {b} if u == run else set()
-            if not preds[u] <= (region | allowed_ext):
-                ok = False
+            for p in preds[u]:
+                if p not in region and not (p == b and u == run):
+                    ok = False
+                    break
+            if not ok:
                 break
         if not ok:
             continue
@@ -1357,11 +1434,13 @@ def find_local_exec_folds(blocks, raw_edges, succ, lane_masks, scc_live, mask_wr
                 break
             if tkind == "br":
                 if top in ("s_cbranch_vccz", "s_cbranch_vccnz") and (
-                        u not in own_bit or _region_has_cycle(region, succ)):
+                        u not in own_bit or _region_has_cycle(region, succ) or not (
+                            tok is None or tok[u] == tok[b] or any(tok[u] == tok[h] for h in region
+                                                                   if h in valid and u in valid[h]["region"]))):
                     ok = False
                     break
                 if top in ("s_cbranch_execz", "s_cbranch_execnz"):
-                    if u not in valid or valid[u]["skip"] not in (region | {skip}):
+                    if u not in valid or not (valid[u]["skip"] == skip or valid[u]["skip"] in region):
                         ok = False
                         break
         if not ok:
@@ -1475,6 +1554,7 @@ def _is_uniform_scc_safe(active_blocks, lane_masks, scc_live):
 UNIFORM_IDS = frozenset()   # translator-fork (wave_uniform.py): instructions whose exchanges are lane-local
 E64_MASK_EXACT = False      # translator-fork (wround_halves.py, --wave-rounds): see _scalar_rw_with_meta
 BARRIER_TAIL = False        # translator-fork --barrier-tail: an s_barrier in a wave-divergent region starts the tail
+ANALYSIS_FIXES = os.environ.get("RDNA_ANALYSIS_FIXES") == "1"
 
 
 def _insn_may_barrier_with_meta(ins, meta, lane_masks, scc_live):

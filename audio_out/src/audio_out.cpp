@@ -2,6 +2,7 @@
 
 #include "device.h"
 #include "downmix.h"
+#include "kernels.h"
 #include "wav.h"
 
 #include <mach/mach.h>
@@ -27,6 +28,7 @@
 #include <vector>
 
 using namespace gta6rt::audio_out;
+namespace dsp = gta6rt::dsp;
 
 namespace {
 
@@ -35,6 +37,8 @@ constexpr uint32_t kMaxStreams = 16;
 constexpr uint32_t kScratchFrames = 8192;
 constexpr uint32_t kClockChunk = 480;
 constexpr uint64_t kDeviceStallNs = 20'000'000;
+constexpr uint32_t kPollNs = 2'000'000;
+constexpr uint32_t kIdleWaitNs = 50'000'000;
 constexpr uint32_t kHistBins = 65536;
 
 uint32_t fbits(float f) {
@@ -169,6 +173,9 @@ public:
     void shutdown();
     uint32_t latency_frames() const { return latency_.load(); }
     bool has_device() const { return device_ok_.load(); }
+    void kick() {
+        if (adaptive_) wake();
+    }
 
 private:
     Output();
@@ -176,7 +183,7 @@ private:
     void service_loop();
     void device_loop();
     void reconfigure();
-    void clock_tick(uint64_t now);
+    uint32_t clock_tick(uint64_t now);
     void mix(float* out, uint32_t frames, uint32_t channels, uint64_t now, bool clocked);
     void apply_layout_locked(const Layout& l);
     void drain_tap();
@@ -190,6 +197,9 @@ private:
     static void change_thunk(void* ctx) { static_cast<Output*>(ctx)->request_reconfigure(); }
 
     gta6rt_audio_mode mode_ = GTA6RT_AUDIO_OFF;
+    bool kernels_ = false;
+    bool adaptive_ = false;
+    std::atomic<uint64_t> service_wakes_{0};
     std::mutex config_mutex_;
     Layout out_layout_;
     std::atomic<uint32_t> out_channels_{2};
@@ -258,6 +268,8 @@ Output::Output() {
     float g = 1.0f;
     if (const char* v = env("GTA6RT_AUDIO_GAIN")) g = static_cast<float>(std::atof(v));
     set_master(g, env("GTA6RT_AUDIO_MUTE") && std::atoi(env("GTA6RT_AUDIO_MUTE")) != 0);
+    kernels_ = dsp::env_switch("GTA6RT_AUDIO_KERNELS");
+    adaptive_ = dsp::env_switch("GTA6RT_AUDIO_SERVICE");
 }
 
 void Output::ensure_service() {
@@ -280,6 +292,8 @@ void Output::ensure_service() {
     }
     std::fprintf(stderr, "[audio_out] output %s: 48 kHz float, master gain %.3f%s\n", gta6rt_audio_mode_name(mode_),
                  bitsf(master_.load()), master_mute_.load() ? " (muted)" : "");
+    if (kernels_) std::fprintf(stderr, "[audio_out] mix kernels %s\n", dsp::simd_name());
+    if (adaptive_) std::fprintf(stderr, "[audio_out] service thread sleeps to the next deadline\n");
     if (const char* wav = env("GTA6RT_AUDIO_WAV")) set_tap(wav);
     service_ = std::thread([this] { service_loop(); });
     if (device_) device_thread_ = std::thread([this] { device_loop(); });
@@ -381,14 +395,10 @@ void Output::mix(float* out, uint32_t frames, uint32_t channels, uint64_t now, b
         const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(w - r, frames));
         const uint32_t ch = s->channels;
         const uint32_t at = static_cast<uint32_t>(r % s->capacity);
-        const uint32_t first = std::min(take, s->capacity - at);
-        std::memcpy(pull_.get(), s->ring.get() + static_cast<size_t>(at) * ch, sizeof(float) * first * ch);
-        if (take > first) std::memcpy(pull_.get() + first * ch, s->ring.get(), sizeof(float) * (take - first) * ch);
-        if (take < frames) std::memset(pull_.get() + take * ch, 0, sizeof(float) * (frames - take) * ch);
         float gains[kMaxChannels];
         const float v = s->mute.load(std::memory_order_relaxed) ? 0.0f : bitsf(s->volume.load(std::memory_order_relaxed));
         for (uint32_t c = 0; c < ch; ++c) gains[c] = v * bitsf(s->ch_volume[c].load(std::memory_order_relaxed));
-        mix_add(s->mx, pull_.get(), gains, out, frames);
+        mix_ring(s->mx, s->ring.get(), s->capacity, at, take, frames, gains, out, pull_.get(), kernels_);
 
         s->pos_seq.fetch_add(1, std::memory_order_acq_rel);
         s->pull_start.store(r, std::memory_order_relaxed);
@@ -403,7 +413,7 @@ void Output::mix(float* out, uint32_t frames, uint32_t channels, uint64_t now, b
         if (clocked) s->clocked.fetch_add(take, std::memory_order_relaxed);
         if (s->waiters.load(std::memory_order_relaxed) > 0) semaphore_signal(s->sem);
     }
-    const uint32_t limited = limiter_.process(out, frames, channels);
+    const uint32_t limited = limiter_.process(out, frames, channels, kernels_);
     if (limited) limiter_frames_.fetch_add(limited, std::memory_order_relaxed);
     if (tap_on_.load(std::memory_order_acquire)) {
         const uint64_t w = tap_w_.load(std::memory_order_relaxed);
@@ -411,18 +421,17 @@ void Output::mix(float* out, uint32_t frames, uint32_t channels, uint64_t now, b
         if (w - r + frames > tap_capacity_) {
             tap_dropped_.fetch_add(frames, std::memory_order_relaxed);
         } else {
-            const uint32_t tc = tap_channels_;
-            for (uint32_t f = 0; f < frames; ++f) {
-                float* dst = tap_ring_.get() + ((w + f) % tap_capacity_) * tc;
-                for (uint32_t c = 0; c < tc; ++c) dst[c] = c < channels ? out[f * channels + c] : 0.0f;
-            }
+            tap_copy(tap_ring_.get(), tap_capacity_, tap_channels_, w, out, frames, channels, kernels_);
             if (w == 0) tap_first_ns_.store(now, std::memory_order_relaxed);
             tap_w_.store(w + frames, std::memory_order_release);
         }
     }
     const float g = master_mute_.load(std::memory_order_relaxed) ? 0.0f : bitsf(master_.load(std::memory_order_relaxed));
-    if (g != 1.0f)
-        for (uint32_t i = 0; i < frames * channels; ++i) out[i] *= g;
+    if (g != 1.0f) {
+        if (kernels_) dsp::scale(out, g, static_cast<size_t>(frames) * channels, true);
+        else
+            for (uint32_t i = 0; i < frames * channels; ++i) out[i] *= g;
+    }
 }
 
 void Output::device_render(float* out, uint32_t frames, uint32_t channels) {
@@ -452,18 +461,21 @@ void Output::device_render(float* out, uint32_t frames, uint32_t channels) {
     epoch_.fetch_add(1, std::memory_order_acq_rel);
 }
 
-void Output::clock_tick(uint64_t now) {
+uint32_t Output::clock_tick(uint64_t now) {
     bool any = false;
     for (auto& slot : slots_) {
         Stream* s = slot.load();
         any = any || (s && s->running.load());
     }
-    const bool device_live = device_running_.load() && now - last_device_ns_.load() < kDeviceStallNs;
+    const uint64_t last = last_device_ns_.load();
+    const bool device_live = device_running_.load() && now - last < kDeviceStallNs;
     if (!any || device_live) {
         if (clock_active_ && device_live)
             std::fprintf(stderr, "[audio_out] device pulls again: host clock stopped\n");
         clock_active_ = false;
-        return;
+        if (!any) return kIdleWaitNs;
+        const uint64_t left = last + kDeviceStallNs > now ? last + kDeviceStallNs - now : 0;
+        return static_cast<uint32_t>(std::max<uint64_t>(left + 200'000, kPollNs));
     }
     if (!clock_active_) {
         clock_active_ = true;
@@ -471,7 +483,7 @@ void Output::clock_tick(uint64_t now) {
         clock_done_ = 0;
         if (mode_ == GTA6RT_AUDIO_ON)
             std::fprintf(stderr, "[audio_out] no device pulling: consuming on the host clock\n");
-        return;
+        return kPollNs;
     }
     uint64_t due = (now - clock_anchor_ns_) * kRate / 1'000'000'000ull - clock_done_;
     if (due > 9600) {
@@ -488,6 +500,7 @@ void Output::clock_tick(uint64_t now) {
         clock_done_ += n;
         due -= n;
     }
+    return kPollNs;
 }
 
 bool Output::device_changed() {
@@ -614,10 +627,13 @@ void Output::drain_tap() {
 void Output::service_loop() {
     service_port_.store(pthread_mach_thread_np(pthread_self()));
     uint64_t last_drain = 0;
+    uint32_t wait_ns = kPollNs;
     while (!stop_.load()) {
-        semaphore_timedwait(wake_sem_, mach_timespec_t{0, 2'000'000});
+        semaphore_timedwait(wake_sem_, mach_timespec_t{0, static_cast<clock_res_t>(wait_ns)});
+        service_wakes_.fetch_add(1, std::memory_order_relaxed);
         const uint64_t now = host_now_ns();
-        clock_tick(host_now_ns());
+        const uint32_t hint = clock_tick(host_now_ns());
+        wait_ns = adaptive_ ? std::min(hint, kIdleWaitNs) : kPollNs;
         free_retired(false);
         if (now - last_drain > 50'000'000ull) {
             drain_tap();
@@ -709,6 +725,10 @@ void Output::log_summary(const char* why) {
                  d.callback_interval_p99_us, d.callback_interval_max_us, d.callback_cpu_us_total / 1000.0,
                  d.service_cpu_us_total / 1000.0, (unsigned long long)d.limiter_frames, (unsigned long long)d.tap_frames,
                  (unsigned long long)d.tap_dropped, (unsigned long long)d.device_changes);
+    if (adaptive_) {
+        std::fprintf(stderr, "[audio_out] %s: service thread %llu wakeups\n", why,
+                     (unsigned long long)service_wakes_.load());
+    }
     for (auto& slot : slots_) {
         Stream* s = slot.load();
         if (!s) continue;
@@ -753,6 +773,7 @@ void gta6rt_audio_stream_close(gta6rt_audio_stream* s) { Output::get().close_str
 int gta6rt_audio_stream_start(gta6rt_audio_stream* s) {
     if (!s) return -1;
     s->running.store(true, std::memory_order_release);
+    Output::get().kick();
     return 0;
 }
 

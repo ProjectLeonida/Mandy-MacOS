@@ -42,6 +42,7 @@
 #include "title_gpu_placements.h"
 #include "../src/title_va_alias.h"
 #include "../src/console_heap_vsharp_slots.h"
+#include "../src/tsharp_wait.h"
 #include "../src/copy_pool.h"
 #include "../../shims_core/src/xbox_bvh_hooks.h"
 #include "../src/title_window_plan.h"
@@ -1488,14 +1489,17 @@ public:
         std::unique_lock lock(mutex_);
         ranges_.push_back({console_va, bytes, shader_va});
         count_.store(ranges_.size(), std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_acq_rel);
     }
     void remove(std::uint64_t console_va) {
         std::unique_lock lock(mutex_);
         std::erase_if(ranges_, [console_va](const Range& r) { return r.console_va == console_va; });
         count_.store(ranges_.size(), std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_acq_rel);
     }
     std::uint64_t shader_va(std::uint64_t va) const {
         if (!count_.load(std::memory_order_acquire)) return va;
+        if (cache_on()) return cached_shader_va(va);
         std::shared_lock lock(mutex_);
         for (const Range& r : ranges_)
             if (va >= r.console_va && va - r.console_va < r.bytes) return r.shader_va + (va - r.console_va);
@@ -1506,9 +1510,42 @@ private:
     struct Range {
         std::uint64_t console_va, bytes, shader_va;
     };
+    struct Hit {
+        const ConsoleHeapRanges* owner = nullptr;
+        std::uint64_t gen = 0;
+        Range range{};
+    };
+    static bool cache_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_HEAP_RANGE_CACHE");
+            return v && *v == '1';
+        }();
+        return on;
+    }
+    bool alone(const Range& r) const {
+        for (const Range& o : ranges_) {
+            if (&o == &r) continue;
+            if (o.console_va < r.console_va + r.bytes && r.console_va < o.console_va + o.bytes) return false;
+        }
+        return true;
+    }
+    std::uint64_t cached_shader_va(std::uint64_t va) const {
+        static thread_local Hit hit;
+        if (hit.owner == this && hit.gen == gen_.load(std::memory_order_acquire) && va >= hit.range.console_va &&
+            va - hit.range.console_va < hit.range.bytes)
+            return hit.range.shader_va + (va - hit.range.console_va);
+        std::shared_lock lock(mutex_);
+        for (const Range& r : ranges_)
+            if (va >= r.console_va && va - r.console_va < r.bytes) {
+                if (alone(r)) hit = {this, gen_.load(std::memory_order_acquire), r};
+                return r.shader_va + (va - r.console_va);
+            }
+        return va;
+    }
     mutable std::shared_mutex mutex_;
     std::vector<Range> ranges_;
     std::atomic<std::size_t> count_{0};
+    std::atomic<std::uint64_t> gen_{0};
 };
 
 ConsoleHeapRanges& console_heap_ranges() {
@@ -1535,6 +1572,9 @@ class Resource;
 struct DeviceState;
 // `why`, when given, says what refused a T#: the first refusals are logged with their words (scan_console_slots).
 TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWords& words, const char** why = nullptr);
+bool decode_title_tsharp(const leonida::gfx10::ImageWords& words, leonida::gfx10::Image& image, bool count = true);
+bool tsharp_miss_settled(std::uint64_t address, const leonida::gfx10::ImageWords& words);
+bool tsharp_skip_on();
 // metal_capture.h: what the layer binds for a T# key and which table generation is live, for the opt-in captures.
 void install_capture_hooks(DeviceState& device);
 struct TitleTexture;  // a texture the title keeps in its own memory (TitleTexture, after Resource)
@@ -1951,11 +1991,21 @@ struct DeviceState {
             const leonida::submit_phases::Scope timed(leonida::submit_phases::heaps);
             refresh_console_heaps();
         }
-        heap_ms += std::chrono::duration<double, std::milli>(clock::now() - heaps_start).count();
+        const bool fixes = leonida::metal_fixes_on();
+        double heaps_ms = 0;
+        if (fixes) heaps_ms = std::chrono::duration<double, std::milli>(clock::now() - heaps_start).count();
+        else heap_ms += std::chrono::duration<double, std::milli>(clock::now() - heaps_start).count();
         probe_census();  // LOCAL DIAGNOSTIC
-        if (!pages) return;
+        if (!pages) {
+            if (fixes) {
+                std::lock_guard lock(shadow_mutex);
+                heap_ms += heaps_ms;
+            }
+            return;
+        }
         const leonida::submit_phases::Scope timed(leonida::submit_phases::shadows);
         std::lock_guard lock(shadow_mutex);
+        if (fixes) heap_ms += heaps_ms;
         if (shadows.empty()) return;
         const auto start = clock::now();
         // LEONIDA_SHADOW_ALIAS_MS (0 by default: every submission): pages xmem maps at two addresses, which no guard
@@ -3715,6 +3765,13 @@ struct DeviceState {
         return on;
     }
     static constexpr unsigned kWakeShift = 21;
+    static bool pool_wake_half() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_POOL_WAKE_HALF");
+            return v && *v == '1';
+        }();
+        return on;
+    }
     static bool wake_range(const std::uint32_t* v, std::uint64_t& lo, std::uint64_t& hi) {
         if ((v[3] >> 30) || !v[2]) return false;
         lo = std::uint64_t(v[0]) | (std::uint64_t(v[1] & 0xffff) << 32);
@@ -3739,22 +3796,31 @@ struct DeviceState {
         if (!heap.resource_heap || !title_pool_on() || !pool_wake_on()) return;
         std::uint64_t r[2][2];
         int n = 0;
-        for (int h = 0; h < 2; ++h) {
-            if (!(h ? counter_empty : main_empty)) continue;
-            if (!wake_range(w + 4 * h, r[n][0], r[n][1])) {
-                ++heap.wake_unfiled;
-                return;
+        bool all = true;
+        for (int h = 0; h < 2; ++h)
+            if (h ? counter_empty : main_empty) {
+                if (wake_range(w + 4 * h, r[n][0], r[n][1])) ++n;
+                else all = false;
             }
-            ++n;
+        if (!n || (!all && !pool_wake_half())) {
+            ++heap.wake_unfiled;
+            return;
         }
         for (int i = 0; i < n; ++i) wake_file(heap, slot, r[i][0], r[i][1]);
         ++heap.wake_filed;
     }
     template <class Heap>
     void wake_queue(Heap& heap, std::uint32_t slot) {
-        if (heap.retry[slot]) return;
+        if (!retry_once()) {
+            if (heap.retry[slot]) return;
+            heap.retry[slot] = 1;
+            heap.retries.push_back(slot);
+            ++heap.wake_woken;
+            return;
+        }
+        if (heap.retry[slot] == 1) return;
+        if (!heap.retry[slot]) heap.retries.push_back(slot);
         heap.retry[slot] = 1;
-        heap.retries.push_back(slot);
         ++heap.wake_woken;
     }
     template <class Heap>
@@ -3831,6 +3897,13 @@ struct DeviceState {
         if (heap.wake_log == std::chrono::steady_clock::time_point{}) heap.wake_log = now;
         if (now - heap.wake_log < std::chrono::seconds(10)) return;
         heap.wake_log = now;
+        std::uint64_t wired_by[3], strict_refused;
+        {
+            std::unique_lock<std::mutex> lock;
+            if (leonida::metal_fixes_on()) lock = std::unique_lock(title_window_mutex);
+            std::copy(std::begin(title_pool_wired_by), std::end(title_pool_wired_by), wired_by);
+            strict_refused = title_pool_strict_refused;
+        }
         std::fprintf(stderr, "[rt] d3d12-metal: pool wake (last 10 s, %s): %llu empty slots filed, %llu not filed (no pool "
                              "change can back them), %llu woken (%llu visits in %llu pool changes, %llu fallbacks, %llu "
                              "rebuilds), %llu queued by the old rule; now %zu entries in %zu granules, %zu empty slots, "
@@ -3843,10 +3916,10 @@ struct DeviceState {
                      static_cast<unsigned long long>(heap.wake_fallbacks), static_cast<unsigned long long>(heap.wake_rebuilds),
                      static_cast<unsigned long long>(heap.wake_old_queued), heap.wake_entries, heap.wake_buckets.size(),
                      heap.empty_slots.size(), heap.retries.size(),
-                     static_cast<unsigned long long>(title_pool_wired_by[0] >> 20),
-                     static_cast<unsigned long long>(title_pool_wired_by[1] >> 20),
-                     static_cast<unsigned long long>(title_pool_wired_by[2] >> 20),
-                     static_cast<unsigned long long>(title_pool_strict_refused), heap.max_pages_ms, heap.max_fix_ms,
+                     static_cast<unsigned long long>(wired_by[0] >> 20),
+                     static_cast<unsigned long long>(wired_by[1] >> 20),
+                     static_cast<unsigned long long>(wired_by[2] >> 20),
+                     static_cast<unsigned long long>(strict_refused), heap.max_pages_ms, heap.max_fix_ms,
                      heap.max_live_ms, heap.max_retry_ms);
         heap.max_live_ms = heap.max_pages_ms = heap.max_fix_ms = heap.max_retry_ms = 0;
         heap.wake_filed = heap.wake_unfiled = heap.wake_woken = heap.wake_visits = heap.wake_scans = 0;
@@ -4808,8 +4881,53 @@ struct DeviceState {
     std::mutex visible_heap_mutex;
     std::map<VkDeviceSize, ShaderVisibleHeap> visible_heaps;
     std::map<std::uintptr_t, std::uintptr_t> cpu_view_heaps;
-    bool known_view_heap(std::uintptr_t addr) {
+    struct VisibleHeapSnapshot {
+        std::map<VkDeviceSize, ShaderVisibleHeap> visible;
+        std::map<std::uintptr_t, std::uintptr_t> cpu;
+    };
+    static std::uint64_t next_visible_heap_gen() {
+        static std::atomic<std::uint64_t> gen{1};
+        return gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::atomic<std::uint64_t> visible_heap_gen{next_visible_heap_gen()};
+    std::uint64_t visible_snapshot_gen_ = 0;
+    std::shared_ptr<const VisibleHeapSnapshot> visible_snapshot_;
+    static bool heap_snapshot_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_HEAP_SNAPSHOT");
+            return v && *v == '1';
+        }();
+        return on;
+    }
+    void visible_heaps_changed() { visible_heap_gen.store(next_visible_heap_gen(), std::memory_order_release); }
+    const VisibleHeapSnapshot& visible_heap_snapshot() {
+        thread_local struct {
+            const DeviceState* owner = nullptr;
+            std::uint64_t gen = 0;
+            std::shared_ptr<const VisibleHeapSnapshot> snapshot;
+        } cache;
+        if (cache.owner == this && cache.gen == visible_heap_gen.load(std::memory_order_acquire)) return *cache.snapshot;
         std::lock_guard lock(visible_heap_mutex);
+        const std::uint64_t gen = visible_heap_gen.load(std::memory_order_relaxed);
+        if (visible_snapshot_gen_ != gen || !visible_snapshot_) {
+            visible_snapshot_ = std::make_shared<const VisibleHeapSnapshot>(VisibleHeapSnapshot{visible_heaps, cpu_view_heaps});
+            visible_snapshot_gen_ = gen;
+        }
+        cache.owner = this;
+        cache.gen = gen;
+        cache.snapshot = visible_snapshot_;
+        return *cache.snapshot;
+    }
+    bool known_view_heap(std::uintptr_t addr) {
+        if (heap_snapshot_on()) {
+            const auto& snapshot = visible_heap_snapshot();
+            return known_view_heap_in(snapshot.visible, snapshot.cpu, addr);
+        }
+        std::lock_guard lock(visible_heap_mutex);
+        return known_view_heap_in(visible_heaps, cpu_view_heaps, addr);
+    }
+    bool known_view_heap_in(const std::map<VkDeviceSize, ShaderVisibleHeap>& visible_heaps,
+                            const std::map<std::uintptr_t, std::uintptr_t>& cpu_view_heaps, std::uintptr_t addr) const {
         const auto mapped = reinterpret_cast<std::uintptr_t>(arena.mapped);
         if (mapped && addr >= mapped && addr - mapped < arena.size) {
             const auto off = addr-mapped;
@@ -4837,9 +4955,12 @@ struct DeviceState {
         VkDeviceSize end = 0;
         bool sampler = false;
         {
-            std::lock_guard lock(visible_heap_mutex);
-            auto it = visible_heaps.upper_bound(table_va);
-            if (it == visible_heaps.begin()) return;
+            std::unique_lock<std::mutex> lock;
+            const auto* heaps = &visible_heaps;
+            if (heap_snapshot_on()) heaps = &visible_heap_snapshot().visible;
+            else lock = std::unique_lock(visible_heap_mutex);
+            auto it = heaps->upper_bound(table_va);
+            if (it == heaps->begin()) return;
             --it;
             const auto& heap = it->second;
             if (table_va >= heap.end || (table_va - it->first) % kDescriptorSize != 0) return;
@@ -5720,6 +5841,8 @@ struct DeviceState {
             std::uint8_t used, result, counter;
         };
         std::vector<VsharpXMemo> xmemo;
+        leonida::TsharpWait tsharp_wait;
+        std::uint64_t tsharp_skips = 0;
         std::uint64_t xmemo_lookups = 0, xmemo_hits = 0, xmemo_kept = 0, xmemo_checked = 0, xmemo_differ = 0;
         std::chrono::steady_clock::time_point xmemo_log{};
     };
@@ -5802,11 +5925,28 @@ struct DeviceState {
             std::memcpy(words.data(), w, sizeof(words));
             if (leonida::gfx10::is_image(words)) {
                 const char* why = nullptr;
-                const TitleImage result = bind_title_image(*this, words, &why);
-                if (result == TitleImage::unknown || result == TitleImage::refused) {
-                    note_refused_tsharp(heap, slot * kDescriptorSize, words, why);
-                    if (result == TitleImage::refused)
-                        ++heap.refused_reasons[why ? why : "?"];
+                TitleImage result;
+                const auto other_view = [](std::uint64_t a) {
+                    return std::uint64_t(leonida::title_gpu_views::other_view(std::uintptr_t(a)));
+                };
+                if (tsharp_skip_on() && !heap.tsharp_wait.slots.empty() &&
+                    heap.tsharp_wait.same(std::uint32_t(slot), tsharp_gens, w, other_view)) {
+                    ++heap.tsharp_skips;
+                    result = TitleImage::unknown;
+                } else {
+                    leonida::gfx10::Image image{};
+                    const bool keep = tsharp_skip_on() && decode_title_tsharp(words, image, false);
+                    leonida::TsharpWait::Entry entry{};
+                    if (keep) entry = leonida::TsharpWait::before(tsharp_gens, w, image.address, other_view(image.address));
+                    result = bind_title_image(*this, words, &why);
+                    if (result == TitleImage::unknown || result == TitleImage::refused) {
+                        note_refused_tsharp(heap, slot * kDescriptorSize, words, why);
+                        if (result == TitleImage::refused)
+                            ++heap.refused_reasons[why ? why : "?"];
+                    }
+                    if (keep && result == TitleImage::unknown && other_view(image.address) == entry.alias &&
+                        tsharp_miss_settled(image.address, words))
+                        heap.tsharp_wait.keep(std::uint32_t(slot), entry);
                 }
                 ++heap.images[unsigned(result)];
                 settled = result != TitleImage::unknown && result != TitleImage::refused;
@@ -5993,6 +6133,30 @@ struct DeviceState {
                      static_cast<unsigned long long>(resolve_skip_differ.load()));
     }
 
+    static bool retry_once() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_RETRY_ONCE");
+            return v && *v == '1';
+        }();
+        return on;
+    }
+    static bool retry_later(ConsoleHeap& heap, std::size_t slot) {
+        if (!retry_once()) {
+            if (heap.retry[slot]) return false;
+            heap.retry[slot] = 1;
+            heap.retries.push_back(std::uint32_t(slot));
+            return true;
+        }
+        if (heap.retry[slot] == 1) return false;
+        if (!heap.retry[slot]) heap.retries.push_back(std::uint32_t(slot));
+        heap.retry[slot] = 1;
+        return true;
+    }
+    static void retry_settled(ConsoleHeap& heap, std::size_t slot) {
+        if (!retry_once()) heap.retry[slot] = 0;
+        else if (heap.retry[slot]) heap.retry[slot] = 2;
+    }
+
     // The slots on [offset, offset + bytes) of a heap copy's mirror, just brought up to date: each that differs from
     // what its arena slot was made from is written there and fixed up.
     // LEONIDA_CONSOLE_FIX_US limits the fixing in one submission (0, the default: no limit). Past it a changed slot is
@@ -6023,19 +6187,12 @@ struct DeviceState {
                 std::memset(heap.copy + at, 0, kDescriptorSize);
                 heap.live_vsharps.clear(slot);
                 ++heap.deferred_fixes;
-                if (!heap.retry[slot]) {
-                    heap.retry[slot] = 1;
-                    heap.retries.push_back(std::uint32_t(slot));
-                }
+                retry_later(heap, slot);
                 continue;
             }
             heap.empty_slots.erase(std::uint32_t(slot));
-            if (fix_console_slot(heap, slot)) {
-                heap.retry[slot] = 0;
-            } else if (!heap.retry[slot]) {
-                heap.retry[slot] = 1;
-                heap.retries.push_back(std::uint32_t(slot));
-            }
+            if (fix_console_slot(heap, slot)) retry_settled(heap, slot);
+            else retry_later(heap, slot);
         }
     }
 
@@ -6050,6 +6207,7 @@ struct DeviceState {
             return n > 0 && n < sizeof(text) ? std::strtoull(text, nullptr, 10) : 500ull;
         }();
         const auto start = std::chrono::steady_clock::now();
+        if (retry_once()) return retry_console_slots_once(heap, budget_us, start);
         std::size_t i = heap.retry_at, visited = 0;
         const std::size_t total = heap.retries.size();
         while (visited < total && !heap.retries.empty()) {
@@ -6062,6 +6220,43 @@ struct DeviceState {
                 heap.retry[slot] = 0;
                 heap.retries[i] = heap.retries.back();
                 heap.retries.pop_back();
+            } else {
+                ++i;
+            }
+            if (budget_us && !(visited & 31) &&
+                std::chrono::steady_clock::now() - start >= std::chrono::microseconds(budget_us))
+                break;
+        }
+        heap.retry_at = i;
+        heap.retried += visited;
+    }
+    void retry_console_slots_once(ConsoleHeap& heap, std::uint64_t budget_us,
+                                  std::chrono::steady_clock::time_point start) {
+        std::size_t i = heap.retry_at, visited = 0;
+        if (i >= heap.retries.size()) i = 0;
+        std::size_t end = heap.retries.size();
+        const std::size_t wrap = i;
+        bool second = false;
+        for (;;) {
+            if (i >= end) {
+                if (second || !wrap) break;
+                second = true;
+                i = 0;
+                end = wrap;
+            }
+            const std::uint32_t slot = heap.retries[i];
+            ++visited;
+            const bool settled = heap.retry[slot] != 1 || fix_console_slot(heap, slot);
+            if (settled) {
+                heap.retry[slot] = 0;
+                if (second) {
+                    heap.retries[i] = heap.retries[end - 1];
+                    heap.retries[end - 1] = heap.retries.back();
+                } else {
+                    heap.retries[i] = heap.retries.back();
+                }
+                heap.retries.pop_back();
+                --end;
             } else {
                 ++i;
             }
@@ -6103,9 +6298,7 @@ struct DeviceState {
             const std::uint64_t h = vsharp_memo_hash(w);
             if (!((heap.retired_filter[(h >> 6) & 1023] >> (h & 63)) & 1) || !heap.retired_now.count(h)) continue;
             ++matched;
-            if (heap.retry[slot]) continue;
-            heap.retry[slot] = 1;
-            heap.retries.push_back(std::uint32_t(slot));
+            if (!retry_later(heap, slot)) continue;
             ++queued;
         }
         heap.retired_at = slot;
@@ -6322,7 +6515,7 @@ struct DeviceState {
             const auto first = std::uint32_t(offset / kDescriptorSize);
             const auto end = std::uint32_t((offset + bytes) / kDescriptorSize);
             heap.empty_slots.erase_range(first, end);
-            for (auto slot = first; slot < end; ++slot) heap.retry[slot] = 0;
+            for (auto slot = first; slot < end; ++slot) retry_settled(heap, slot);
             heap.live_vsharps.clear_range(first, end);
         };
         if (title_pool_on() && pool_wake_on()) {
@@ -6344,11 +6537,7 @@ struct DeviceState {
                 seen = now;
                 for (std::size_t slot = heap.empty_slots.next_from(0); slot != SIZE_MAX;
                      slot = heap.empty_slots.next_from(slot + 1))
-                    if (!heap.retry[slot]) {
-                        heap.retry[slot] = 1;
-                        heap.retries.push_back(std::uint32_t(slot));
-                        ++heap.wake_old_queued;
-                    }
+                    if (retry_later(heap, slot)) ++heap.wake_old_queued;
             }
         }
         vsharp_memo_clear(heap);
@@ -6388,10 +6577,7 @@ struct DeviceState {
                 const auto refix = [&](std::size_t slot) {
                     ++fixed;
                     ++heap.live_slots;
-                    if (!fix_console_slot(heap, slot) && !heap.retry[slot]) {
-                        heap.retry[slot] = 1;
-                        heap.retries.push_back(uint32_t(slot));
-                    }
+                    if (!fix_console_slot(heap, slot)) retry_later(heap, slot);
                 };
                 const auto in_touched = [&](std::size_t slot) {
                     return slot / 64 < touched.words.size() && ((touched.words[slot / 64] >> (slot & 63)) & 1);
@@ -6484,7 +6670,7 @@ struct DeviceState {
                 const auto slot = std::uint32_t(it);
                 it = heap.empty_slots.next_from(std::size_t(slot) + 1);
                 heap.next_empty = slot + 1;
-                if (!heap.retry[slot]) {
+                if (heap.retry[slot] != 1) {
                     heap.vsharp_memo_bypass = true;
                     fix_console_slot(heap, slot);
                     heap.vsharp_memo_bypass = false;
@@ -6678,12 +6864,16 @@ struct DeviceState {
             const double count = double(std::max<std::uint64_t>(1, heap->refreshes - heap->logged));
             heap->logged = heap->refreshes;
             heap->log_time = start;
+            char skipped[64] = "";
+            if (tsharp_skip_on())
+                std::snprintf(skipped, sizeof(skipped), " (%llu repeat lookups skipped)",
+                              static_cast<unsigned long long>(heap->tsharp_skips));
             std::fprintf(stderr,
                          "[rt] d3d12: console descriptor heap 0x%llx (%s): submissions up to %llu %s %.1f KiB each "
                          "in %.3f ms on average (pages %.3f, fixing copied slots %.3f, %llu left to retries past the "
                          "budget, retrying %.3f: %.1f slots a "
                          "submission, %zu waiting), %llu write faults; %llu title V#s rebased, %llu with no copy given "
-                         "no records, T#s %llu known, %llu bound, %llu naming no texture, %llu refused, %llu words "
+                         "no records, T#s %llu known, %llu bound, %llu naming no texture%s, %llu refused, %llu words "
                          "that are no T# (data)\n",
                          static_cast<unsigned long long>(heap->console_va),
                          heap->imported ? "imported" : heap->resource_heap && console_heap_scan() ? "copy, scanned" : "copy",
@@ -6697,7 +6887,7 @@ struct DeviceState {
                          static_cast<unsigned long long>(heap->unbacked),
                          static_cast<unsigned long long>(heap->images[unsigned(TitleImage::known)]),
                          static_cast<unsigned long long>(heap->images[unsigned(TitleImage::bound)]),
-                         static_cast<unsigned long long>(heap->images[unsigned(TitleImage::unknown)]),
+                         static_cast<unsigned long long>(heap->images[unsigned(TitleImage::unknown)]), skipped,
                          static_cast<unsigned long long>(heap->images[unsigned(TitleImage::refused)]),
                          static_cast<unsigned long long>(heap->images[unsigned(TitleImage::not_tsharp)]));
             if (heap->resource_heap && console_heap_scan())
@@ -6716,6 +6906,7 @@ struct DeviceState {
                              static_cast<unsigned long long>(heap->console_va), refused_breakdown.c_str());
             heap->refused_reasons.clear();
             heap->copied = heap->vsharps = heap->unbacked = heap->retried = heap->deferred_fixes = 0;
+            heap->tsharp_skips = 0;
             for (auto& n : heap->images) n = 0;
             heap->ms = heap->pages_ms = heap->fix_ms = heap->retry_ms = 0;
         }
@@ -6884,6 +7075,14 @@ struct DeviceState {
     };
     std::mutex probe_mutex;  // never under console_heap_mutex' callees; takes descriptor_mutex inside
     std::vector<std::unique_ptr<HeapProbe>> probes;
+    std::atomic<std::size_t> probe_count{0};
+    static bool probe_gate_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_DESCRIPTOR_COPY_FAST");
+            return v && *v == '1';
+        }();
+        return on;
+    }
     std::uint64_t probe_submissions = 0;
     static constexpr const char* kProbeKinds[8] = {"V# in arena", "V# title memory", "V# other", "T# key known",
                                                    "T# texture by address", "T# no texture", "other",
@@ -6927,6 +7126,7 @@ struct DeviceState {
         probe->seen.assign(slots, 0);
         std::lock_guard lock(probe_mutex);
         probes.push_back(std::move(probe));
+        probe_count.store(probes.size(), std::memory_order_release);
         std::fprintf(stderr,
                      "[rt] desc-probe: console heap 0x%llx, %zu slots, shaders read it at VA 0x%llx (%s); arena size "
                      "0x%llx: heap_base + VA is %s the arena\n",
@@ -6939,8 +7139,10 @@ struct DeviceState {
         std::lock_guard lock(probe_mutex);
         std::erase_if(probes, [console_va](const std::unique_ptr<HeapProbe>& p) { return p->console_va == console_va; });
     }
+    bool probes_live() const { return probe_count.load(std::memory_order_acquire) != 0; }
     void probe_api(SIZE_T ptr, UINT count, const char* what = "CopyDescriptors") {
         if (!ptr || !count) return;
+        if (probe_gate_on() && !probes_live()) return;
         std::lock_guard lock(probe_mutex);
         for (const auto& p : probes) {
             if (ptr < p->console_va || ptr >= p->console_va + p->slots * kDescriptorSize) continue;
@@ -7660,6 +7862,7 @@ struct DeviceState {
                 existing->second = entry;
             } else {
                 image_entries.emplace(words, entry);
+                tsharp_gens.bump_words(words.data());
                 image_keys.emplace(image.address, words);
             }
             bindless->insert_key(words, entry.index);
@@ -7691,6 +7894,7 @@ struct DeviceState {
             existing->second = entry;
         } else {
             image_entries.emplace(words, entry);
+            tsharp_gens.bump_words(words.data());
             image_keys.emplace(image.address, words);
         }
         bindless->insert_key(words, entry.index);
@@ -7699,12 +7903,14 @@ struct DeviceState {
 
     TitleGpuPlacements<Resource> gpu_placements;  // descriptor_mutex
     std::map<std::uint64_t, const void*> images_by_address;  // a Resource
+    leonida::TsharpGens tsharp_gens;
     // GTA6RT_METAL_TSHARP_TWINS: textures over a registered title texture's bytes in another format of the same block
     // size (the title reuses same-size slots), by title address; the registered one keeps images_by_address.
     std::multimap<std::uint64_t, Resource*> twin_images;  // descriptor_mutex
     void note_image_address(std::uint64_t address, const void* resource) {
         std::lock_guard lock(descriptor_mutex);
         images_by_address[address] = resource;
+        tsharp_gens.bump(address);
     }
     const void* image_owner(std::uint64_t address) {
         std::lock_guard lock(descriptor_mutex);
@@ -7714,6 +7920,7 @@ struct DeviceState {
     void forget_image(std::uint64_t address) {
         std::lock_guard lock(descriptor_mutex);
         images_by_address.erase(address);
+        tsharp_gens.bump(address);
         forget_image_views_locked(address);
     }
     void forget_image_views_locked(std::uint64_t address) {
@@ -7804,6 +8011,7 @@ struct DeviceState {
             }
         }
         images_by_address.erase(address);
+        tsharp_gens.bump(address);
         forget_image_views_locked(address);
     }
     // descriptor_mutex held: a T# that found no texture at its address.
@@ -8355,6 +8563,7 @@ public:
             if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
                 std::lock_guard lock(device.visible_heap_mutex);
                 device.visible_heaps[arena_offset_] = {arena_offset_ + bytes, desc.Type};
+                device.visible_heaps_changed();
             }
             if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
                 std::lock_guard lock(device.cbv_heap_mutex);
@@ -8368,6 +8577,7 @@ public:
             std::lock_guard lock(device_.visible_heap_mutex);
             const auto begin = reinterpret_cast<std::uintptr_t>(cpu_);
             device_.cpu_view_heaps[begin] = begin + bytes;
+            device_.visible_heaps_changed();
             registered_cpu_views_ = true;
         }
     }
@@ -8378,10 +8588,12 @@ public:
         if (registered_cpu_views_) {
             std::lock_guard lock(device_.visible_heap_mutex);
             device_.cpu_view_heaps.erase(reinterpret_cast<std::uintptr_t>(cpu_));
+            device_.visible_heaps_changed();
         }
         if (in_arena_) {
             std::lock_guard lock(device_.visible_heap_mutex);
             device_.visible_heaps.erase(arena_offset_);
+            device_.visible_heaps_changed();
         }
         if (in_arena_) device_.arena_release(arena_offset_,
                                             VkDeviceSize(desc_.NumDescriptors) * kDescriptorSize + guard_,
@@ -12029,6 +12241,7 @@ void DeviceState::title_texture_gone(const void* resource, std::uint64_t address
             // reads gpu_placements under descriptor_mutex alone, so the placement must not outlive the resource.
             std::lock_guard descriptors(descriptor_mutex);
             gpu_placements.remove(address, resource);
+            tsharp_gens.bump(address);
         }
         const auto it = title_textures.find(address);
         if (it != title_textures.end() && it->second->resource == resource) it->second->resource = nullptr;
@@ -12040,6 +12253,7 @@ void DeviceState::title_texture_gone(const void* resource, std::uint64_t address
     {
         std::lock_guard descriptors(descriptor_mutex);
         gpu_placements.remove(address, resource);
+        tsharp_gens.bump(address);
     }
     const auto it = title_textures.find(address);
     if (it != title_textures.end() && it->second->resource == resource) title_textures.erase(it);
@@ -12145,6 +12359,20 @@ void note_tsharp_miss(std::uint64_t address, const leonida::gfx10::ImageWords& w
     if (tsharp_textures_on() && n.orphans.size() < 65536 && n.orphan_addresses.insert({address, shape}).second)
         n.orphans.push_back(words);
 }
+bool tsharp_miss_settled(std::uint64_t address, const leonida::gfx10::ImageWords& words) {
+    if ((address >> 36) != 7 || !tsharp_textures_on()) return true;
+    TsharpNotes& n = tsharp_notes();
+    std::lock_guard lock(n.mutex);
+    const std::uint64_t shape = (std::uint64_t(words[1] & 0xfff00000u) << 32) | words[2];
+    return n.orphan_addresses.count({address, shape}) != 0;
+}
+bool tsharp_skip_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_TSHARP_SKIP");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
 void note_tsharp_wanted(const void* title_address) {
     if (!fill_tsharp_textures() || !title_address) return;
     TsharpNotes& n = tsharp_notes();
@@ -12167,7 +12395,7 @@ void note_tsharp_wanted(const void* title_address) {
 // there (measured: 2, 0x47521000, 0xc518dc00 on 2D BC7/BC1 T#s), which gfx10::decode reads as a layer range: "T# names
 // layers the texture lacks", or no T# at all when that range runs backwards. The words stay the lookup key.
 std::atomic<std::uint64_t> g_tsharp_2d_layers_cleared{0};
-bool decode_title_tsharp(const leonida::gfx10::ImageWords& words, leonida::gfx10::Image& image) {
+bool decode_title_tsharp(const leonida::gfx10::ImageWords& words, leonida::gfx10::Image& image, bool count) {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_TSHARP_2D_LAYERS");
         return !v || std::strcmp(v, "0") != 0;
@@ -12180,7 +12408,7 @@ bool decode_title_tsharp(const leonida::gfx10::ImageWords& words, leonida::gfx10
         return leonida::gfx10::decode(words, image);
     leonida::gfx10::ImageWords w = words;
     w[4] &= ~kArrayFields;
-    g_tsharp_2d_layers_cleared.fetch_add(1, std::memory_order_relaxed);
+    if (count) g_tsharp_2d_layers_cleared.fetch_add(1, std::memory_order_relaxed);
     return leonida::gfx10::decode(w, image);
 }
 
@@ -14500,6 +14728,7 @@ public:
             if (entry->gpu_written && !(address & 0xff) && texture->image_address() != address) {
                 std::lock_guard descriptors(state_.descriptor_mutex);
                 state_.gpu_placements.add(address, texture);
+                state_.tsharp_gens.bump(address);
             }
             if (entry->layout_known) {
                 entry->span = entry->layout.layout.size;
@@ -17131,6 +17360,7 @@ private:
             TsharpNotes& n = tsharp_notes();
             std::lock_guard lock(n.mutex);
             n.orphan_addresses.clear();
+            state_.tsharp_gens.bump_all();
         }
         if (std::strcmp(when, "refresh") == 0) log_texture_census();
         for (const BinkGroup& g : bink_groups_)
@@ -18239,6 +18469,9 @@ public:
                                            const D3D12_CPU_DESCRIPTOR_HANDLE* sources, const UINT* source_sizes,
                                            D3D12_DESCRIPTOR_HEAP_TYPE) override {
         if (!destinations || !sources) return;
+        if (descriptor_copy_fast())
+            return copy_descriptor_runs(destination_ranges, destinations, destination_sizes, source_ranges, sources,
+                                        source_sizes);
         UINT d = 0, s = 0, d_at = 0, s_at = 0;  // the range on each side, and the position in it
         while (d < destination_ranges && s < source_ranges) {
             if (d_at >= (destination_sizes ? destination_sizes[d] : 1) || !destinations[d].ptr) {
@@ -18256,6 +18489,45 @@ public:
                 ++s_at;
                 state_.probe_api(destinations[d].ptr + SIZE_T(d_at++) * kDescriptorSize, 1);  // LOCAL DIAGNOSTIC
             }
+        }
+    }
+
+    static bool descriptor_copy_fast() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_DESCRIPTOR_COPY_FAST");
+            return v && *v == '1';
+        }();
+        return on;
+    }
+
+    void copy_descriptor_runs(UINT destination_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* destinations,
+                              const UINT* destination_sizes, UINT source_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* sources,
+                              const UINT* source_sizes) {
+        const bool probes = state_.probes_live();
+        UINT d = 0, s = 0, d_at = 0, s_at = 0;
+        while (d < destination_ranges && s < source_ranges) {
+            const UINT d_size = destination_sizes ? destination_sizes[d] : 1;
+            const UINT s_size = source_sizes ? source_sizes[s] : 1;
+            if (d_at >= d_size || !destinations[d].ptr) {
+                ++d;
+                d_at = 0;
+                continue;
+            }
+            if (s_at >= s_size || !sources[s].ptr) {
+                ++s;
+                s_at = 0;
+                continue;
+            }
+            const SIZE_T to = destinations[d].ptr + SIZE_T(d_at) * kDescriptorSize;
+            const SIZE_T from = sources[s].ptr + SIZE_T(s_at) * kDescriptorSize;
+            UINT n = std::min(d_size - d_at, s_size - s_at);
+            if (to > from && to - from < SIZE_T(n) * kDescriptorSize) n = 1;
+            std::memmove(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), std::size_t(n) * kDescriptorSize);
+            state_.note_copied_slots(to, from, n);
+            if (probes)
+                for (UINT i = 0; i < n; ++i) state_.probe_api(to + SIZE_T(i) * kDescriptorSize, 1);
+            d_at += n;
+            s_at += n;
         }
     }
 
@@ -20791,8 +21063,10 @@ private:
         if (new_uav && !state_.info.robust_image_access) {
             log_once("shader access to 1D and 3D UAVs requires robustImageAccess; type", int(view.type));
         } else {
-            const bool known_heap = state_.known_view_heap(destination.ptr);
-            (void)known_heap;
+            if (!DeviceState::heap_snapshot_on()) {
+                const bool known_heap = state_.known_view_heap(destination.ptr);
+                (void)known_heap;
+            }
             const auto bound = const_cast<Resource&>(resource).bound_image();
             Resource::PendingView pending;
             pending.words = words;

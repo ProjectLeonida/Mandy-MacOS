@@ -28,6 +28,7 @@ int32_t gta6rt_xma_decoder_reset(Gta6rtXmaDecoder* decoder);
 /* One 2048-byte XMA2 packet in, `*frames` frames of 512 interleaved s16 samples per channel out. */
 int32_t gta6rt_xma_decoder_packet(Gta6rtXmaDecoder* decoder, const uint8_t* packet, int16_t* out,
                                   size_t out_samples, uint32_t* frames);
+void gta6rt_xma_decoder_set_fast(int32_t on);
 size_t gta6rt_xma_decoder_state_len(const Gta6rtXmaDecoder* decoder);
 int32_t gta6rt_xma_decoder_export(const Gta6rtXmaDecoder* decoder, float* state, size_t len);
 int32_t gta6rt_xma_decoder_import(Gta6rtXmaDecoder* decoder, const float* state, size_t len);

@@ -38,6 +38,36 @@ void cpu_rules() {
           out[3].y, out[3].u, out[3].v);
     const std::uint32_t want[6] = {0, 1, 2, 0, 2, 3};
     CHECK(ex.indices.size() == 6 && std::equal(want, want + 6, ex.indices.begin()), "indices");
+
+    struct P {
+        std::uint8_t c[4];
+        std::uint16_t h[2];
+        std::uint16_t s;
+    };
+    const std::uint16_t h0 = 0, h1 = 0x3c00, h2 = 0x4000;
+    const P mixed[5] = {{{9, 9, 9, 9}, {h2, h2}, 7},
+                        {{0, 100, 255, 10}, {h0, h0}, 1},
+                        {{50, 100, 0, 20}, {h1, h0}, 2},
+                        {{0, 200, 255, 30}, {h0, h2}, 3},
+                        {{9, 9, 9, 9}, {h2, h2}, 7}};
+    const rect::CpuElement mel[] = {{0, format::r8g8b8a8_unorm}, {4, 34}, {8, 999}, {8, 34}};
+    const std::uint32_t order[6] = {1, 2, 3, 3, 1, 2};
+    CHECK(rect::expand_rect_vertices({reinterpret_cast<const std::uint8_t*>(mixed), sizeof(mixed)}, sizeof(P), mel, 2,
+                                     order, ex),
+          "expand mixed formats");
+    const P* mo = reinterpret_cast<const P*>(ex.vertices.data());
+    CHECK(ex.corners.size() == 2 && ex.corners[0] == 0 && ex.corners[1] == 1, "mixed corners");
+    CHECK(mo[3].c[0] == 50 && mo[3].c[1] == 200 && mo[3].c[2] == 0 && mo[3].c[3] == 40, "unorm8 fourth (%u %u %u %u)",
+          mo[3].c[0], mo[3].c[1], mo[3].c[2], mo[3].c[3]);
+    CHECK(mo[3].h[0] == h1 && mo[3].h[1] == h2 && mo[3].s == 4, "half fourth (%04x %04x), element cut by the stride (%u)",
+          mo[3].h[0], mo[3].h[1], mo[3].s);
+    CHECK(mo[7].c[0] == 50 && mo[7].c[1] == 200 && mo[7].h[0] == h1 && mo[7].h[1] == h2 && mo[7].s == 4,
+          "second rectangle, corner at v1");
+    const std::uint32_t want2[12] = {0, 1, 3, 0, 3, 2, 4, 5, 6, 4, 6, 7};
+    CHECK(ex.indices.size() == 12 && std::equal(want2, want2 + 12, ex.indices.begin()), "mixed indices");
+    CHECK(!rect::expand_rect_vertices({reinterpret_cast<const std::uint8_t*>(mixed), sizeof(mixed)}, sizeof(P), mel, 2,
+                                      std::span<const std::uint32_t>(order, 5), ex),
+          "short index list refused");
 }
 
 struct Ctx {

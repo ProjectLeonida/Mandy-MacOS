@@ -4,7 +4,9 @@
 #include <os/os_sync_wait_on_address.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <map>
+#include <new>
 #include <unordered_map>
 
 using namespace gta6rt_os;
@@ -15,6 +17,8 @@ struct WaitLink {
     WaitLink* prev;
     WaitLink* next;
     std::atomic<uint32_t>* word;
+    bool all;
+    std::atomic<bool> poked;
 };
 
 // Object state is atomic so an uncontended wait or signal takes no lock. Each object's waiter list has its own
@@ -34,9 +38,12 @@ struct gta6rt_waitable {
     uint32_t recursion = 0;  // only the owner touches it (and abandonment, after the owner has gone)
     std::atomic<bool> abandoned{false};
     std::atomic<uint32_t> waiters{0};
+    std::atomic<uint16_t> spin_est{0};
     os_unfair_lock list_lock = OS_UNFAIR_LOCK_INIT;
     gta6rt_waitable* mutex_next = nullptr;
     WaitLink* head = nullptr;
+    WaitLink* tail = nullptr;
+    uint32_t all_links = 0;
     std::u16string* name = nullptr;
     // timer
     bool armed = false;
@@ -102,6 +109,101 @@ Take try_take(gta6rt_waitable* w, uint32_t tid) {
     return TAKE_NONE;
 }
 
+bool wake_one() {
+    static const bool on = [] {
+        const char* e = getenv("GTA6RT_OS_WAKE_ONE");
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
+
+struct WaitSpin {
+    uint32_t cap = 0;
+    uint32_t per_us = 0;
+    uint64_t near_ns = 0;
+    int max = 0;
+};
+
+const WaitSpin& wait_spin() {
+    static const WaitSpin cfg = [] {
+        WaitSpin c;
+        if (!env_flag("GTA6RT_OS_WAIT_SPIN") || perf_cpus() < 2) return c;
+        uint64_t us = env_num("GTA6RT_OS_WAIT_SPIN_US", 10);
+        if (us > 500) us = 500;
+        c.per_us = relax_per_us();
+        c.cap = (uint32_t)(us * c.per_us);
+        c.near_ns = us * 4000;
+        c.max = (int)perf_cpus() - 1;
+        return c;
+    }();
+    return cfg;
+}
+
+std::atomic<int> g_spinning{0};
+
+bool spin_take(const WaitSpin& sp, gta6rt_waitable* const* objs, uint32_t n, uint32_t tid, uint64_t timeout_ns,
+               uint32_t* out_index, Take* out_take) {
+    gta6rt_waitable* key = objs[0];
+    const uint32_t est = key->spin_est.load(std::memory_order_relaxed);
+    uint32_t limit = est * 2 + 16;
+    if (limit > sp.cap) limit = sp.cap;
+    if (timeout_ns != GTA6RT_WAIT_INFINITE) {
+        const uint64_t fit = timeout_ns / 1000 * sp.per_us;
+        if (limit > fit) limit = (uint32_t)fit;
+    }
+    const bool counted = limit > 64;
+    if (counted && g_spinning.fetch_add(1) >= sp.max) {
+        g_spinning.fetch_sub(1);
+        return false;
+    }
+    uint32_t used = 0, step = 1;
+    bool got = false;
+    while (used < limit && !got) {
+        for (uint32_t k = 0; k < step; k++) cpu_relax();
+        used += step;
+        if (step < 16) step <<= 1;
+        for (uint32_t i = 0; i < n; i++) {
+            if (!is_signaled(objs[i], tid)) continue;
+            const Take t = try_take(objs[i], tid);
+            if (t != TAKE_NONE) {
+                *out_index = i;
+                *out_take = t;
+                got = true;
+                break;
+            }
+        }
+    }
+    if (counted) g_spinning.fetch_sub(1);
+    if (got) {
+        const uint32_t ne = used > est ? est + (used - est + 3) / 4 : est - (est - used) / 4;
+        key->spin_est.store((uint16_t)(ne > 0xFFFF ? 0xFFFF : ne), std::memory_order_relaxed);
+    }
+    return got;
+}
+
+void spin_feedback(const WaitSpin& sp, gta6rt_waitable* key, bool taken, uint64_t blocked_ns) {
+    const uint32_t est = key->spin_est.load(std::memory_order_relaxed);
+    uint32_t ne;
+    if (taken && blocked_ns <= sp.near_ns) {
+        ne = est < 8 ? 16 : est * 2;
+        if (ne > sp.cap) ne = sp.cap;
+        if (ne > 0xFFFF) ne = 0xFFFF;
+    } else {
+        ne = est - (est + 3) / 4;
+    }
+    if (ne != est) key->spin_est.store((uint16_t)ne, std::memory_order_relaxed);
+}
+
+int32_t free_units(gta6rt_waitable* w) {
+    switch (w->kind) {
+    case WKind::Event:
+    case WKind::Timer: return w->signaled.load() ? 1 : 0;
+    case WKind::Semaphore: return w->count.load();
+    case WKind::Mutex: return w->owner_tid.load() == 0 ? 1 : 0;
+    }
+    return 0;
+}
+
 void wake_all_locked(gta6rt_waitable* w) {
     os_unfair_lock_lock(&w->list_lock);
     for (WaitLink* l = w->head; l; l = l->next) wake_word(l->word);
@@ -110,13 +212,27 @@ void wake_all_locked(gta6rt_waitable* w) {
 
 // The words are bumped under the lock (the links live on the waiters' stacks); the wake system calls run after it,
 // where a waiter that has already left only sees a spurious wake on its thread word.
-void wake_if_waiters(gta6rt_waitable* w) {
+void wake_if_waiters(gta6rt_waitable* w, int32_t units) {
     if (w->waiters.load() == 0) return;
     constexpr int kBatch = 16;
     std::atomic<uint32_t>* words[kBatch];
     int n = 0;
+    const bool one = !w->manual && wake_one();
     os_unfair_lock_lock(&w->list_lock);
+    uint32_t rest = w->all_links;
     for (WaitLink* l = w->head; l; l = l->next) {
+        if (one) {
+            if (l->all) {
+                rest--;
+            } else {
+                if (units <= 0) {
+                    if (rest == 0) break;
+                    continue;
+                }
+                if (l->poked.exchange(true)) continue;
+                units--;
+            }
+        }
         if (n < kBatch) {
             l->word->fetch_add(1);
             words[n++] = l->word;
@@ -151,10 +267,20 @@ void untake_locked(gta6rt_waitable* w, Take t) {
 
 void link(gta6rt_waitable* w, WaitLink* l) {
     os_unfair_lock_lock(&w->list_lock);
-    l->prev = nullptr;
-    l->next = w->head;
-    if (w->head) w->head->prev = l;
-    w->head = l;
+    if (wake_one()) {
+        l->next = nullptr;
+        l->prev = w->tail;
+        if (w->tail) w->tail->next = l;
+        else w->head = l;
+        w->tail = l;
+    } else {
+        l->prev = nullptr;
+        l->next = w->head;
+        if (w->head) w->head->prev = l;
+        else w->tail = l;
+        w->head = l;
+    }
+    if (l->all) w->all_links++;
     w->waiters.fetch_add(1);
     os_unfair_lock_unlock(&w->list_lock);
 }
@@ -164,6 +290,8 @@ void unlink(gta6rt_waitable* w, WaitLink* l) {
     if (l->prev) l->prev->next = l->next;
     else w->head = l->next;
     if (l->next) l->next->prev = l->prev;
+    else w->tail = l->prev;
+    if (l->all) w->all_links--;
     w->waiters.fetch_sub(1);
     os_unfair_lock_unlock(&w->list_lock);
 }
@@ -323,6 +451,7 @@ void timer_arm_locked(gta6rt_waitable* w);
 
 void* timer_main(void*) {
     pthread_setname_np("gta6rt-timers");
+    thread_service_qos(Service::Timer);
     pthread_mutex_lock(&g_wait_mx);
     for (;;) {
         uint64_t now = monotonic_ns();
@@ -351,9 +480,7 @@ void* timer_main(void*) {
         if (g_timers->empty()) {
             pthread_cond_wait(&g_timer_cv, &g_wait_mx);
         } else {
-            uint64_t d = g_timers->begin()->first - now;
-            struct timespec ts = {(time_t)(d / 1000000000ull), (long)(d % 1000000000ull)};
-            pthread_cond_timedwait_relative_np(&g_timer_cv, &g_wait_mx, &ts);
+            cond_wait_ns(&g_timer_cv, &g_wait_mx, g_timers->begin()->first - now);
         }
     }
     return nullptr;
@@ -406,14 +533,26 @@ WaitRc wait_core(gta6rt_waitable* const* objs, uint32_t n, bool all, uint64_t ti
         }
     }
     const uint64_t deadline = deadline_from_timeout(timeout_ns);
+    const bool every = all && n > 1;
+    const WaitSpin& sp = wait_spin();
+    uint64_t spin_t0 = 0;
+    if (sp.cap && timeout_ns != 0 && !alertable && !every && thread_may_spin()) {
+        Take t = TAKE_NONE;
+        if (spin_take(sp, objs, n, tid, timeout_ns, out_index, &t)) return t == TAKE_ABANDONED ? RC_ABANDONED : RC_OK;
+        spin_t0 = monotonic_ns();
+    }
+    thread_qos_sync();
     std::atomic<uint32_t>* word = thread_wake_word(self);
     WaitLink links[MAXIMUM_WAIT_OBJECTS];
     bool linked = false;
     WaitRc rc = RC_TIMEOUT;
-    const bool locked_check = alertable || (all && n > 1);
+    const bool locked_check = alertable || every;
+    const bool one = !every && wake_one();
     for (;;) {
         const uint32_t seen = word->load();
         bool done = false;
+        if (linked && one)
+            for (uint32_t i = 0; i < n; i++) links[i].poked.store(false);
         if (locked_check) pthread_mutex_lock(&g_wait_mx);
         if (alertable && has_apcs_locked(self)) {
             rc = RC_APC;
@@ -462,6 +601,8 @@ WaitRc wait_core(gta6rt_waitable* const* objs, uint32_t n, bool all, uint64_t ti
         if (!linked) {
             for (uint32_t i = 0; i < n; i++) {
                 links[i].word = word;
+                links[i].all = every;
+                links[i].poked.store(false, std::memory_order_relaxed);
                 link(objs[i], &links[i]);
             }
             if (alertable) {
@@ -481,7 +622,18 @@ WaitRc wait_core(gta6rt_waitable* const* objs, uint32_t n, bool all, uint64_t ti
             set_alertable_locked(self, false);
             pthread_mutex_unlock(&g_wait_mx);
         }
+        if (one) {
+            const bool took = rc == RC_OK || rc == RC_ABANDONED;
+            for (uint32_t i = 0; i < n; i++) {
+                gta6rt_waitable* w = objs[i];
+                if (w->manual || w->waiters.load() == 0) continue;
+                if (took && i == *out_index && !links[i].poked.load()) continue;
+                const int32_t u = free_units(w);
+                if (u > 0) wake_if_waiters(w, u);
+            }
+        }
     }
+    if (spin_t0) spin_feedback(sp, objs[0], rc == RC_OK || rc == RC_ABANDONED, monotonic_ns() - spin_t0);
     return rc;
 }
 
@@ -490,9 +642,11 @@ DWORD wait_handles(DWORD n, const HANDLE* hs, BOOL all, DWORD ms, BOOL alertable
         set_error(ERROR_INVALID_PARAMETER);
         return WAIT_FAILED;
     }
-    Pinned ps[MAXIMUM_WAIT_OBJECTS];
+    alignas(Pinned) unsigned char store[sizeof(Pinned) * MAXIMUM_WAIT_OBJECTS];
+    Pinned* ps = reinterpret_cast<Pinned*>(store);
     gta6rt_waitable* ws[MAXIMUM_WAIT_OBJECTS];
     for (DWORD i = 0; i < n; i++) {
+        new (&ps[i]) Pinned();
         if (!pin_any(hs[i], &ps[i])) {
             for (DWORD j = 0; j < i; j++) ps[j].drop();
             OS_LOG(GTA6RT_LOG_WARN, "wait on invalid handle %#llx", (unsigned long long)H(hs[i]));
@@ -593,7 +747,7 @@ gta6rt_status gta6rt_event_create(int manual_reset, int initially_set, gta6rt_wa
 
 gta6rt_status gta6rt_event_set(gta6rt_waitable* e) {
     if (!e || (e->kind != WKind::Event && e->kind != WKind::Timer)) return GTA6RT_E_INVALID_ARG;
-    if (!e->signaled.exchange(true)) wake_if_waiters(e);
+    if (!e->signaled.exchange(true)) wake_if_waiters(e, 1);
     return GTA6RT_OK;
 }
 
@@ -619,7 +773,7 @@ gta6rt_status gta6rt_semaphore_release(gta6rt_waitable* s, int32_t count, int32_
         if (out_previous) *out_previous = c;
         if ((int64_t)c + count > s->max) return GTA6RT_E_BUSY;
     } while (!s->count.compare_exchange_weak(c, c + count));
-    wake_if_waiters(s);
+    wake_if_waiters(s, count);
     return GTA6RT_OK;
 }
 
@@ -645,7 +799,7 @@ gta6rt_status gta6rt_mutex_release(gta6rt_waitable* m) {
     if (m->owner_tid.load() != tid || m->recursion == 0) return GTA6RT_E_ACCESS;
     if (--m->recursion == 0) {
         m->owner_tid.store(0);
-        wake_if_waiters(m);
+        wake_if_waiters(m, 1);
     }
     return GTA6RT_OK;
 }

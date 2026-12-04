@@ -264,6 +264,7 @@ MetalDevice::MetalDevice(id<MTLDevice> device, const DeviceOptions& options) : d
 MetalDevice::~MetalDevice() {
     if (machine_guard_) dispatch_source_cancel(machine_guard_);
     if (pressure_source_) dispatch_source_cancel(pressure_source_);
+    transients_.clear(this);
     collect_retired(true);
 }
 
@@ -396,6 +397,81 @@ void MetalDevice::retire(id object, id<MTLAllocation> evict_allocation) {
     }
     stats_.releases_immediate++;
     if (r.evict) evict(r.evict);
+}
+
+void MetalDevice::retire_batch(std::vector<id>& objects, const RetireMarks& marks) {
+    if (objects.empty()) return;
+    if (marks.empty()) {
+        stats_.releases_immediate += objects.size();
+        objects.clear();
+        return;
+    }
+    std::lock_guard lock(retire_mutex_);
+    for (id object : objects) {
+        Retired r;
+        r.object = object;
+        r.marks = marks;
+        retired_.push_back(std::move(r));
+    }
+    stats_.releases_deferred += objects.size();
+    stats_.releases_waiting = retired_.size();
+    stats_.releases_waiting_bytes = retired_bytes_;
+    if (retired_.size() > stats_.releases_waiting_max) stats_.releases_waiting_max = retired_.size();
+    objects.clear();
+}
+
+bool TransientPool::take(MetalDevice* device, std::uint64_t bytes, PooledBuffer* out, bool* reused) {
+    std::uint32_t c = 0;
+    while (c < kClasses && (1ull << (kMinShift + c)) < bytes) ++c;
+    *reused = false;
+    if (c >= kClasses) return false;
+    const std::uint64_t size = 1ull << (kMinShift + c);
+    OptStats& o = opt_stats();
+    {
+        std::lock_guard lock(mutex_);
+        if (!free_[c].empty()) {
+            out->buffer = free_[c].back();
+            free_[c].pop_back();
+            idle_ -= size;
+            *reused = true;
+        }
+    }
+    if (*reused) {
+        o.pool_reused.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        out->buffer = [device->mtl() newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!out->buffer) return false;
+        device->ledger().add(MemoryCategory::internal, out->buffer.allocatedSize);
+        o.pool_created.fetch_add(1, std::memory_order_relaxed);
+    }
+    out->bytes = size;
+    out->size_class = c;
+    return true;
+}
+
+void TransientPool::give(MetalDevice* device, const PooledBuffer& buffer) {
+    if (!buffer.buffer) return;
+    OptStats& o = opt_stats();
+    {
+        std::lock_guard lock(mutex_);
+        if (buffer.size_class < kClasses && idle_ + buffer.bytes <= kIdleCap) {
+            free_[buffer.size_class].push_back(buffer.buffer);
+            idle_ += buffer.bytes;
+            o.pool_returned.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    device->ledger().remove(MemoryCategory::internal, buffer.buffer.allocatedSize);
+    o.pool_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
+void TransientPool::clear(MetalDevice* device) {
+    std::lock_guard lock(mutex_);
+    for (auto& list : free_) {
+        for (id<MTLBuffer> b : list) device->ledger().remove(MemoryCategory::internal, b.allocatedSize);
+        list.clear();
+    }
+    idle_ = 0;
 }
 
 void MetalDevice::collect_retired(bool everything) {

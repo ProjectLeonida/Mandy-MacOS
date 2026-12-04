@@ -15,6 +15,7 @@ import sys
 
 ATTR = "static inline __attribute__((always_inline))"
 FNV = "2166136261u"
+BRACE = re.compile(r"[{}]")
 
 
 def functions(msl):
@@ -22,16 +23,15 @@ def functions(msl):
     for m in re.finditer(r"^(?:static inline __attribute__\(\(always_inline\)\)\n|(?:static )?__attribute__\(\(noinline\)\)\n|static inline )?"
                          r"([\w:<>, ]+?)\s+(\w+)\(([^;{]*?)\)\s*\n\{", msl, re.M):
         start = m.start()
-        depth, i = 0, m.end() - 1
-        while i < len(msl):
-            c = msl[i]
-            if c == "{":
+        depth, i = 0, len(msl)
+        for b in BRACE.finditer(msl, m.end() - 1):
+            if b.group() == "{":
                 depth += 1
-            elif c == "}":
+            else:
                 depth -= 1
                 if depth == 0:
+                    i = b.start()
                     break
-            i += 1
         out[m.group(2)] = (start, m.end() - 1, i + 1)
     return out
 
@@ -99,7 +99,7 @@ def int_helpers_noinline(msl, min_calls=2, min_chars=300):
             continue
         done.append((name, calls, be - bs))
     for name, calls, size in done:
-        s, bs, be = functions(out)[name]
+        s = f[name][0]
         out = out[:s] + "static __attribute__((noinline))\n" + out[s + len(ATTR) + 1:]
     return out, {"int_helpers_noinline": len(done), "helpers": [d[0] for d in done][:20],
                  "call_sites": sum(d[1] for d in done)}

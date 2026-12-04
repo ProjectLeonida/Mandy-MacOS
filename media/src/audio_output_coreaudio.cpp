@@ -1,4 +1,6 @@
 #include "audio_output.h"
+#include "frame_ring.h"
+#include "kernels.h"
 #include "media_common.h"
 
 #include <AudioToolbox/AudioToolbox.h>
@@ -68,10 +70,8 @@ public:
         if (io_frames_ == 0) io_frames_ = 512;
         const double scale = device_rate_ > 0 ? rate_ / device_rate_ : 1.0;
         target_ = static_cast<uint32_t>(io_frames_ * scale) + quantum_;
-        ring_.assign(static_cast<size_t>(std::max<uint32_t>(target_ * 4, 8192)) * channels_, 0.0f);
-        ring_frames_ = static_cast<uint32_t>(ring_.size() / channels_);
-        read_.store(0);
-        write_.store(0);
+        block_ = gta6rt::dsp::env_switch("GTA6RT_AUDIO_RING");
+        ring_.reset(std::max<uint32_t>(target_ * 4, 8192), channels_);
         if (!sem_) sem_ = dispatch_semaphore_create(0);
         stopping_.store(false);
         st = AudioOutputUnitStart(unit_);
@@ -81,6 +81,7 @@ public:
              "CoreAudio output: %u Hz %u ch (device %.0f Hz, io buffer %u, latency %u, safety %u frames; ring "
              "target %u frames)",
              rate_, channels_, device_rate_, io_frames_, latency_, safety_, target_);
+        if (block_) MLOG(INFO, "xaudio2", "CoreAudio output ring: block copies, wake on demand");
         return true;
     }
 
@@ -98,21 +99,21 @@ public:
 
     bool wait_ready() override {
         while (!stopping_.load(std::memory_order_acquire)) {
-            const uint64_t fill = write_.load(std::memory_order_acquire) - read_.load(std::memory_order_acquire);
-            if (fill < target_ && ring_frames_ - fill >= quantum_) return true;
+            if (due()) return true;
+            if (block_) {
+                ring_.arm();
+                if (due() || stopping_.load(std::memory_order_acquire)) {
+                    ring_.disarm();
+                    continue;
+                }
+            }
             dispatch_semaphore_wait(sem_, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC));
+            if (block_) ring_.disarm();
         }
         return false;
     }
 
-    void write(const float* src, uint32_t frames) override {
-        uint64_t w = write_.load(std::memory_order_relaxed);
-        for (uint32_t f = 0; f < frames; ++f, ++w) {
-            float* d = &ring_[static_cast<size_t>(w % ring_frames_) * channels_];
-            std::memcpy(d, src + static_cast<size_t>(f) * channels_, channels_ * sizeof(float));
-        }
-        write_.store(w, std::memory_order_release);
-    }
+    void write(const float* src, uint32_t frames) override { ring_.push(src, frames, block_); }
 
     uint32_t latency_frames() const override {
         const double scale = device_rate_ > 0 ? rate_ / device_rate_ : 1.0;
@@ -138,24 +139,21 @@ private:
                            AudioBufferList* io) {
         auto* self = static_cast<CoreAudioOutput*>(ref);
         float* out = static_cast<float*>(io->mBuffers[0].mData);
-        const uint32_t ch = self->channels_;
-        uint64_t r = self->read_.load(std::memory_order_relaxed);
-        const uint64_t avail = self->write_.load(std::memory_order_acquire) - r;
-        const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(avail, frames));
-        for (uint32_t f = 0; f < take; ++f, ++r)
-            std::memcpy(out + static_cast<size_t>(f) * ch, &self->ring_[static_cast<size_t>(r % self->ring_frames_) * ch],
-                        ch * sizeof(float));
-        if (take < frames) {
-            std::memset(out + static_cast<size_t>(take) * ch, 0, static_cast<size_t>(frames - take) * ch * sizeof(float));
-            if (self->rendered_.load(std::memory_order_relaxed) != 0) self->glitches_.fetch_add(1, std::memory_order_relaxed);
-        }
-        self->read_.store(r, std::memory_order_release);
+        const bool block = self->block_;
+        const uint32_t take = self->ring_.pop(out, frames, block);
+        if (take < frames && self->rendered_.load(std::memory_order_relaxed) != 0)
+            self->glitches_.fetch_add(1, std::memory_order_relaxed);
         const uint64_t now = media::now_ns();
         if (self->callbacks_.fetch_add(1, std::memory_order_relaxed) == 0) self->first_cb_ns_.store(now);
         self->last_cb_ns_.store(now, std::memory_order_relaxed);
         self->rendered_.fetch_add(take, std::memory_order_relaxed);
-        dispatch_semaphore_signal(self->sem_);
+        if (!block || self->ring_.take_waiter()) dispatch_semaphore_signal(self->sem_);
         return noErr;
+    }
+
+    bool due() const {
+        const uint64_t fill = ring_.fill(block_);
+        return fill < target_ && ring_.frames() - fill >= quantum_;
     }
 
     uint32_t device_u32(AudioObjectPropertySelector sel, AudioObjectPropertyScope scope) const {
@@ -177,9 +175,8 @@ private:
     uint32_t rate_ = 48000, channels_ = 2, quantum_ = 480;
     double device_rate_ = 0;
     uint32_t io_frames_ = 0, latency_ = 0, safety_ = 0, target_ = 0;
-    std::vector<float> ring_;
-    uint32_t ring_frames_ = 0;
-    std::atomic<uint64_t> read_{0}, write_{0};
+    FrameRing ring_;
+    bool block_ = false;
     std::atomic<uint32_t> glitches_{0};
     std::atomic<uint64_t> callbacks_{0}, rendered_{0}, first_cb_ns_{0}, last_cb_ns_{0};
     std::atomic<bool> stopping_{false};

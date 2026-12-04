@@ -196,7 +196,26 @@ Notes on the measurements:
 - **CoreAudio jitter:** the larger sd comes from 480-frame passes being drawn by 512-frame device callbacks.
 - **Polled consumption rate:** the Bink client's rate measured from polled SamplesPlayed (-109..-684 ppm) is limited by
   the 2 ms poll. The OnBufferEnd fit is the clock measurement.
-- No optimisation was done: nothing here has been exercised by the title.
+- The processing-pass row above is the per-frame mixer, which is what runs when no switch below is set. With
+  `GTA6RT_AUDIO_BLOCK`, `_SIMD`, `_SKIP` and `_REUSE` set to 1 the mixer plans each voice under the engine lock and
+  renders it in blocks (2026-12-03, 3 s runs of the same test: pass mean 8.5 µs arm64 silent, 4.6 µs arm64 CoreAudio,
+  3.9 µs x86_64 silent, 4.9 µs x86_64 CoreAudio). Nothing here has been exercised by the title.
+- Mixer switches (each is on only when set to `1`, read when an engine is created; `_SIMD`, `_SKIP`, `_SPLIT` and
+  `_FIXED_SRC` act only together with `_BLOCK=1`; `tests/audio_opt_test.cpp` compares each against the per-frame
+  path, `tests/audio_opt_bench.cpp` measures them). "Same bits" counts a NaN sample as equal to a NaN sample: in the
+  x86_64 build the block mixer can give such a sample another sign or payload. With no switch set the output is the
+  upstream output byte for byte, NaN samples included:
+
+  | variable | effect | default |
+  |---|---|---|
+  | `GTA6RT_AUDIO_BLOCK` | block mixer (plan, render, commit) instead of one frame at a time; same output bits | 0 |
+  | `GTA6RT_AUDIO_SIMD` | SSE2 / NEON conversion, interpolation and routing kernels in the block mixer; same bits | 0 |
+  | `GTA6RT_AUDIO_SKIP` | voices with nothing queued, integer-PCM voices at zero gain and submixes nothing was sent to are not rendered; same bits | 0 |
+  | `GTA6RT_AUDIO_REUSE` | a pass allocates nothing once its buffers have grown; same bits | 0 |
+  | `GTA6RT_AUDIO_SPLIT` | rendering runs outside the engine lock; same bits | 0 |
+  | `GTA6RT_AUDIO_FIXED_SRC` | fixed-point phase and per-ratio tables in the resampler; within 4e-6 of the block mixer without it in steady state, a restart after an underrun can move by one sample | 0 |
+  | `GTA6RT_AUDIO_QOS` | the engine thread asks for the user-interactive QoS class | 0 |
+  | `GTA6RT_AUDIO_RING` | CoreAudio output ring copies in blocks and the render callback wakes the engine thread only when it waits; same samples | 0 |
 
 ## 4. Against the real title (worker host, `build/media-host-x86_64/gta6rt`)
 

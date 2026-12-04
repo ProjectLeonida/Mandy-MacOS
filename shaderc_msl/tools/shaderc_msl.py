@@ -32,6 +32,7 @@ RECIPE = {
     "o0_fallback": True,
 }
 SPIRV_CROSS = os.environ.get("SHADERC_SPIRV_CROSS", "/opt/homebrew/bin/spirv-cross")
+WIDE_BIT_OPS = os.environ.get("SHADERC_WIDE_BIT_OPS") == "1"
 _TOOLS = {}
 
 
@@ -187,6 +188,10 @@ def prepare(words, stage, opts):
         passes.append({"pass": "desc_slots", "level": "msl", "version": desc_slots.VERSION})
     elif opts.get("table_kind", "hash") != "hash":
         raise ValueError("table_kind %r: hash or slots" % opts["table_kind"])
+    if opts.get("wide_bit_ops", WIDE_BIT_OPS):
+        import bit_ops
+        if bit_ops.uses(w):
+            passes.append({"pass": "wide_bit_ops", "level": "msl", "version": bit_ops.VERSION})
     return w, passes, extra
 
 
@@ -560,6 +565,11 @@ def msl_fixups(text, passes):
         text, c = desc_slots.rewrite(text)
         info["desc_slots_sites"] = c
         changed |= bool(c)
+    if "wide_bit_ops" in names:
+        import bit_ops
+        text, c = bit_ops.rewrite(text)
+        info["wide_bit_ops_sites"] = c
+        changed |= bool(c)
     return (text if changed else None), info
 
 
@@ -654,7 +664,8 @@ def compile_one(spv_path, stage, cas, translator, opts=None, tmp=None, keep_msl=
     w, task_w = apply_split(w, passes, opts)
     pre_s = time.monotonic() - t0
     blob = spv.to_bytes(w)
-    key = cache_key(raw, translator, passes, extra)
+    o0d = o0_direct_of(len(raw), opts)
+    key = cache_key(raw, translator, passes + [o0d] if o0d else passes, extra)
     d = os.path.join(cas, key[:2])
     os.makedirs(d, exist_ok=True)
     meta_path = os.path.join(d, key + ".json")
@@ -668,6 +679,27 @@ def compile_one(spv_path, stage, cas, translator, opts=None, tmp=None, keep_msl=
         r = json.load(open(meta_path))
         r["cached"] = True
         return r
+    if opts.get("key_lock") and not opts.get("force"):
+        import src_cache
+        lock = os.path.join(d, key + ".lock")
+        state = src_cache.hold(lock, lambda: os.path.exists(meta_path))
+        if state == "ready":
+            r = json.load(open(meta_path))
+            r["cached"] = True
+            r["key_wait"] = True
+            return r
+        if state == "owner":
+            try:
+                return _compile_body(spv_path, stage, cas, opts, tmp, keep_msl, raw, w, passes, extra, pre_s, blob,
+                                     o0d, key, d, meta_path, object_key, t_start)
+            finally:
+                src_cache.unlock(lock)
+    return _compile_body(spv_path, stage, cas, opts, tmp, keep_msl, raw, w, passes, extra, pre_s, blob, o0d, key, d,
+                         meta_path, object_key, t_start)
+
+
+def _compile_body(spv_path, stage, cas, opts, tmp, keep_msl, raw, w, passes, extra, pre_s, blob, o0d, key, d, meta_path,
+                  object_key, t_start):
     tmp = tmp or os.path.join(cas, "..", "tmp", str(os.getpid()))
     os.makedirs(tmp, exist_ok=True)
     base = os.path.join(tmp, key)
@@ -676,6 +708,8 @@ def compile_one(spv_path, stage, cas, translator, opts=None, tmp=None, keep_msl=
     if object_key:
         r["object_key"] = object_key
         r["split_chunks"] = int(opts["split_mesh"]["chunks"])
+    if o0d:
+        r["o0_direct"] = o0d
     open(base + ".spv", "wb").write(blob)
     rc, out, err, dt = run([SPIRV_CROSS, base + ".spv", *RECIPE["cross"], "--msl-version", str(RECIPE["msl_version"]), *extra,
                             "--output", base + ".metal"], RECIPE["cross_timeout"])
@@ -720,16 +754,86 @@ def compile_one(spv_path, stage, cas, translator, opts=None, tmp=None, keep_msl=
                 r["error"] = "output variant %s: %s" % (c, vr.get("error", ""))
                 return _finish(r, meta_path, base, t_start)
             airs.append(vr.pop("air"))
-    rc, out, err, dt = run([tool("metal"), "-std=" + RECIPE["std"], *RECIPE["metal"], base + ".metal", "-o", air],
-                           RECIPE["metal_timeout"])
-    r["metal_s"] = round(dt, 3)
-    r["metal_rss_mb"] = round(PEAK["last"] / 2**20, 1)
-    r["opt"] = "default"
-    if rc is None and RECIPE["o0_fallback"]:
+    import src_cache
+    sk = None
+    if len(airs) == 1 and src_cache.enabled(opts):
+        sk = src_cache.key([msl], ["-std=" + RECIPE["std"], *RECIPE["metal"]] + (["-O0"] if o0d else []),
+                           tool_versions())
+        r["src_key"] = sk
+        state, m = src_cache.acquire(src_cache.root_of(cas), sk)
+        if state == "hit":
+            return _src_hit(r, m, d, key, msl, keep_msl, meta_path, base, t_start)
+        r["src_state"] = state
+        if state != "owner":
+            sk = None
+    try:
+        return _metal_build(r, base, air, airs, d, key, msl, keep_msl, meta_path, t_start, o0d, cas, sk,
+                            opts.get("metal_timeout_s"))
+    finally:
+        if sk:
+            src_cache.release(src_cache.root_of(cas), sk)
+
+
+def o0_direct_of(spv_bytes, opts):
+    n = opts.get("o0_direct_spv_bytes")
+    if n is None and os.environ.get("SHADERC_O0_DIRECT_BYTES"):
+        n = int(os.environ["SHADERC_O0_DIRECT_BYTES"])
+    if not n or spv_bytes < int(n):
+        return None
+    return {"pass": "o0_direct", "spv_bytes_min": int(n)}
+
+
+def _src_hit(r, m, d, key, msl, keep_msl, meta_path, base, t_start):
+    import src_cache
+    r["src_hit"] = True
+    r["opt"] = m.get("opt", "default")
+    r["src_first_key"] = m.get("first_key")
+    if m["status"] == "ok":
+        lib = os.path.join(d, key + ".metallib")
+        src_cache.place(m["metallib"], lib)
+        r["metallib_bytes"] = os.path.getsize(lib)
+        r["status"] = "ok"
+        return _finish(r, meta_path, base, t_start)
+    r["status"] = m["status"]
+    r["error"] = m.get("error", "")
+    if r["status"] == "metal_fail" and not keep_msl:
+        with gzip.open(os.path.join(d, key + ".metal.gz"), "wb", compresslevel=1) as g:
+            g.write(msl)
+    return _finish(r, meta_path, base, t_start)
+
+
+def _src_publish(cas, sk, r, key, lib=None):
+    if not sk:
+        return
+    import src_cache
+    info = {"status": r["status"], "opt": r.get("opt"), "first_key": key,
+            "metal_s": round((r.get("metal_s") or 0) + (r.get("metal_o0_s") or 0), 3)}
+    if r.get("error"):
+        info["error"] = r["error"]
+    src_cache.publish(src_cache.root_of(cas), sk, info, lib)
+
+
+def _metal_build(r, base, air, airs, d, key, msl, keep_msl, meta_path, t_start, o0d=None, cas=None, sk=None, tmo=None):
+    if o0d:
         rc, out, err, dt = run([tool("metal"), "-std=" + RECIPE["std"], *RECIPE["metal"], "-O0", base + ".metal", "-o", air],
                                RECIPE["metal_timeout"])
+        r["metal_s"] = 0.0
+        r["metal_rss_mb"] = round(PEAK["last"] / 2**20, 1)
         r["metal_o0_s"] = round(dt, 3)
         r["opt"] = "O0"
+    else:
+        if tmo:
+            r["metal_timeout_s"] = int(tmo)
+        rc, out, err, dt = run([tool("metal"), "-std=" + RECIPE["std"], *RECIPE["metal"], base + ".metal", "-o", air],
+                               tmo or RECIPE["metal_timeout"])
+        r["metal_s"] = round(dt, 3)
+        r["metal_rss_mb"] = round(PEAK["last"] / 2**20, 1)
+        r["opt"] = "default"
+        if rc is None and RECIPE["o0_fallback"]:
+            rc, out, err, dt = run([tool("metal"), "-std=" + RECIPE["std"], *RECIPE["metal"], "-O0", base + ".metal", "-o", air],
+                                   RECIPE["metal_timeout"])
+            r["metal_o0_s"] = round(dt, 3)
+            r["opt"] = "O0"
     if rc is not None and rc < 0:
         r["status"] = "killed"
         r["error"] = f"metal killed by signal {-rc}"
@@ -741,6 +845,8 @@ def compile_one(spv_path, stage, cas, translator, opts=None, tmp=None, keep_msl=
         if not keep_msl:
             with gzip.open(os.path.join(d, key + ".metal.gz"), "wb", compresslevel=1) as g:
                 g.write(msl)
+        if rc is not None:
+            _src_publish(cas, sk, r, key)
         return _finish(r, meta_path, base, t_start)
     lib = os.path.join(d, key + ".metallib")
     part = "%s.%d.%d.part" % (lib, os.getpid(), threading.get_ident())
@@ -749,10 +855,13 @@ def compile_one(spv_path, stage, cas, translator, opts=None, tmp=None, keep_msl=
     if rc != 0:
         r["status"] = "metallib_fail"
         r["error"] = err.decode("utf-8", "replace").strip()[:800]
+        if rc is not None and rc > 0:
+            _src_publish(cas, sk, r, key)
         return _finish(r, meta_path, base, t_start)
     os.replace(part, lib)
     r["metallib_bytes"] = os.path.getsize(lib)
     r["status"] = "ok"
+    _src_publish(cas, sk, r, key, lib)
     return _finish(r, meta_path, base, t_start)
 
 
@@ -844,10 +953,13 @@ def main():
     ap.add_argument("--table-kind", default=os.environ.get("SHADERC_TABLE_KIND", "hash"), choices=["hash", "slots"],
                     help="descriptor table the lookups read (default SHADERC_TABLE_KIND, else hash): slots = the "
                          "desc_slots pass, for GTA6RT_METAL_TABLE_KIND=slots")
+    ap.add_argument("--wide-bit-ops", action="store_true", default=WIDE_BIT_OPS,
+                    help="popcount and clz through helpers that work on 16-bit halves (tools/bit_ops.py; default "
+                         "SHADERC_WIDE_BIT_OPS=1)")
     a = ap.parse_args()
     opts = {"vs_route": a.vs_route, "force": a.force, "dual_source": a.dual_source,
             "merge_typed_reads": a.merge_typed_reads, "loop_cap": a.loop_cap, "hash_kind": a.hash_kind,
-            "desc_stamp": a.desc_stamp, "table_kind": a.table_kind}
+            "desc_stamp": a.desc_stamp, "table_kind": a.table_kind, "wide_bit_ops": a.wide_bit_ops}
     if a.output_variants:
         import out_types
         opts["output_variants"] = [c for c in a.output_variants.split(",") if c]

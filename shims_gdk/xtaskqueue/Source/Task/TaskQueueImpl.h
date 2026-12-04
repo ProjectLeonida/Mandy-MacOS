@@ -434,6 +434,8 @@ private:
     std::atomic<uint64_t> m_timerDue = { UINT64_MAX };
     std::atomic<uint64_t> m_nextId = { 0 };
     std::atomic<bool> m_suspended = { false };
+    bool m_elideSignals = false;
+    bool m_batchSerialized = false;
 
 #ifdef GDK_TQ_HANDLE_WAITS
     std::map<uint64_t, referenced_ptr<WaitRegistration>> m_waits;
@@ -443,6 +445,8 @@ private:
     std::atomic<size_t> m_readyEntries{0};
     uint32_t m_activeWaits = 0;
     uint64_t m_nextWaitToken = 0;
+    std::atomic<uint32_t> m_waiters{0};
+    std::atomic<size_t> m_waitCount{0};
 #else
     bool m_signaled = false;
     DefaultUnnamedConditionVariableAny m_event;
@@ -471,6 +475,11 @@ private:
     bool Wait(
         _In_ ITaskQueuePortContext* portContext,
         _In_ uint32_t timeout);
+
+    bool PollReady(
+        _In_ ITaskQueuePortContext* portContext);
+
+    bool TryJoinSerializedDrain();
 
     static void EraseQueue(
         _In_opt_ LocklessQueue<QueueEntry>* queue);

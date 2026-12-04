@@ -1,6 +1,8 @@
 #include "msl_rewrite.h"
 
 #include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -48,23 +50,48 @@ bool parse_param(const std::string& p, Param& out) {
     return !out.name.empty();
 }
 
+namespace {
+
+bool is_space(char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }
+
+bool is_type(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == ':' || c == '<' || c == '>';
+}
+
+bool fixes_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_MSL_FIXES");
+        return v && *v == '1';
+    }();
+    return on;
+}
+
+}
+
 bool struct_members(const std::string& src, const std::string& name, std::vector<Member>& out, std::string& err,
                     bool allow_arrays) {
-    const std::regex head("(^|\\n)struct " + name + "\\s*\\n\\{\\n");
-    std::smatch m;
-    if (!std::regex_search(src, m, head)) {
+    const std::string key = "struct " + name;
+    std::size_t begin = std::string::npos;
+    for (std::size_t at = src.find(key); at != std::string::npos; at = src.find(key, at + 1)) {
+        if (at != 0 && src[at - 1] != '\n') continue;
+        std::size_t k = at + key.size();
+        while (k < src.size() && is_space(src[k])) ++k;
+        if (k == at + key.size() || src[k - 1] != '\n' || src.compare(k, 2, "{\n") != 0) continue;
+        begin = k + 2;
+        break;
+    }
+    if (begin == std::string::npos) {
         err = "struct " + name + " not found";
         return false;
     }
-    const std::size_t begin = std::size_t(m.position(0) + m.length(0));
-    const std::size_t end = src.find("\n};", begin);
+    const std::size_t end = src.find("\n};", fixes_on() ? begin - 1 : begin);
     if (end == std::string::npos) {
         err = "struct " + name + " not closed";
         return false;
     }
-    std::istringstream body(src.substr(begin, end - begin));
+    std::istringstream body(end < begin ? std::string() : src.substr(begin, end - begin));
     std::string line;
-    const std::regex row("^\\s*([A-Za-z_][\\w:<>, ]*?)\\s+(\\w+)\\s*(\\[\\[([^\\]]*)\\]\\])?\\s*(\\[[^\\]]*\\])?\\s*;\\s*$");
+    static const std::regex row("^\\s*([A-Za-z_][\\w:<>, ]*?)\\s+(\\w+)\\s*(\\[\\[([^\\]]*)\\]\\])?\\s*(\\[[^\\]]*\\])?\\s*;\\s*$");
     while (std::getline(body, line)) {
         if (trim(line).empty() || trim(line).rfind("//", 0) == 0) continue;
         std::smatch r;
@@ -81,14 +108,32 @@ bool struct_members(const std::string& src, const std::string& name, std::vector
     return true;
 }
 
+namespace {
+
+bool matrix_dims(const std::string& t, int& cols, int& rows) {
+    const std::size_t n = t.size();
+    if (n < 4 || t[n - 2] != 'x') return false;
+    const std::string base = t.substr(0, n - 3);
+    if (base != "float" && base != "half") return false;
+    cols = t[n - 3] - '0';
+    rows = t[n - 1] - '0';
+    return cols >= 2 && cols <= 4 && rows >= 2 && rows <= 4;
+}
+
+}  // namespace
+
 int vector_size(const std::string& type) {
     if (type.empty()) return 0;
+    int cols = 0, rows = 0;
+    if (fixes_on() && matrix_dims(type, cols, rows)) return cols * rows;
     const char last = type.back();
     if (last >= '2' && last <= '4') return last - '0';
     return 1;
 }
 
 std::string base_type(const std::string& type) {
+    int cols = 0, rows = 0;
+    if (fixes_on() && matrix_dims(type, cols, rows)) return type.substr(0, type.size() - 3);
     std::string t = type;
     while (!t.empty() && t.back() >= '2' && t.back() <= '4') t.pop_back();
     return t;
@@ -96,20 +141,29 @@ std::string base_type(const std::string& type) {
 
 bool find_entry(const std::string& msl, const std::string& qualifier, const std::string& entry, Entry& out,
                 std::string& err) {
-    std::string q;
-    for (char c : qualifier) {
-        if (c == '[' || c == ']') q += '\\';
-        q += c;
+    const std::size_t n = msl.size();
+    std::size_t at = qualifier.empty() ? std::string::npos : msl.find(qualifier);
+    for (; at != std::string::npos; at = msl.find(qualifier, at + 1)) {
+        std::size_t a = at + qualifier.size(), b = a;
+        while (b < n && is_space(msl[b])) ++b;
+        std::size_t c = b;
+        while (c < n && is_type(msl[c])) ++c;
+        std::size_t d = c;
+        while (d < n && is_space(msl[d])) ++d;
+        if (b == a || c == b || d == c || msl.compare(d, entry.size(), entry) != 0) continue;
+        std::size_t open = d + entry.size();
+        while (open < n && is_space(msl[open])) ++open;
+        if (open >= n || msl[open] != '(') continue;
+        const std::size_t nl = msl.rfind('\n', at);
+        out.out_type = msl.substr(b, c - b);
+        out.sig_begin = nl == std::string::npos || nl > at ? 0 : nl + 1;
+        out.open = open;
+        break;
     }
-    const std::regex sig("(^|\\n)([^\\n]*?)" + q + "\\s+([\\w:<>]+)\\s+" + entry + "\\s*\\(");
-    std::smatch m;
-    if (!std::regex_search(msl, m, sig)) {
+    if (at == std::string::npos) {
         err = qualifier + " entry '" + entry + "' not found";
         return false;
     }
-    out.out_type = m[3].str();
-    out.sig_begin = std::size_t(m.position(2));
-    out.open = std::size_t(m.position(0) + m.length(0)) - 1;
     int depth = 0;
     std::size_t close = out.open;
     for (; close < msl.size(); ++close) {
@@ -132,21 +186,44 @@ bool find_entry(const std::string& msl, const std::string& qualifier, const std:
     return true;
 }
 
+namespace {
+
+bool search_from(const std::string& s, const char* key, const std::regex& re, std::smatch& m) {
+    for (std::size_t at = s.find(key); at != std::string::npos; at = s.find(key, at + 1))
+        if (std::regex_search(s.begin() + std::ptrdiff_t(at), s.end(), m, re, std::regex_constants::match_continuous)) return true;
+    return false;
+}
+
+bool to_u32(const std::string& s, std::uint32_t& out) {
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s.c_str(), &end, 10);
+    if (end == s.c_str() || errno == ERANGE) return false;
+    out = std::uint32_t(v);
+    return true;
+}
+
+}
+
 std::optional<std::array<std::uint32_t, 3>> workgroup_size(const std::string& msl) {
-    const std::regex re("gl_WorkGroupSize\\s*(\\[\\[maybe_unused\\]\\])?\\s*=\\s*uint3\\(\\s*(\\d+)u?\\s*,\\s*(\\d+)u?\\s*,\\s*(\\d+)u?\\s*\\)");
+    static const std::regex re("gl_WorkGroupSize\\s*(\\[\\[maybe_unused\\]\\])?\\s*=\\s*uint3\\(\\s*(\\d+)u?\\s*,\\s*(\\d+)u?\\s*,\\s*(\\d+)u?\\s*\\)");
     std::smatch m;
-    if (!std::regex_search(msl, m, re)) return std::nullopt;
-    return std::array<std::uint32_t, 3>{std::uint32_t(std::stoul(m[2].str())), std::uint32_t(std::stoul(m[3].str())),
-                                        std::uint32_t(std::stoul(m[4].str()))};
+    if (!search_from(msl, "gl_WorkGroupSize", re, m)) return std::nullopt;
+    std::array<std::uint32_t, 3> wg{};
+    for (int i = 0; i < 3; ++i)
+        if (!to_u32(m[2 + i].str(), wg[i])) return std::nullopt;
+    return wg;
 }
 
 namespace {
 
-std::uint32_t member_scalars(const Member& m) {
-    if (m.attr == "primitive_culled") return 0;
-    std::uint32_t n = std::uint32_t(vector_size(m.type));
-    if (!m.array.empty()) n *= std::uint32_t(std::stoul(m.array.substr(1, m.array.size() - 2)));
-    return n;
+bool member_scalars(const Member& m, std::uint32_t& n) {
+    n = 0;
+    if (m.attr == "primitive_culled") return true;
+    std::uint32_t k = 1;
+    if (!m.array.empty() && !to_u32(m.array.substr(1, m.array.size() - 2), k)) return false;
+    n = std::uint32_t(vector_size(m.type)) * k;
+    return true;
 }
 
 bool is_user_clip(const Member& m) { return m.attr.rfind("user(clip", 0) == 0; }
@@ -163,26 +240,38 @@ std::uint32_t mesh_unique_scalars(const std::string& msl, const std::string& ver
             ++clips;
             continue;
         }
-        n += member_scalars(m);
+        std::uint32_t k = 0;
+        if (!member_scalars(m, k)) return 0;
+        n += k;
     }
     return n + (clips ? 1 : 0);
 }
 
 gpu::MeshEstimate estimate_mesh(const std::string& msl, const std::string& entry) {
     gpu::MeshEstimate e;
-    const std::regex decl("mesh<\\s*(\\w+)\\s*,\\s*(\\w+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*topology::(\\w+)\\s*>");
+    static const std::regex decl("mesh<\\s*(\\w+)\\s*,\\s*(\\w+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*topology::(\\w+)\\s*>");
     std::smatch m;
-    if (!std::regex_search(msl, m, decl)) {
+    if (!search_from(msl, "mesh<", decl, m)) {
         e.error = "no mesh<V, P, nv, np, topology> declaration";
         return e;
     }
-    e.max_vertices = std::uint32_t(std::stoul(m[3].str()));
-    e.max_primitives = std::uint32_t(std::stoul(m[4].str()));
+    if (!to_u32(m[3].str(), e.max_vertices) || !to_u32(m[4].str(), e.max_primitives)) {
+        e.error = "mesh<V, P, nv, np, topology>: counts out of range";
+        return e;
+    }
     std::vector<Member> vm, pm;
     if (!struct_members(msl, m[1].str(), vm, e.error, true)) return e;
     if (!struct_members(msl, m[2].str(), pm, e.error, true)) return e;
-    for (const Member& x : vm) e.vertex_scalars += member_scalars(x);
-    for (const Member& x : pm) e.primitive_scalars += member_scalars(x);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const Member& x : pass ? pm : vm) {
+            std::uint32_t k = 0;
+            if (!member_scalars(x, k)) {
+                e.error = "array bound of '" + x.name + "' is not a number";
+                return e;
+            }
+            (pass ? e.primitive_scalars : e.vertex_scalars) += k;
+        }
+    }
     e.mesh_bytes = std::uint64_t(e.max_vertices) * 16ull * ((e.vertex_scalars + 3) / 4);
     e.parsed = true;
     (void)entry;
@@ -260,11 +349,12 @@ D24Wrapper d24_fragment_wrapper(const std::string& msl, const std::string& entry
         return w;
     }
     std::set<std::uint32_t> used;
-    const std::regex buf("buffer\\((\\d+)\\)");
+    static const std::regex buf("buffer\\((\\d+)\\)");
     std::string fc;
     for (const Param& p : e.params) {
         std::smatch b;
-        if (std::regex_search(p.attr, b, buf)) used.insert(std::uint32_t(std::stoul(b[1].str())));
+        std::uint32_t n = 0;
+        if (std::regex_search(p.attr, b, buf) && to_u32(b[1].str(), n)) used.insert(n);
         if (p.attr == "position") fc = p.name;
     }
     std::uint32_t k = 0;
@@ -294,6 +384,14 @@ D24Wrapper d24_fragment_wrapper(const std::string& msl, const std::string& entry
         args += p.name;
         if (!sig.empty()) sig += ", ";
         sig += p.decl + (p.attr.empty() ? "" : " [[" + p.attr + "]]");
+    }
+    for (const Param& p : e.params) {
+        if (!fixes_on() || !fc.empty() || p.attr != "stage_in" || p.decl.size() <= p.name.size()) continue;
+        std::vector<Member> in;
+        std::string in_err;
+        if (!struct_members(msl, trim(p.decl.substr(0, p.decl.size() - p.name.size())), in, in_err, true)) continue;
+        for (const Member& m : in)
+            if (m.attr == "position") fc = p.name + "." + m.name;
     }
     if (fc.empty()) {
         fc = "gta6rt_fc";

@@ -102,19 +102,24 @@ def receiver_start(s, dot):
     i = dot - 1
     if s[i] != "]":
         raise ValueError("marked write on a receiver that is not a descriptor subscript")
-    depth = 0
-    while i >= 0:
-        if s[i] == "]":
-            depth += 1
-        elif s[i] == "[":
-            depth -= 1
-            if depth == 0:
-                break
-        i -= 1
-    j = i - 1
-    while j >= 0 and (s[j].isalnum() or s[j] == "_"):
-        j -= 1
-    return j + 1
+    while True:
+        depth = 0
+        while i >= 0 and s[i] in "[]":
+            while i >= 0:
+                if s[i] == "]":
+                    depth += 1
+                elif s[i] == "[":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i -= 1
+            i -= 1
+        j = i
+        while j >= 0 and (s[j].isalnum() or s[j] == "_"):
+            j -= 1
+        if j < 1 or s[j] != "." or not (s[j - 1] == "]" or s[j - 1].isalnum() or s[j - 1] == "_"):
+            return j + 1
+        i = j - 1
 
 
 def atomic64_texture(msl):

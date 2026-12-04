@@ -9,8 +9,7 @@ chain_segments_all  mspeed_passes.chain_segments over every switch on the PC, no
 """
 import re
 
-from mspeed import functions, match_brace, program_function
-from mspeed_passes import device_writes
+from mspeed_passes import PASS_FIXES, device_writes, functions, match_brace, program_function
 
 
 def chain_segments_all(msl):
@@ -26,20 +25,23 @@ def chain_segments_all(msl):
     flags = set(re.findall(r"default:\n\s*\{\n\s*(_\d+) = true;", body))
     flags |= set(re.findall(r"\n\s*(_\d+) = \1 && \(!\(_\d+\[_\d+\] == 0u\)\);", body))
     flags |= set(re.findall(r"\b(_\d+) = true;\n\s*(?:_\d+ = [^;]+;\n\s*)*break;\n\s*\}\n\s*default:", body))
-    tg = set(re.findall(r"threadgroup [\w<>, :]+&\s*(\w+)", msl[lp:rp]))
+    tg = set(re.findall(r"threadgroup [\w<>, :]+%s\s*(\w+)" % ("[&*]" if PASS_FIXES else "&"), msl[lp:rp]))
     tg |= set(re.findall(r"\n\s*threadgroup [\w<>, :]+ (\w+)(?:\[\d+\])?;", body))
     banned = [re.compile(r"(?<![\w.])" + re.escape(n) + r"\b") for n in tg]
     budget = "_sstruct_chain"
     edits = []
+    seen = set()
     stats = {"switches": 0, "cases": 0, "chained": 0, "memory": 0, "flags": 0, "other_end": 0, "already": 0}
+    case = re.compile(r"\n(\s*)case (\d+)u:\n\s*\{")
     for sw in re.finditer(r"\n(\s*)switch \(" + pc + r"\)\n", body):
         stats["switches"] += 1
         sw_open = body.index("{", sw.end())
         sw_close = match_brace(body, sw_open)
-        for cm in re.finditer(r"\n(\s*)case (\d+)u:\n\s*\{", body[:sw_close]):
-            if cm.start() < sw_open:
-                continue
+        for cm in case.finditer(body, sw_open, sw_close):
             ob = body.index("{", cm.end() - 1)
+            if PASS_FIXES and ob in seen:
+                continue
+            seen.add(ob)
             cb = match_brace(body, ob)
             stats["cases"] += 1
             text = body[ob:cb]
@@ -65,5 +67,7 @@ def chain_segments_all(msl):
     for at, ins in sorted(edits, reverse=True):
         body = body[:at] + ins + body[at:]
     first = body.index("{") + 1
-    body = body[:first] + "\n    uint %s = 0u;" % budget + body[first:]
+    decl = "\n    uint %s = 0u;" % budget
+    if not body.startswith(decl, first):
+        body = body[:first] + decl + body[first:]
     return msl[:bs] + body + msl[be:], stats

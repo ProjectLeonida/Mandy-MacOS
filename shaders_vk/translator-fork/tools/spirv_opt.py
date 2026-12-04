@@ -39,7 +39,12 @@ As a CLI:
 Usage: `python -I tools/spirv_opt.py --help` lists the options.
 """
 import argparse
+import os
 import sys
+from collections import Counter
+from itertools import chain
+
+OPT_FOLDS = os.environ.get("RDNA_OPT_FOLDS") == "1"
 
 _PURE_OPS = frozenset((
     "OpAccessChain",
@@ -72,6 +77,23 @@ _COMMUTATIVE_OPS = frozenset((
     "OpIAdd", "OpIMul", "OpBitwiseOr", "OpBitwiseAnd", "OpBitwiseXor",
     "OpIEqual", "OpINotEqual", "OpLogicalAnd", "OpLogicalOr",
     "OpLogicalEqual", "OpLogicalNotEqual",
+))
+
+_BRANCH_OPS = frozenset(("OpBranch", "OpBranchConditional", "OpSwitch"))
+
+_FOLD_INT_OPS = frozenset((
+    "OpNot", "OpUConvert", "OpBitFieldUExtract",
+    "OpIAdd", "OpISub", "OpIMul", "OpUDiv", "OpUMod",
+    "OpBitwiseAnd", "OpBitwiseOr", "OpBitwiseXor",
+    "OpShiftLeftLogical", "OpShiftRightLogical", "OpShiftRightArithmetic",
+    "OpIEqual", "OpINotEqual",
+    "OpULessThan", "OpULessThanEqual", "OpUGreaterThan", "OpUGreaterThanEqual",
+    "OpSLessThan", "OpSLessThanEqual", "OpSGreaterThan", "OpSGreaterThanEqual",
+))
+
+_SIMPLIFY_OPS = _FOLD_INT_OPS | frozenset((
+    "OpCopyObject", "OpBitcast", "OpCompositeConstruct", "OpCompositeExtract", "OpSelect",
+    "OpLogicalNot", "OpLogicalAnd", "OpLogicalOr",
 ))
 
 _PURE_GLSL_EXT = frozenset((
@@ -143,6 +165,8 @@ def _build_cfg_and_dom(insts: list[list]):
         seen_s: set[int] = set()
         for idx in b_insts:
             _, op, args, _ = insts[idx]
+            if op not in _BRANCH_OPS:
+                continue
             targets = ()
             if op == "OpBranch" and args:
                 targets = (args[0],)
@@ -380,6 +404,83 @@ def _fold_int_op(op: str, res_ty: str, args: list[str],
     return None
 
 
+def _narrow_carries(insts: list[list], decorated_ids: set[str]) -> bool:
+    cands: set[str] = set()
+    for res, op, args, _ in insts:
+        if (op == "OpIAddCarry" or op == "OpISubBorrow") and res is not None and res.startswith("%") \
+                and res not in decorated_ids and len(args) == 3:
+            cands.add(res)
+    if not cands:
+        return False
+    uses: dict[str, list[int]] = {}
+    for idx, (_res, op, args, _) in enumerate(insts):
+        if op is None or not args or cands.isdisjoint(args):
+            continue
+        for tok in args:
+            if tok in cands:
+                uses.setdefault(tok, []).append(idx)
+    changed = False
+    for entry in insts:
+        res, op, args, _ = entry
+        if op not in ("OpIAddCarry", "OpISubBorrow") or res in decorated_ids or len(args) != 3:
+            continue
+        us = uses.get(res)
+        if not us or not all(insts[u][1] == "OpCompositeExtract" and insts[u][2][1:] == [res, "0"] for u in us):
+            continue
+        ty = insts[us[0]][2][0]
+        if any(insts[u][2][0] != ty for u in us):
+            continue
+        entry[1] = "OpIAdd" if op == "OpIAddCarry" else "OpISub"
+        entry[2] = [ty, args[1], args[2]]
+        for u in us:
+            insts[u][1] = "OpCopyObject"
+            insts[u][2] = [ty, res]
+        changed = True
+    return changed
+
+
+def _fold_const_branches(insts: list[list], const_true: set[str], const_false: set[str]) -> bool:
+    if not const_true and not const_false:
+        return False
+    label = None
+    label_at = None
+    changed = False
+    for idx, entry in enumerate(insts):
+        _res, op, args, _ = entry
+        if op == "OpLabel":
+            label = _res
+            continue
+        if op != "OpBranchConditional" or len(args) < 3 or idx == 0:
+            continue
+        cond = args[0]
+        if cond in const_true:
+            taken, other = args[1], args[2]
+        elif cond in const_false:
+            taken, other = args[2], args[1]
+        else:
+            continue
+        sm = insts[idx - 1]
+        if sm[1] != "OpSelectionMerge" or not sm[2] or sm[2][0] != other:
+            continue
+        if label_at is None:
+            label_at = {r: i for i, (r, o, _a, _r) in enumerate(insts) if o == "OpLabel"}
+        if other not in label_at:
+            continue
+        header = label
+        j = label_at[other] + 1
+        phi_from_header = False
+        while j < len(insts) and insts[j][1] in ("OpPhi", None):
+            if insts[j][1] == "OpPhi" and header in insts[j][2][2::2]:
+                phi_from_header = True
+            j += 1
+        if phi_from_header:
+            continue
+        sm[1], sm[2] = "OpNop", []
+        entry[1], entry[2] = "OpBranch", [taken]
+        changed = True
+    return changed
+
+
 def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: set[str],
                        const_false: set[str], const_null_elem_zero: dict[str, str],
                        const_type: dict[str, str], const_int_val: dict[str, tuple[str, int, int, int]],
@@ -403,6 +504,9 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
 
     for _pass in range(max_passes):
         changed = False
+        if OPT_FOLDS and _narrow_carries(insts, decorated_ids) | _fold_const_branches(insts, const_true, const_false):
+            changed = True
+            insts = [e for e in insts if e[1] != "OpNop"]
 
         # 1. Discover Function-scope variables, pointer-to-slot mappings, escapes, dynamic indices,
         #    result types, and which variables / static slots are ever stored to.
@@ -442,24 +546,26 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                     ptr_root[res] = base
 
         slot_depths: dict[str, set[int]] = {}
+        ptr_ids = ptr_root.keys()
         for res, op, args, _ in insts:
             if op is None:
                 continue
             if op == "OpLoad":
                 if len(args) >= 2 and args[1] in ptr_root and ptr_root[args[1]] in func_vars:
                     root = ptr_root[args[1]]
-                    if any("Volatile" in m for m in args[2:]):
+                    if len(args) > 2 and any("Volatile" in m for m in args[2:]):
                         escaped.add(root)
                     sl = ptr_slot.get(args[1])
                     if sl is not None:
                         slot_depths.setdefault(root, set()).add(len(sl))
-                for tok in args[2:]:
-                    if tok in ptr_root and ptr_root[tok] in func_vars:
-                        escaped.add(ptr_root[tok])
+                if len(args) > 2:
+                    for tok in args[2:]:
+                        if tok in ptr_root and ptr_root[tok] in func_vars:
+                            escaped.add(ptr_root[tok])
             elif op == "OpStore":
                 if len(args) >= 2 and args[0] in ptr_root and ptr_root[args[0]] in func_vars:
                     root = ptr_root[args[0]]
-                    if any("Volatile" in m for m in args[2:]):
+                    if len(args) > 2 and any("Volatile" in m for m in args[2:]):
                         escaped.add(root)
                     sl = ptr_slot.get(args[0])
                     if sl is not None:
@@ -471,7 +577,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                 for tok in args[2:]:
                     if tok in ptr_root and ptr_root[tok] in func_vars:
                         escaped.add(ptr_root[tok])
-            elif op != "OpVariable":
+            elif op != "OpVariable" and not ptr_ids.isdisjoint(args):
                 for tok in args:
                     if tok in ptr_root and ptr_root[tok] in func_vars:
                         escaped.add(ptr_root[tok])
@@ -520,12 +626,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
 
         # 2. Build CFG + dominator tree and run dominator-tree preorder optimization pass.
         blocks, _succs, all_preds, rpo, idom, dom_children = _build_cfg_and_dom(insts)
-        def_block: dict[str, int] = {}
-        for blk_i, b_insts in enumerate(blocks):
-            for inst_i in b_insts:
-                def_id = insts[inst_i][0]
-                if def_id is not None:
-                    def_block[def_id] = blk_i
+        def_block: dict[str, int] | None = None
 
         def strictly_dominates(a: int, b: int) -> bool:
             if a == b or b not in idom:
@@ -539,6 +640,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
             return True
 
         alias: dict[str, str] = {}
+        alias_ids = alias.keys()
 
         def resolve(tok: str) -> str:
             cur = tok
@@ -561,7 +663,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
 
         def process_block(b: int, slot_val: dict[tuple, str], entry_null_zero: dict[str, str],
                           reachable: bool):
-            nonlocal changed
+            nonlocal changed, def_block
             last_store: dict[tuple, int] = {}
             undo_ac: list[tuple] = []
             undo_val: list[tuple] = []
@@ -577,7 +679,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                 if op is None or op == "OpLabel":
                     continue
 
-                if alias and args:
+                if alias and args and not alias_ids.isdisjoint(args):
                     new_args = [resolve(t) if t.startswith("%") else t for t in args]
                     if new_args != args:
                         entry[2] = new_args
@@ -590,6 +692,13 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                     non_self = {v for v in vals if v != res}
                     if len(non_self) == 1:
                         cand = next(iter(non_self))
+                        if def_block is None:
+                            def_block = {}
+                            for blk_i, b_insts in enumerate(blocks):
+                                for inst_i in b_insts:
+                                    def_id = insts[inst_i][0]
+                                    if def_id is not None:
+                                        def_block[def_id] = blk_i
                         cand_blk = def_block.get(cand)
                         if cand_blk is None or strictly_dominates(cand_blk, b):
                             alias[res] = cand
@@ -599,7 +708,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                             continue
 
                 # Algebraic / copy / constant-fold / round-trip bitcast simplifications
-                if res is not None and res not in decorated_ids:
+                if res is not None and op in _SIMPLIFY_OPS and res not in decorated_ids:
                     if op == "OpCopyObject" and len(args) == 2:
                         alias[res] = args[1]
                         dead_idx.add(idx)
@@ -756,7 +865,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                     folded = _fold_int_op(
                         op, args[0], args, const_int_val, int_const_by_val,
                         int_type_info, const_true_id, const_false_id,
-                    )
+                    ) if op in _FOLD_INT_OPS else None
                     if folded is not None:
                         alias[res] = folded
                         dead_idx.add(idx)
@@ -800,7 +909,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                 # OpLoad forwarding & CSE (Function-scope slots + immutable Input/PushConstant globals)
                 if op == "OpLoad" and res is not None and len(args) >= 2:
                     ptr = args[1]
-                    volatile = any("Volatile" in m for m in args[2:])
+                    volatile = len(args) > 2 and any("Volatile" in m for m in args[2:])
                     root = ptr_root.get(ptr)
                     if not volatile and root in trackable:
                         slot = ptr_slot.get(ptr)
@@ -839,7 +948,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                 # Function-scope OpStore tracking & redundant/overwritten store elimination
                 if op == "OpStore" and len(args) >= 2:
                     ptr, val = args[0], args[1]
-                    volatile = any("Volatile" in m for m in args[2:])
+                    volatile = len(args) > 2 and any("Volatile" in m for m in args[2:])
                     root = ptr_root.get(ptr)
                     if not volatile and root in trackable:
                         slot = ptr_slot.get(ptr)
@@ -889,9 +998,14 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
                     _, b, sv, nz = frame
                     undos = process_block(b, sv, nz, reachable=True)
                     dfs.append(("exit", undos))
+                    own = True
                     for ch in reversed(dom_children[b]):
                         if all_preds[ch] == {b}:
-                            dfs.append(("enter", ch, dict(sv), dict(nz)))
+                            if own:
+                                own = False
+                                dfs.append(("enter", ch, sv, nz))
+                            else:
+                                dfs.append(("enter", ch, dict(sv), dict(nz)))
                         else:
                             dfs.append(("enter", ch, dict(readonly_slot_val), dict(readonly_null_zero)))
                 else:
@@ -939,7 +1053,7 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
         if alias:
             for entry in insts:
                 _, op, args, _ = entry
-                if op is None or not args:
+                if op is None or not args or alias_ids.isdisjoint(args):
                     continue
                 new_args = [resolve(t) if t.startswith("%") else t for t in args]
                 if new_args != args:
@@ -950,31 +1064,26 @@ def _optimize_function(body_lines: list[str], const_ids: set[str], const_true: s
         #    if a slot (var, ...) has zero remaining OpLoads anywhere in the function, every OpStore to it is dead.
         if static_trackable:
             loaded_slots: set[tuple] = set()
-            for _res, op, args, _ in insts:
-                if op == "OpLoad" and len(args) >= 2:
-                    slot = ptr_slot.get(args[1])
-                    if slot is not None and slot[0] in static_trackable:
-                        loaded_slots.add(slot)
-            dead_stores: set[int] = set()
+            stores: list[tuple] = []
             for idx, (_res, op, args, _) in enumerate(insts):
-                if op == "OpStore" and len(args) >= 2:
-                    if any("Volatile" in m for m in args[2:]):
+                if op == "OpLoad":
+                    if len(args) >= 2:
+                        slot = ptr_slot.get(args[1])
+                        if slot is not None and slot[0] in static_trackable:
+                            loaded_slots.add(slot)
+                elif op == "OpStore" and len(args) >= 2:
+                    if len(args) > 2 and any("Volatile" in m for m in args[2:]):
                         continue
                     slot = ptr_slot.get(args[0])
-                    if slot is not None and slot[0] in static_trackable and slot not in loaded_slots:
-                        dead_stores.add(idx)
+                    if slot is not None and slot[0] in static_trackable:
+                        stores.append((idx, slot))
+            dead_stores: set[int] = {idx for idx, slot in stores if slot not in loaded_slots}
             if dead_stores:
                 insts = [e for i, e in enumerate(insts) if i not in dead_stores]
                 changed = True
 
         # 4. Backward pure Dead-Code Elimination (DCE) + dead Function-scope OpVariable removal.
-        use_count: dict[str, int] = {}
-        for _res, op, args, _ in insts:
-            if op is None or not args:
-                continue
-            for tok in args:
-                if tok.startswith("%"):
-                    use_count[tok] = use_count.get(tok, 0) + 1
+        use_count: dict[str, int] = Counter(chain.from_iterable([e[2] for e in insts if e[2]]))
 
         def is_pure_dce_candidate(res: str, op: str, args: list[str]) -> bool:
             if op in _PURE_OPS or op == "OpPhi":
@@ -1113,6 +1222,8 @@ def optimize(spvasm: str, max_passes: int = 4) -> str:
             elif op == "OpVariable" and res and len(args) >= 2 and args[1] in ("PushConstant", "Input"):
                 readonly_global_vars.add(res)
         else:
+            if "OpFunctionEnd" not in raw:
+                continue
             parsed = _parse_line(raw)
             if parsed is not None and parsed[1] == "OpFunctionEnd":
                 func_ranges.append((fn_start, i + 1))

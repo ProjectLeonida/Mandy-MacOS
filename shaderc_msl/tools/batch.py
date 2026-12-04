@@ -19,6 +19,8 @@ import argparse, collections, concurrent.futures as cf, json, os, re, resource, 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import shaderc_msl as S  # noqa: E402
+import batch_index as BI  # noqa: E402
+import batch_sched as BS  # noqa: E402
 
 S52_MEAN_S = {"vs": 0.069, "ps": 0.84, "cs": 6.5, "ms": 0.82}
 STALL_S = 1200
@@ -131,9 +133,14 @@ def shader_opts(index, k, mo, dxbc_dir, vs_route="lane"):
 _W = {}
 
 
-def init_worker(spirv_dir, cas, translator, tmp_root):
+def init_worker(spirv_dir, cas, translator, tmp_root, tools=None, nice=0, background=False):
     _W.update(spirv_dir=spirv_dir, cas=cas, translator=translator, tmp=os.path.join(tmp_root, str(os.getpid())))
     os.makedirs(_W["tmp"], exist_ok=True)
+    if tools:
+        S._TOOLS.update(tools)
+    if nice or background:
+        import batch_sched
+        batch_sched.set_priority(nice, background)
 
 
 def work(item):
@@ -162,7 +169,7 @@ def bucket(r):
     return r["status"] + ": " + e.strip()[:140]
 
 
-def main():
+def make_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--spirv-dir", required=True)
     ap.add_argument("--build", required=True)
@@ -185,7 +192,31 @@ def main():
                     "class: at most one such shader is in flight (the other slots take normal shaders)")
     ap.add_argument("--fast-resume", action="store_true", help="skip shaders already in this run's results by name "
                     "(default: recompute each key and let the content-addressed cache skip unchanged ones)")
-    a = ap.parse_args()
+    ap.add_argument("--auto-jobs", action="store_true", help="worker count from performance/efficiency core counts "
+                    "and free memory (replaces --jobs and its cap of 3)")
+    ap.add_argument("--max-auto-jobs", type=int, default=0)
+    ap.add_argument("--order", default="default", choices=["default", "size", "lpt"],
+                    help="size: largest SPIR-V first; lpt: longest predicted tool time first (stage rate x size, "
+                    "rates learned from this run's earlier rows)")
+    ap.add_argument("--mem-reserve-gb", type=float, default=0.0, help="do not launch a shader while free memory "
+                    "minus its predicted peak RSS is under this (0: off)")
+    ap.add_argument("--nice", type=int, default=0, help="raise the workers' nice value (inherited by the tools)")
+    ap.add_argument("--background", action="store_true", help="workers and tools at Darwin background priority")
+    ap.add_argument("--src-dedupe", action="store_true", default=os.environ.get("SHADERC_SRC_DEDUPE") == "1",
+                    help="compile identical final Metal source once (<build>/cas/src), later shaders link its metallib")
+    ap.add_argument("--o0-direct-mb", default=os.environ.get("SHADERC_O0_DIRECT_MB", ""),
+                    help="SPIR-V size (MB) from which metal runs at -O0 without the default-optimisation attempt; "
+                    "auto: the smallest size above which every earlier row of this run timed out (at least 3)")
+    ap.add_argument("--index", action="store_true", default=os.environ.get("SHADERC_BATCH_INDEX") == "1",
+                    help="skip shaders whose SPIR-V file, options, tools and recipe code match <run>/index.tsv")
+    ap.add_argument("--progress-s", type=float, default=0.0, help="print progress and ETA every S seconds")
+    add_round2_args(ap)
+    return ap
+
+
+def main():
+    a = make_parser().parse_args()
+    apply_fast(a)
     jobs = max(1, min(a.jobs, 3))
     index = load_index(a.spirv_dir, a.extra_dirs)
     pairs_p = os.path.join(a.build, "pipelines", "pairs.json")
@@ -226,25 +257,98 @@ def main():
     dxbc_dir = os.path.join(os.path.dirname(os.path.abspath(a.spirv_dir)), "dxbc")
     if a.redo:
         seq = [k for k in seq if any(x in k for x in a.redo.split(","))]
+    tr = S.translator_id(a.spirv_dir)
+    S.tool_versions()
+    model = BS.Model()
+    model_p = os.path.join(a.build, MODEL_FILE)
+    loaded = a.model and model.load(model_p)
+    for r in done.values() if not loaded else ():
+        if r.get("stem") in index:
+            model.add_row(index[r["stem"]]["stage"], r)
+    cas_report = None
+    if a.verify_cas:
+        import cas_check
+        cas_report = cas_check.verify(os.path.join(a.build, "cas"), full=a.verify_cas == "full")
+        bad = set(cas_report["bad_keys"])
+        if bad:
+            done = {k: r for k, r in done.items() if r.get("key") not in bad}
+        print("cas check: " + json.dumps(dict(cas_report, bad_keys=len(bad))), flush=True)
+    o0b = o0_direct_bytes(a.o0_direct_mb, done.values())
+    extra_o = extra_opts(a, o0b)
+    idx, fps, skipped = None, {}, 0
+    if a.index:
+        idx = BI.Index(os.path.join(run_dir, "index.tsv"),
+                       BI.env_hash(tr, S.tool_versions(), S.RECIPE, os.path.dirname(os.path.abspath(__file__))))
+    stream_redo = 0
     for k in seq:
         if (a.fast_resume and k in done and done[k].get("status") not in ("driver_error", "killed")
                 and not (a.redo and any(x in k for x in a.redo.split(",")))):
-            continue
+            so = done[k].get("stream_opts")
+            if so is None:
+                continue
+            o = shader_opts(index, k, mo, dxbc_dir, a.vs_route)
+            o.update(extra_o)
+            if so == BI.opts_hash(o):
+                continue
+            stream_redo += 1
         st = index[k]["stage"]
-        todo.append((k, st, shader_opts(index, k, mo, dxbc_dir, a.vs_route)))
-    tr = S.translator_id(a.spirv_dir)
-    S.tool_versions()
+        o = shader_opts(index, k, mo, dxbc_dir, a.vs_route)
+        o.update(extra_o)
+        if idx is not None:
+            try:
+                fp = BI.fingerprint(os.path.join(a.spirv_dir, k + ".spv"), o)
+            except OSError:
+                fp = None
+            hit = idx.get(k, fp) if fp else None
+            dk = done.get(k) or {}
+            if hit and dk.get("key") == hit[0] and dk.get("status") == hit[1] and not a.redo:
+                skipped += 1
+                continue
+            if fp:
+                fps[k] = fp
+        todo.append((k, st, o))
     cas = os.path.join(a.build, "cas")
+    sizes = {}
+    for item in todo:
+        sizes[item[0]] = os.path.getsize(os.path.join(a.spirv_dir, item[0] + ".spv"))
+    size_of = lambda it: sizes[it[0]]
+    if a.order != "default":
+        todo = BS.order_items(todo, size_of, a.order, model)
+    if a.scaled_timeout:
+        for item in todo:
+            tmo = model.timeout_for(item[1], sizes[item[0]])
+            if tmo:
+                item[2]["metal_timeout_s"] = tmo
+    if a.auto_jobs:
+        perf, eff = BS.cores()
+        typical = sorted(sizes.values())[len(sizes) // 2] if sizes else 0
+        jobs = BS.auto_jobs(perf, eff, BS.free_mem(), model.rss_of(typical), int(a.mem_reserve_gb * 2**30) or 4 << 30,
+                            a.background)
+        if a.max_auto_jobs:
+            jobs = min(jobs, a.max_auto_jobs)
+    guard = BS.MemGuard(int(a.mem_reserve_gb * 2**30), model) if a.mem_reserve_gb else None
+    prog = BS.Progress(todo, size_of, model, a.progress_s) if a.progress_s else None
+    opts_on = {k: v for k, v in (("auto_jobs", a.auto_jobs), ("order", a.order != "default" and a.order),
+                                 ("mem_reserve_gb", a.mem_reserve_gb), ("nice", a.nice), ("background", a.background),
+                                 ("src_dedupe", a.src_dedupe), ("o0_direct_spv_bytes", o0b), ("index", a.index),
+                                 ("index_skipped", skipped if a.index else None), ("model", a.model),
+                                 ("scaled_timeout", a.scaled_timeout), ("verify_cas", a.verify_cas),
+                                 ("key_lock", a.key_lock), ("fast", a.fast), ("stream_redo", stream_redo)) if v}
+    if opts_on:
+        print("batch options: " + json.dumps(opts_on), flush=True)
     print(f"batch: {len(seq)} selected ({firsts}), {len(done)} already in this run, {len(todo)} to do, jobs {jobs}", flush=True)
     t0 = time.monotonic()
     n = new = cached = 0
+    src_hits = 0
     stop = False
+    tools = dict(S._TOOLS)
     with open(res_p, "a") as fo, cf.ProcessPoolExecutor(jobs, initializer=init_worker,
-                                                        initargs=(a.spirv_dir, cas, tr, os.path.join(a.build, "tmp"))) as ex:
+                                                        initargs=(a.spirv_dir, cas, tr, os.path.join(a.build, "tmp"),
+                                                                  tools, a.nice, a.background)) as ex:
         huge_b = int(a.huge_mb * 2**20)
         normal, huge = [], []
         for item in todo:
-            (huge if os.path.getsize(os.path.join(a.spirv_dir, item[0] + ".spv")) >= huge_b else normal).append(item)
+            (huge if sizes[item[0]] >= huge_b else normal).append(item)
         normal.reverse()
         huge.reverse()
         pending = {}
@@ -262,18 +366,28 @@ def main():
             while not stop and len(pending) < cap:
                 running_huge = any(h for h in pending.values())
                 if huge and not running_huge:
-                    item, is_huge = huge.pop(), True
+                    src, is_huge = huge, True
                 elif normal:
-                    item, is_huge = normal.pop(), False
+                    src, is_huge = normal, False
                 else:
                     return
-                pending[ex.submit(work, item)] = is_huge
+                if guard is not None and not guard.admit(sizes[src[-1][0]], bool(pending)):
+                    return
+                item = src.pop()
+                fut = ex.submit(work, item)
+                pending[fut] = is_huge
+                if guard is not None:
+                    guard.started(fut, sizes[item[0]])
 
         top_up()
         while pending:
-            fin, _ = cf.wait(set(pending), return_when=cf.FIRST_COMPLETED)
+            fin, _ = cf.wait(set(pending), timeout=a.progress_s or None, return_when=cf.FIRST_COMPLETED)
+            if prog is not None:
+                prog.tick()
             for f in fin:
                 del pending[f]
+                if guard is not None:
+                    guard.finished(f)
                 r = f.result()
                 r["batch_ts"] = round(time.time(), 1)
                 fo.write(json.dumps(r) + "\n")
@@ -282,6 +396,13 @@ def main():
                 n += 1
                 cached += 1 if r.get("cached") else 0
                 new += 0 if r.get("cached") else 1
+                src_hits += 1 if r.get("src_hit") else 0
+                if idx is not None and r["stem"] in fps:
+                    idx.put(r["stem"], fps[r["stem"]], r.get("key"), r["status"])
+                if prog is not None:
+                    prog.finish(r["stem"], r)
+                elif a.model and r["stem"] in index:
+                    model.add_row(index[r["stem"]]["stage"], r)
                 if n % 200 == 0 or r["status"] not in ("ok",) and not r.get("cached"):
                     el = time.monotonic() - t0
                     print(f"{n}/{len(todo)} {el:.0f}s new {new} ({3600 * new / max(el, 1e-9):.0f}/h) {r['status']} {r['stem'][:60]} "
@@ -289,8 +410,77 @@ def main():
             if a.max_seconds and time.monotonic() - t0 > a.max_seconds:
                 stop = True
             top_up()
+    if idx is not None:
+        idx.close()
     wall = time.monotonic() - t0
-    summarize(a, index, done, run_dir, wall, new, cached, jobs)
+    if a.model:
+        model.save(model_p)
+    if cas_report is not None:
+        opts_on["cas_check"] = dict(cas_report, bad_keys=len(cas_report["bad_keys"]))
+    if opts_on:
+        opts_on.update(src_hits=src_hits, jobs=jobs)
+        if guard is not None:
+            opts_on["mem_guard_holds"] = guard.held
+        if prog is not None:
+            prog.tick(force=True)
+    summarize(a, index, done, run_dir, wall, new, cached, jobs, opts_on or None)
+
+
+MODEL_FILE = "sched_model.json"
+FAST_ENV = "LEONIDA_FAST_SETUP"
+
+
+def add_round2_args(ap):
+    env = os.environ.get
+    ap.add_argument("--fast", action="store_true", default=env(FAST_ENV) == "1",
+                    help="setup bundle: auto jobs, lpt order, memory guard, source dedupe, index, key lock, saved "
+                    "model, cas check, progress (default " + FAST_ENV + "=1)")
+    ap.add_argument("--model", action="store_true", default=env("SHADERC_SCHED_MODEL") == "1",
+                    help="start the scheduler and memory guard from <build>/" + MODEL_FILE + " and update it")
+    ap.add_argument("--scaled-timeout", action="store_true", default=env("SHADERC_SCALED_TIMEOUT") == "1",
+                    help="metal timeout per shader from the model's prediction (can change which shaders fall back "
+                    "to -O0)")
+    ap.add_argument("--verify-cas", nargs="?", const="incremental", default=env("SHADERC_VERIFY_CAS") or None,
+                    choices=["incremental", "full"], help="repair half-written cas entries before starting")
+    ap.add_argument("--key-lock", action="store_true", default=env("SHADERC_KEY_LOCK") == "1",
+                    help="a shader whose key another worker is compiling waits for it instead of compiling it too")
+
+
+def apply_fast(a):
+    if not a.fast:
+        return
+    a.auto_jobs = True
+    if not a.max_auto_jobs and os.environ.get("LEONIDA_MAX_JOBS"):
+        a.max_auto_jobs = int(os.environ["LEONIDA_MAX_JOBS"])
+    if a.order == "default":
+        a.order = "lpt"
+    if not a.mem_reserve_gb:
+        a.mem_reserve_gb = 3.0
+    a.src_dedupe = a.index = a.model = a.key_lock = True
+    a.verify_cas = a.verify_cas or "incremental"
+    if not a.progress_s:
+        a.progress_s = 60.0
+
+
+def extra_opts(a, o0b=None):
+    o = {}
+    if a.src_dedupe:
+        o["src_dedupe"] = True
+    if o0b:
+        o["o0_direct_spv_bytes"] = o0b
+    if getattr(a, "key_lock", False):
+        o["key_lock"] = True
+    if S.WIDE_BIT_OPS:
+        o["wide_bit_ops"] = True
+    return o
+
+
+def o0_direct_bytes(arg, rows):
+    if not arg:
+        return None
+    if arg == "auto":
+        return BS.o0_threshold(rows, S.RECIPE["metal_timeout"])
+    return int(float(arg) * 2**20)
 
 
 def discrete_of(plan):
@@ -312,7 +502,7 @@ def step_s(r):
     return round(sum(r.get(k) or 0 for k in ("pre_s", "cross_s", "metal_s", "metal_o0_s", "metallib_s")), 3)
 
 
-def summarize(a, index, done, run_dir, wall, new, cached, jobs):
+def summarize(a, index, done, run_dir, wall, new, cached, jobs, batch_opts=None):
     rows = [r for r in done.values() if r["stem"] in index]
     gk = lambda k: (index[k].get("corpus", "main"), index[k]["stage"])
     by = collections.defaultdict(collections.Counter)
@@ -379,6 +569,9 @@ def summarize(a, index, done, run_dir, wall, new, cached, jobs):
                                     "stage's measured seconds per byte; / 4 jobs, ideal scaling"},
            "self_rusage_maxrss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1),
            "cas_bytes": cas_bytes(os.path.join(a.build, "cas"))}
+    if batch_opts:
+        import src_cache
+        res["batch_options"] = dict(batch_opts, src_cache=src_cache.stats(src_cache.root_of(os.path.join(a.build, "cas"))))
     json.dump(res, open(os.path.join(run_dir, "summary.json"), "w"), indent=1)
     mesh_step = {}
     mf = os.path.join(a.build, "mesh", "mesh_fit.jsonl")

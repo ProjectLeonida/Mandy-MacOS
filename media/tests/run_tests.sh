@@ -10,12 +10,13 @@ fails=0
 run() {
   name=$1; shift
   printf '=== %s\n' "$name"
-  perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 120 "$@"
+  perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or die "exec: $!"' 120 "$@"
   rc=$?
   printf '=== %s rc=%d\n' "$name" "$rc"
   [ $rc -eq 0 ] || fails=$((fails + 1))
 }
 run xaudio2_test "$bin/media_xaudio2_test"
+[ -x "$bin/media_audio_opt_test" ] && run audio_opt_test "$bin/media_audio_opt_test"
 run mf_test "$bin/media_mf_test"
 run timing_silent "$bin/media_xaudio2_timing_test" silent "$secs"
 run timing_coreaudio "$bin/media_xaudio2_timing_test" coreaudio "$secs"

@@ -4,7 +4,12 @@ namespace gta6rt::metal {
 
 void MetalCommandList::reset() {
     commands_.clear();
-    state_ = std::make_shared<DrawState>();
+    if (submit_opt(SubmitOpt::pool)) {
+        state_.reset();
+        state_ = std::allocate_shared<DrawState>(StateAlloc<DrawState>(&pool_));
+    } else {
+        state_ = std::make_shared<DrawState>();
+    }
     state_shared_ = false;
     closed_ = false;
     in_pass_ = false;
@@ -18,6 +23,10 @@ Status MetalCommandList::close() {
         return Status::invalid_argument;
     }
     closed_ = true;
+    if (pool_.recycled) {
+        opt_stats().states_recycled.fetch_add(pool_.recycled, std::memory_order_relaxed);
+        pool_.recycled = 0;
+    }
     return error_.empty() ? Status::ok : Status::invalid_argument;
 }
 
@@ -31,7 +40,10 @@ void MetalCommandList::push(Cmd&& cmd) {
 
 DrawState& MetalCommandList::edit_state() {
     if (state_shared_) {
-        state_ = std::make_shared<DrawState>(*state_);
+        if (submit_opt(SubmitOpt::pool))
+            state_ = std::allocate_shared<DrawState>(StateAlloc<DrawState>(&pool_), *state_);
+        else
+            state_ = std::make_shared<DrawState>(*state_);
         state_shared_ = false;
     }
     return *state_;

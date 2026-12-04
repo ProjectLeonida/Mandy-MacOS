@@ -79,6 +79,20 @@ for _opname, (_opc, _hrt, _hres, _ospecs) in INSTRUCTIONS.items():
             _min_args = len(_ospecs) - (1 if _has_var else 0)
             _PURE_ID_INSNS[_opname] = (_opc, _hrt, _hres, _min_args, _has_var)
 
+_LEAD_ID_INSNS: dict[str, tuple[int, bool, bool, int, bool]] = {}
+for _opname, (_opc, _hrt, _hres, _ospecs) in INSTRUCTIONS.items():
+    if _opname in _PURE_ID_INSNS or _opname in ("OpSwitch", "OpExtInst", "OpExtInstWithForwardRefsKHR", "OpTypeInt",
+                                                "OpTypeFloat", "OpExtInstImport"):
+        continue
+    _lead = 0
+    while _lead < len(_ospecs) and _ospecs[_lead][0] in _ID_KINDS and _ospecs[_lead][1] == "":
+        _lead += 1
+    _rest = _ospecs[_lead:]
+    if _rest and all(_q in ("?", "*") for _, _q in _rest):
+        _LEAD_ID_INSNS[_opname] = (_opc, _hrt, _hres, _lead,
+                                   len(_rest) == 1 and tuple(_rest[0]) == ("LiteralInteger", "*"))
+_SMALL_INT = {str(_i): _i for _i in range(1024)}
+
 
 class SpirvAsmError(ValueError):
     """Raised when SPIR-V assembly text cannot be encoded."""
@@ -395,7 +409,8 @@ def assemble(text: str, target_env: str = "vulkan1.2") -> bytes:
     # A successful line-by-line parse consists of complete instructions. Try this first
     # for generated shaders, where the more expensive token grouping is rarely needed.
     track_switch_types = "OpSwitch" in text
-    lines = ((lineno, _tokenize_line(raw, lineno)) for lineno, raw in _instruction_lines(text))
+    lines = ((lineno, raw.split() if '"' not in raw and ";" not in raw else _tokenize_line(raw, lineno))
+             for lineno, raw in _instruction_lines(text))
     try:
         return _assemble(lines, version, track_switch_types)
     except SpirvAsmError:
@@ -578,24 +593,68 @@ def _assemble(instructions, version: int, track_switch_types: bool) -> bytes:
                 raise SpirvAsmError(f"line {lineno}: {opname} operand count mismatch (got {n_rem})")
             out = []
             if has_rt:
-                rt_id = get_id(toks[arg_idx], lineno)
+                rt_id = sym_to_id.get(toks[arg_idx])
+                if rt_id is None:
+                    rt_id = get_id(toks[arg_idx], lineno)
                 out.append(rt_id)
                 arg_idx += 1
             else:
                 rt_id = None
             if has_res:
-                rid = get_id(res_tok, lineno)
+                rid = sym_to_id.get(res_tok)
+                if rid is None:
+                    rid = get_id(res_tok, lineno)
                 out.append(rid)
                 if track_switch_types and rt_id is not None:
                     id_to_type[rid] = rt_id
-            for k in range(arg_idx, len(toks)):
-                out.append(get_id(toks[k], lineno))
+            try:
+                out.extend([sym_to_id[t] for t in toks[arg_idx:]])
+            except KeyError:
+                for k in range(arg_idx, len(toks)):
+                    out.append(get_id(toks[k], lineno))
             word_count = 1 + len(out)
             if word_count > 0xFFFF:
                 raise SpirvAsmError(f"line {lineno}: {opname} word count {word_count} exceeds 65535")
             words.append((word_count << 16) | opcode)
             words.extend(out)
             continue
+
+        fast = _LEAD_ID_INSNS.get(opname)
+        if fast is not None and fast[2] == (res_tok is not None):
+            opcode, has_rt, has_res, n_lead, lit = fast
+            n_rem = len(toks) - arg_idx - (1 if has_rt else 0)
+            if n_rem == n_lead or (lit and n_rem > n_lead):
+                out = []
+                if has_rt:
+                    rt_id = sym_to_id.get(toks[arg_idx])
+                    if rt_id is None:
+                        rt_id = get_id(toks[arg_idx], lineno)
+                    out.append(rt_id)
+                    arg_idx += 1
+                else:
+                    rt_id = None
+                if has_res:
+                    rid = sym_to_id.get(res_tok)
+                    if rid is None:
+                        rid = get_id(res_tok, lineno)
+                    out.append(rid)
+                    if track_switch_types and rt_id is not None:
+                        id_to_type[rid] = rt_id
+                end = arg_idx + n_lead
+                try:
+                    out.extend([sym_to_id[t] for t in toks[arg_idx:end]])
+                except KeyError:
+                    for k in range(arg_idx, end):
+                        out.append(get_id(toks[k], lineno))
+                for t in toks[end:]:
+                    v = _SMALL_INT.get(t)
+                    out.append(_u32_literal(t, lineno) if v is None else v)
+                word_count = 1 + len(out)
+                if word_count > 0xFFFF:
+                    raise SpirvAsmError(f"line {lineno}: {opname} word count {word_count} exceeds 65535")
+                words.append((word_count << 16) | opcode)
+                words.extend(out)
+                continue
 
         spec = INSTRUCTIONS.get(opname)
         if spec is None:

@@ -8,6 +8,7 @@
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
+#include <os/lock.h>
 #include <strings.h>
 #include <sys/mount.h>
 #include <sys/mman.h>
@@ -20,6 +21,7 @@ using namespace gta6rt_os;
 
 namespace {
 struct IoPort;
+struct ReadCache;
 }
 
 struct gta6rt_file {
@@ -34,6 +36,13 @@ struct gta6rt_file {
     gta6rt_waitable* evt = nullptr;
     IoPort* port = nullptr;
     ULONG_PTR key = 0;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    uint64_t size = 0;
+    bool regular = false;
+    std::atomic<uint8_t> cache_state{0};
+    os_unfair_lock cache_lock = OS_UNFAIR_LOCK_INIT;
+    ReadCache* cache = nullptr;
 };
 
 namespace {
@@ -90,9 +99,7 @@ ULONG port_take(IoPort* p, DWORD ms, Packet* out, ULONG max) {
         if (deadline == UINT64_MAX) {
             pthread_cond_wait(&p->cv, &p->m);
         } else {
-            uint64_t d = deadline - now;
-            struct timespec ts = {(time_t)(d / 1000000000ull), (long)(d % 1000000000ull)};
-            pthread_cond_timedwait_relative_np(&p->cv, &p->m, &ts);
+            cond_wait_ns(&p->cv, &p->m, deadline - now);
         }
     }
     ULONG n = 0;
@@ -114,10 +121,207 @@ IoPort* port_ref(HANDLE h) {
     return (IoPort*)o;
 }
 
+struct ReadCache {
+    uint64_t epoch = 0;
+    uint64_t start = 0;
+    uint64_t next = 0;
+    uint64_t advised = 0;
+    uint32_t len = 0;
+    uint32_t cap = 0;
+    uint32_t window = 0;
+    char* buf = nullptr;
+};
+
+struct FileCache {
+    bool on;
+    bool advise;
+    uint32_t small;
+    uint32_t window;
+    uint64_t budget;
+};
+
+constexpr uint32_t kWindowMin = 8u << 10;
+constexpr uint8_t kCacheOn = 1, kCacheDead = 2;
+
+const FileCache& file_cache() {
+    static const FileCache c = [] {
+        FileCache v = {};
+        v.on = env_flag("GTA6RT_OS_FILE_CACHE");
+        v.advise = env_flag("GTA6RT_OS_FILE_RDADVISE");
+        uint64_t kb = env_num("GTA6RT_OS_FILE_CACHE_KB", 1024);
+        if (kb < 64) kb = 64;
+        if (kb > 16384) kb = 16384;
+        v.window = (uint32_t)(kb << 10);
+        uint64_t small = env_num("GTA6RT_OS_FILE_CACHE_READ_KB", 32);
+        if (small < 1) small = 1;
+        if (small > kb / 2) small = kb / 2;
+        v.small = (uint32_t)(small << 10);
+        uint64_t mb = env_num("GTA6RT_OS_FILE_CACHE_MB", 64);
+        if (mb < 1) mb = 1;
+        v.budget = mb << 20;
+        return v;
+    }();
+    return c;
+}
+
+std::atomic<uint64_t> g_write_epoch{1};
+std::atomic<uint64_t> g_cache_bytes{0};
+os_unfair_lock g_written_lock = OS_UNFAIR_LOCK_INIT;
+std::vector<std::pair<dev_t, ino_t>>* g_written;
+
+bool was_written(dev_t dev, ino_t ino) {
+    bool hit = false;
+    os_unfair_lock_lock(&g_written_lock);
+    if (g_written) hit = std::binary_search(g_written->begin(), g_written->end(), std::make_pair(dev, ino));
+    os_unfair_lock_unlock(&g_written_lock);
+    return hit;
+}
+
+void mark_written(dev_t dev, ino_t ino) {
+    const auto key = std::make_pair(dev, ino);
+    os_unfair_lock_lock(&g_written_lock);
+    if (!g_written) g_written = new std::vector<std::pair<dev_t, ino_t>>();
+    auto at = std::lower_bound(g_written->begin(), g_written->end(), key);
+    if (at == g_written->end() || *at != key) g_written->insert(at, key);
+    os_unfair_lock_unlock(&g_written_lock);
+    g_write_epoch.fetch_add(1);
+}
+
+void mark_written_path(const std::string& path) {
+    if (!file_cache().on) return;
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0) mark_written(st.st_dev, st.st_ino);
+}
+
+void cache_free(gta6rt_file* f) {
+    ReadCache* c = f->cache;
+    if (!c) return;
+    g_cache_bytes.fetch_sub(c->cap);
+    free(c->buf);
+    delete c;
+    f->cache = nullptr;
+}
+
+ReadCache* cache_get(gta6rt_file* f) {
+    ReadCache* c = f->cache;
+    const uint64_t epoch = g_write_epoch.load();
+    if (c && c->epoch == epoch) return c;
+    if (was_written(f->dev, f->ino)) {
+        cache_free(f);
+        f->cache_state.store(kCacheDead);
+        return nullptr;
+    }
+    if (!c) c = f->cache = new ReadCache();
+    c->epoch = epoch;
+    return c;
+}
+
+bool cache_reserve(ReadCache* c, uint64_t span) {
+    if (span <= c->cap) return true;
+    const uint64_t grow = span - c->cap;
+    if (g_cache_bytes.fetch_add(grow) + grow > file_cache().budget) {
+        g_cache_bytes.fetch_sub(grow);
+        return false;
+    }
+    char* nb = (char*)malloc((size_t)span);
+    if (!nb) {
+        g_cache_bytes.fetch_sub(grow);
+        return false;
+    }
+    free(c->buf);
+    c->buf = nb;
+    c->cap = (uint32_t)span;
+    c->len = 0;
+    return true;
+}
+
+bool cache_read(gta6rt_file* f, void* buf, size_t n, uint64_t off, size_t* done, bool fill) {
+    const FileCache& cfg = file_cache();
+    if (n == 0 || n > cfg.small) return false;
+    ReadCache* c = cache_get(f);
+    if (!c) return false;
+    if (off >= f->size) {
+        *done = 0;
+        return true;
+    }
+    const size_t want = (size_t)std::min<uint64_t>(n, f->size - off);
+    if (off >= c->start && off + want <= c->start + c->len) {
+        memcpy(buf, c->buf + (off - c->start), want);
+        c->next = off + want;
+        *done = want;
+        return true;
+    }
+    if (!fill) return false;
+    if (off != c->next) {
+        c->next = off + want;
+        return false;
+    }
+    const bool ran_off = c->len != 0 && off >= c->start && off <= c->start + c->len;
+    uint64_t window = ran_off ? (uint64_t)c->window * 2 : kWindowMin;
+    if (window < 4 * (uint64_t)want) window = 4 * (uint64_t)want;
+    if (window > cfg.window) window = cfg.window;
+    uint64_t span = std::min<uint64_t>(window, f->size - off);
+    if (!cache_reserve(c, span)) {
+        c->next = off + want;
+        return false;
+    }
+    size_t got = 0;
+    while (got < span) {
+        ssize_t k = pread(f->fd, c->buf + got, (size_t)span - got, (off_t)(off + got));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        got += (size_t)k;
+    }
+    c->start = off;
+    c->len = (uint32_t)got;
+    c->window = (uint32_t)window;
+    c->next = off + want;
+    if (want > got) {
+        c->len = 0;
+        return false;
+    }
+    if (cfg.advise && off + got < f->size && off + got != c->advised) {
+        struct radvisory ra = {(off_t)(off + got), (int)std::min<uint64_t>(window, f->size - off - got)};
+        fcntl(f->fd, F_RDADVISE, &ra);
+        c->advised = off + got;
+    }
+    memcpy(buf, c->buf, want);
+    *done = want;
+    return true;
+}
+
+bool cache_read_locked(gta6rt_file* f, void* buf, size_t n, uint64_t off, size_t* done, bool fill) {
+    if (f->cache_state.load(std::memory_order_relaxed) != kCacheOn) return false;
+    os_unfair_lock_lock(&f->cache_lock);
+    const bool hit = cache_read(f, buf, n, off, done, fill);
+    os_unfair_lock_unlock(&f->cache_lock);
+    return hit;
+}
+
+bool cache_size(gta6rt_file* f, uint64_t* out) {
+    if (f->cache_state.load(std::memory_order_relaxed) != kCacheOn) return false;
+    os_unfair_lock_lock(&f->cache_lock);
+    const bool ok = cache_get(f) != nullptr;
+    os_unfair_lock_unlock(&f->cache_lock);
+    if (ok) *out = f->size;
+    return ok;
+}
+
+void cache_attach(gta6rt_file* f, bool writes, bool unbuffered) {
+    if (!file_cache().on || !f->regular) return;
+    if (writes) {
+        mark_written(f->dev, f->ino);
+        return;
+    }
+    if (unbuffered || was_written(f->dev, f->ino)) return;
+    f->cache_state.store(kCacheOn);
+}
+
 // ---- file objects ----
 
 void file_unref(gta6rt_file* f) {
     if (f->refs.fetch_sub(1) != 1) return;
+    cache_free(f);
     if (f->fd >= 0 && !f->std_handle) close(f->fd);
     if (f->delete_on_close && !f->path.empty()) {
         if (f->is_dir) rmdir(f->path.c_str());
@@ -141,6 +345,10 @@ gta6rt_file* new_file(int fd) {
     if (fd >= 0 && fstat(fd, &st) == 0) {
         f->seekable = S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) || S_ISDIR(st.st_mode);
         f->is_dir = S_ISDIR(st.st_mode);
+        f->regular = S_ISREG(st.st_mode);
+        f->dev = st.st_dev;
+        f->ino = st.st_ino;
+        f->size = (uint64_t)st.st_size;
     }
     return f;
 }
@@ -231,11 +439,27 @@ void complete(IoReq* r, DWORD status, size_t bytes) {
     delete r;
 }
 
+bool cache_complete(IoReq* r, bool fill) {
+    gta6rt_file* f = r->f;
+    if (r->write || f->cache_state.load(std::memory_order_relaxed) != kCacheOn) return false;
+    if (fill) {
+        if (!os_unfair_lock_trylock(&f->cache_lock)) return false;
+    } else {
+        os_unfair_lock_lock(&f->cache_lock);
+    }
+    size_t got = 0;
+    const bool hit = cache_read(f, r->buf, r->n, r->off, &got, fill);
+    os_unfair_lock_unlock(&f->cache_lock);
+    if (hit) complete(r, got == 0 ? kStatusEof : 0, got);
+    return hit;
+}
+
 void run_req(IoReq* r) {
     if (r->cancelled.load()) {
         complete(r, kStatusCancelled, 0);
         return;
     }
+    if (cache_complete(r, true)) return;
     ssize_t n;
     size_t done = 0;
     int err = 0;
@@ -260,6 +484,7 @@ void run_req(IoReq* r) {
 
 void* io_worker(void*) {
     pthread_setname_np("gta6rt-io");
+    thread_service_qos(Service::Io);
     for (;;) {
         pthread_mutex_lock(&g_io_mx);
         while (g_io_q->empty()) pthread_cond_wait(&g_io_cv, &g_io_mx);
@@ -355,7 +580,7 @@ BOOL do_io(HANDLE hFile, bool write, void* buf, DWORD n, LPDWORD out_n, LPOVERLA
         __atomic_store_n(&ovl->Internal, (ULONG_PTR)STATUS_PENDING, __ATOMIC_RELEASE);
         ovl->InternalHigh = 0;
         if (out_n) *out_n = 0;
-        submit(r);
+        if (!cache_complete(r, false)) submit(r);
         set_error(ERROR_IO_PENDING);
         return routine ? TRUE : FALSE;
     }
@@ -364,7 +589,8 @@ BOOL do_io(HANDLE hFile, bool write, void* buf, DWORD n, LPDWORD out_n, LPOVERLA
     pthread_mutex_lock(&f->pos_mx);
     uint64_t off = ovl ? (((uint64_t)ovl->OffsetHigh << 32) | ovl->Offset) : f->pos;
     if (write && f->append && f->seekable) off = (uint64_t)lseek(f->fd, 0, SEEK_END);
-    while (done < n) {
+    const bool cached = !write && cache_read_locked(f, buf, n, off, &done, true);
+    while (!cached && done < n) {
         ssize_t k;
         if (write) k = f->seekable ? pwrite(f->fd, (char*)buf + done, n - done, (off_t)(off + done))
                                    : ::write(f->fd, (char*)buf + done, n - done);
@@ -719,6 +945,7 @@ gta6rt_status gta6rt_file_open(const char* path_utf8, uint32_t flags, gta6rt_fil
     f->writable = w;
     f->append = (flags & GTA6RT_FILE_APPEND) != 0;
     f->path = p;
+    cache_attach(f, w || (of & O_TRUNC), false);
     *out = f;
     return GTA6RT_OK;
 }
@@ -726,6 +953,10 @@ gta6rt_status gta6rt_file_open(const char* path_utf8, uint32_t flags, gta6rt_fil
 gta6rt_status gta6rt_file_pread(gta6rt_file* f, void* buf, size_t size, uint64_t offset, size_t* out_read) {
     if (!f) return GTA6RT_E_INVALID_ARG;
     size_t done = 0;
+    if (cache_read_locked(f, buf, size, offset, &done, true)) {
+        if (out_read) *out_read = done;
+        return GTA6RT_OK;
+    }
     while (done < size) {
         ssize_t n = pread(f->fd, (char*)buf + done, size - done, (off_t)(offset + done));
         if (n < 0) {
@@ -758,6 +989,7 @@ gta6rt_status gta6rt_file_pwrite(gta6rt_file* f, const void* buf, size_t size, u
 
 gta6rt_status gta6rt_file_size(gta6rt_file* f, uint64_t* out_size) {
     struct stat st;
+    if (f && cache_size(f, out_size)) return GTA6RT_OK;
     if (!f || fstat(f->fd, &st) != 0) return GTA6RT_E_IO;
     *out_size = (uint64_t)st.st_size;
     return GTA6RT_OK;
@@ -848,6 +1080,8 @@ HANDLE WINAPI CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwSha
         of = O_RDONLY;
     }
     mode_t mode = (dwFlagsAndAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0644;
+    const bool writes = w || (of & O_TRUNC);
+    if (writes && existed && S_ISREG(st.st_mode) && file_cache().on) mark_written(st.st_dev, st.st_ino);
     int fd = open(p.c_str(), of | O_CLOEXEC, mode);
     if (fd < 0) {
         int e = errno;
@@ -865,6 +1099,7 @@ HANDLE WINAPI CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwSha
     f->overlapped = (dwFlagsAndAttributes & FILE_FLAG_OVERLAPPED) != 0;
     f->delete_on_close = (dwFlagsAndAttributes & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     f->path = p;
+    cache_attach(f, writes, (dwFlagsAndAttributes & FILE_FLAG_NO_BUFFERING) != 0);
     set_error((existed && (dwCreationDisposition == CREATE_ALWAYS || dwCreationDisposition == OPEN_ALWAYS))
                   ? ERROR_ALREADY_EXISTS
                   : ERROR_SUCCESS);
@@ -1095,6 +1330,12 @@ BOOL WINAPI FlushFileBuffers(HANDLE hFile) {
 BOOL WINAPI GetFileSizeEx(HANDLE hFile, PLARGE_INTEGER lpFileSize) {
     gta6rt_file* f = fref(hFile);
     if (!f) return FALSE;
+    uint64_t known = 0;
+    if (cache_size(f, &known)) {
+        file_unref(f);
+        lpFileSize->QuadPart = (LONGLONG)known;
+        return TRUE;
+    }
     struct stat st;
     int r = fstat(f->fd, &st);
     file_unref(f);
@@ -1136,9 +1377,14 @@ BOOL WINAPI SetFilePointerEx(HANDLE hFile, LARGE_INTEGER dist, PLARGE_INTEGER lp
     int64_t base = 0;
     if (dwMoveMethod == FILE_CURRENT) base = (int64_t)f->pos;
     else if (dwMoveMethod == FILE_END) {
-        struct stat st;
-        fstat(f->fd, &st);
-        base = st.st_size;
+        uint64_t known = 0;
+        if (cache_size(f, &known)) {
+            base = (int64_t)known;
+        } else {
+            struct stat st;
+            fstat(f->fd, &st);
+            base = st.st_size;
+        }
     } else if (dwMoveMethod != FILE_BEGIN) {
         pthread_mutex_unlock(&f->pos_mx);
         file_unref(f);
@@ -1573,7 +1819,9 @@ BOOL WINAPI MoveFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileName, DWORD
     }
     if (rename(from.c_str(), to.c_str()) == 0) return TRUE;
     if (errno == EXDEV && (dwFlags & MOVEFILE_COPY_ALLOWED)) {
+        mark_written_path(to);
         if (copyfile(from.c_str(), to.c_str(), nullptr, COPYFILE_ALL | COPYFILE_RECURSIVE) == 0) {
+            mark_written_path(to);
             if (S_ISDIR(st.st_mode)) {
                 set_error(ERROR_NOT_SAME_DEVICE);
                 return FALSE;
@@ -1610,10 +1858,12 @@ BOOL WINAPI CopyFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileName, LPPRO
     }
     copyfile_flags_t fl = COPYFILE_DATA | COPYFILE_STAT;
     if (dwCopyFlags & COPY_FILE_FAIL_IF_EXISTS) fl |= COPYFILE_EXCL;
+    else mark_written_path(to);
     if (copyfile(from.c_str(), to.c_str(), nullptr, fl) != 0) {
         set_error(errno == EEXIST ? ERROR_FILE_EXISTS : path_errno(errno, to));
         return FALSE;
     }
+    mark_written_path(to);
     return TRUE;
 }
 

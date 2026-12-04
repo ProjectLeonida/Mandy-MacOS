@@ -4,6 +4,7 @@
 #include "pch.h"
 #include "XTaskQueuePriv.h"
 #include "SpinLock.h"
+#include "gdk_env.h"
 
 #define ASYNC_BLOCK_SIG         0x41535942 // ASYB
 #define ASYNC_BLOCK_RESULT_SIG  0x41535242 // ASRB
@@ -675,11 +676,32 @@ static void CALLBACK WorkerCallback(
 /// the async call has a resulting data payload. If it doesn't, calling
 /// XAsyncGetResult is unneeded.
 /// </summary>
+static bool AsyncFastStatusEnabled() noexcept
+{
+    static const bool enabled = rt::gdk::env_switch("GTA6RT_GDK_ASYNC_FAST_STATUS");
+    return enabled;
+}
+
+static bool AsyncStatusStillPending(_In_ XAsyncBlock* asyncBlock) noexcept
+{
+    AsyncBlockInternal* internal = reinterpret_cast<AsyncBlockInternal*>(asyncBlock->internal);
+    if (internal->signature.load(std::memory_order_acquire) != ASYNC_BLOCK_SIG)
+    {
+        return false;
+    }
+    return __atomic_load_n(&internal->status, __ATOMIC_ACQUIRE) == E_PENDING;
+}
+
 STDAPI XAsyncGetStatus(
     _Inout_ XAsyncBlock* asyncBlock,
     _In_ bool wait
     ) noexcept
 {
+    if (!wait && AsyncFastStatusEnabled() && AsyncStatusStillPending(asyncBlock))
+    {
+        return E_PENDING;
+    }
+
     HRESULT result = E_PENDING;
     AsyncStateRef state;
     {

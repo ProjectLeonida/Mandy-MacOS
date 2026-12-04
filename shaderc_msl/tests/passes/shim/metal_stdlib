@@ -1,0 +1,187 @@
+#pragma once
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ucontext.h>
+#include <vector>
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
+namespace metal {}
+
+typedef uint32_t uint;
+typedef uint64_t ulong;
+
+#define thread
+#define device
+#define constant const
+#define threadgroup
+
+struct int2 {
+    int x, y;
+    int2(int a, int b) : x(a), y(b) {}
+};
+struct uint2 {
+    uint x, y;
+};
+struct atomic_uint {
+    uint v;
+};
+enum shim_order { memory_order_relaxed };
+struct mem_flags {
+    enum { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 };
+};
+
+template <typename T, size_t N> struct spvUnsafeArray {
+    T elements[N ? N : 1];
+    T& operator[](size_t i) { return elements[i]; }
+    const T& operator[](size_t i) const { return elements[i]; }
+};
+
+template <typename T, typename U> inline T as_type(U x) {
+    T r;
+    memcpy(&r, &x, sizeof(T));
+    return r;
+}
+
+template <typename T> inline ulong spvBase(const T& t) { return ulong(reinterpret_cast<uintptr_t>(&t)); }
+inline uint spvFindLSB(uint x) { return x ? uint(__builtin_ctz(x)) : 0xffffffffu; }
+
+inline uint atomic_fetch_add_explicit(atomic_uint* p, uint v, shim_order) {
+    uint o = p->v;
+    p->v = o + v;
+    return o;
+}
+inline uint atomic_fetch_or_explicit(atomic_uint* p, uint v, shim_order) {
+    uint o = p->v;
+    p->v = o | v;
+    return o;
+}
+inline void atomic_store_explicit(atomic_uint* p, uint v, shim_order) { p->v = v; }
+inline uint atomic_load_explicit(atomic_uint* p, shim_order) { return p->v; }
+
+namespace shim {
+
+enum { RUN, BAR, SIMD, DONE };
+enum { SUM, OR, ALL, FIRST, BROADCAST };
+enum { LANES = 128, GROUP = 32, STACK = 1 << 18 };
+
+struct Lane {
+    ucontext_t c;
+    int st, kind;
+    uint val, res;
+    std::vector<char> stack;
+};
+struct Rec {
+    uint lane, i, v;
+};
+
+inline Lane L[LANES];
+inline ucontext_t sched;
+inline int cur;
+inline std::vector<Rec> recs;
+inline long barriers, simds;
+inline void (*entry)(uint);
+
+inline void yield(int st) {
+    L[cur].st = st;
+    swapcontext(&L[cur].c, &sched);
+}
+inline uint op(int kind, uint v) {
+    L[cur].kind = kind;
+    L[cur].val = v;
+    yield(SIMD);
+    return L[cur].res;
+}
+inline void tramp() {
+    entry(uint(cur));
+    L[cur].st = DONE;
+    swapcontext(&L[cur].c, &sched);
+}
+inline void resolve(int g) {
+    int first = -1, kind = -1;
+    uint acc = 0;
+    for (int i = g * GROUP; i < (g + 1) * GROUP; ++i) {
+        if (L[i].st != SIMD) continue;
+        if (first < 0) {
+            first = i;
+            kind = L[i].kind;
+            acc = kind == ALL ? 1u : 0u;
+        }
+        if (L[i].kind != kind) {
+            fprintf(stderr, "mixed simd ops in group %d\n", g);
+            exit(3);
+        }
+        if (kind == SUM) acc += L[i].val;
+        if (kind == OR) acc |= L[i].val;
+        if (kind == ALL) acc &= L[i].val ? 1u : 0u;
+    }
+    if (first < 0) return;
+    ++simds;
+    for (int i = g * GROUP; i < (g + 1) * GROUP; ++i) {
+        if (L[i].st != SIMD) continue;
+        L[i].res = kind == FIRST ? (i == first ? 1u : 0u) : kind == BROADCAST ? L[first].val : acc;
+        L[i].st = RUN;
+    }
+}
+inline void flush_denormals() {
+#if defined(__aarch64__)
+    __builtin_arm_wsr64("fpcr", __builtin_arm_rsr64("fpcr") | (1ull << 24));
+#elif defined(__x86_64__)
+    _mm_setcsr(_mm_getcsr() | 0x8040u);
+#endif
+}
+inline int run(void (*fn)(uint)) {
+    flush_denormals();
+    entry = fn;
+    for (int i = 0; i < LANES; ++i) {
+        L[i].stack.resize(STACK);
+        getcontext(&L[i].c);
+        L[i].c.uc_stack.ss_sp = L[i].stack.data();
+        L[i].c.uc_stack.ss_size = STACK;
+        L[i].c.uc_link = &sched;
+        makecontext(&L[i].c, tramp, 0);
+        L[i].st = RUN;
+    }
+    for (long guard = 0; guard < 100000000; ++guard) {
+        for (int i = 0; i < LANES; ++i) {
+            if (L[i].st != RUN) continue;
+            cur = i;
+            swapcontext(&sched, &L[i].c);
+        }
+        bool simd = false, bar = false;
+        for (int i = 0; i < LANES; ++i) {
+            simd |= L[i].st == SIMD;
+            bar |= L[i].st == BAR;
+        }
+        if (simd) {
+            for (int g = 0; g < LANES / GROUP; ++g) resolve(g);
+            continue;
+        }
+        if (!bar) break;
+        ++barriers;
+        for (int i = 0; i < LANES; ++i)
+            if (L[i].st == BAR) L[i].st = RUN;
+    }
+    for (const Rec& r : recs) printf("%u %u %u\n", r.lane, r.i, r.v);
+    fprintf(stderr, "barriers %ld simd %ld\n", barriers, simds);
+    return 0;
+}
+
+}
+
+inline void threadgroup_barrier(int) { shim::yield(shim::BAR); }
+inline void simdgroup_barrier(int) {}
+inline uint simd_sum(uint v) { return shim::op(shim::SUM, v); }
+inline uint simd_or(uint v) { return shim::op(shim::OR, v); }
+inline bool simd_all(bool v) { return shim::op(shim::ALL, v ? 1u : 0u) != 0u; }
+inline bool simd_is_first() { return shim::op(shim::FIRST, 0u) != 0u; }
+inline uint simd_broadcast_first(uint v) { return shim::op(shim::BROADCAST, v); }
+
+struct Mesh_t {
+    void set_index(uint i, uint v) { shim::recs.push_back({uint(shim::cur), i, v}); }
+};

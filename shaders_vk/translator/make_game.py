@@ -268,8 +268,29 @@ def run(args: list, hint: str = "", check: bool = True, **kw) -> int:
     return r.returncode
 
 
+TRANSLATOR_ENV = "LEONIDA_TRANSLATOR"
+TRANSLATOR_FLAGS_ENV = "LEONIDA_TRANSLATOR_FLAGS"
+
+
+def translator_tools() -> str:
+    path = os.environ.get(TRANSLATOR_ENV, "")
+    if not path:
+        return TOOLS
+    path = os.path.abspath(path)
+    if os.path.isfile(path):
+        path = os.path.dirname(path)
+    if not os.path.isfile(os.path.join(path, "rdna2spirv.py")):
+        fail(f"{TRANSLATOR_ENV}: no rdna2spirv.py in {path}")
+    return path
+
+
+def translator_extra_flags() -> tuple[str, ...]:
+    return tuple(f for f in re.split(r"[,\s]+", os.environ.get(TRANSLATOR_FLAGS_ENV, "")) if f)
+
+
 def py(tool: str, *args) -> None:
-    run([sys.executable, "-I", os.path.join(TOOLS, tool), *args])
+    folder = translator_tools() if tool == "rdna2spirv.py" else TOOLS
+    run([sys.executable, "-I", os.path.join(folder, tool), *args])
 
 
 def tool_available(cmd: str) -> bool:
@@ -1356,6 +1377,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     bvh_shaders(game, work, signature, jobs, emulate=emulate, fallbacks=fallbacks)
     library_shaders(game, work, signature, jobs, emulate=emulate, fallbacks=fallbacks)
     exe_shaders(game, work, signature, jobs, emulate=emulate, fallbacks=fallbacks)
+    finish_stream()
     log("shaders: done")
 
 
@@ -1793,7 +1815,8 @@ def fallback_flags(a) -> tuple[str, ...]:
     if descriptor_hash != "fnv1a":
         flags += (f"--descriptor-hash={descriptor_hash}",)
     limit = getattr(a, "loop_limit", None)
-    return flags if limit is None else (*flags, f"--loop-limit={limit}")
+    flags = flags if limit is None else (*flags, f"--loop-limit={limit}")
+    return (*flags, *translator_extra_flags())
 
 
 def recorded_fallback_flags(work: str) -> tuple[str, ...]:
@@ -1976,7 +1999,7 @@ def sources_digest(folder: str, names, lead: str = "") -> str:
 
 def translation_sources_digest() -> str:
     """SHA-256 over the name and exact bytes of each TRANSLATION_SOURCES file."""
-    return sources_digest(TOOLS, TRANSLATION_SOURCES)
+    return sources_digest(TOOLS, TRANSLATION_SOURCES, translator_digest() if translator_tools() != TOOLS else "")
 
 
 def drop(*paths: str) -> None:
@@ -2010,8 +2033,9 @@ def translator_digest() -> str:
     (gfx10_formats.json). Any change there counts, so parts made by other code are never merged with new ones."""
     import hashlib
     h = hashlib.sha256()
-    for name in sorted(os.listdir(TOOLS)):
-        path = os.path.join(TOOLS, name)
+    tools = translator_tools()
+    for name in sorted(os.listdir(tools)):
+        path = os.path.join(tools, name)
         if os.path.isfile(path):
             with open(path, "rb") as f:
                 h.update(name.encode("utf-8") + b"\0" + f.read() + b"\0")
@@ -2042,6 +2066,105 @@ def _stop_procs(procs: list) -> None:
             pass
 
 
+def shard_over() -> int:
+    try:
+        n = int(os.environ.get("LEONIDA_SHARD_OVER", "1"))
+    except ValueError:
+        return 1
+    return min(max(n, 1), 64)
+
+
+FAST_ENV = "LEONIDA_FAST_SETUP"
+_STREAM: dict = {}
+
+
+def fast_setup() -> bool:
+    return os.environ.get(FAST_ENV) == "1"
+
+
+def shaders_vk_tools() -> str:
+    return os.path.join(os.path.dirname(ROOT), "tools")
+
+
+def fast_shard_over() -> int:
+    if not fast_setup() or "LEONIDA_SHARD_OVER" in os.environ:
+        return shard_over()
+    sys.path.insert(0, shaders_vk_tools())
+    import shard_pool
+    return min(max(shard_pool.default_over(), 1), 64)
+
+
+def stream_budget_total() -> int:
+    sys.path.insert(0, shaders_vk_tools())
+    import shard_pool
+    n = shard_pool.default_jobs()
+    try:
+        cap = int(os.environ.get("LEONIDA_MAX_JOBS", "0"))
+    except ValueError:
+        cap = 0
+    return max(1, min(n, cap) if cap > 0 else n)
+
+
+def stream_store() -> str:
+    return os.environ.get("LEONIDA_STREAM_STORE") or os.path.join(os.path.dirname(os.path.dirname(ROOT)), "build",
+                                                                   "shaderc_msl")
+
+
+def start_stream(spirv: str, jobs: int) -> "dict | None":
+    flag = os.environ.get("LEONIDA_STREAM_COMPILE")
+    if flag == "0" or not (fast_setup() or flag == "1"):
+        return None
+    tool = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "shaderc_msl", "tools", "stream_batch.py")
+    if not os.path.isfile(tool):
+        return None
+    store = stream_store()
+    run_dir = os.path.join(store, "runs", "main")
+    os.makedirs(run_dir, exist_ok=True)
+    total = stream_budget_total()
+    budget_file = os.path.join(run_dir, "stream.budget")
+    report = os.path.join(run_dir, "stream.report.json")
+    with open(budget_file, "w", encoding="utf-8") as f:
+        f.write("0\n")
+    if os.path.exists(report):
+        os.remove(report)
+    logf = open(os.path.join(run_dir, "stream.log"), "a", encoding="utf-8")
+    cmd = [sys.executable, "-I", tool, "follow", "--spirv-dir", spirv, "--build", store, "--budget", str(total),
+           "--budget-file", budget_file, "--parent-pid", str(os.getpid()), "--report", report,
+           "--batch-arg=--fast"]
+    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
+    log(f"  compiling translated shards into {store} as they land ({total} slots shared with the translator)")
+    _STREAM.update(proc=proc, logf=logf, budget=budget_file, total=total, jobs=jobs, report=report)
+    return _STREAM
+
+
+def stream_budget(stream: "dict | None", running: int, pending: int) -> None:
+    if not stream:
+        return
+    free = stream["total"] - min(stream["jobs"], running + pending)
+    tmp = stream["budget"] + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{max(0, free)}\n")
+    os.replace(tmp, stream["budget"])
+
+
+def finish_stream() -> None:
+    proc = _STREAM.pop("proc", None)
+    if proc is None:
+        return
+    t0 = time.time()
+    code = proc.wait()
+    _STREAM.pop("logf").close()
+    try:
+        with open(_STREAM["report"], encoding="utf-8") as f:
+            rep = json.load(f)
+    except (OSError, ValueError):
+        rep = {}
+    log(f"shaders: streamed compiles finished (rc={code}, waited {fmt_duration(time.time() - t0)}): "
+        f"{rep.get('accepted', 0)} kept, {rep.get('rejected', 0)} redone later, {rep.get('deferred', 0)} mesh "
+        "shaders left for store-batch")
+    _STREAM.clear()
+
+
 def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
               fallbacks: tuple[str, ...] = ()) -> None:
     """rdna2spirv.py runs on one core: start one --shard per job side by side, then merge their index parts.
@@ -2054,6 +2177,9 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
     plan_path = os.path.join(spirv, SHARD_PLAN)
     plan = {"jobs": jobs, "wave64_emulate": bool(emulate), "fallbacks": list(fallbacks),
             "translator": translator_digest()}
+    shards = jobs * fast_shard_over()
+    if shards != jobs:
+        plan.update({"jobs": shards, "slots": jobs})
     try:
         with open(plan_path, encoding="utf-8") as f:
             same = json.load(f) == plan
@@ -2068,18 +2194,18 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
         with open(plan_path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(plan, f)
     todo = [
-        i for i in range(jobs)
+        i for i in range(shards)
         if not (os.path.isfile(os.path.join(spirv, f"index.part{i}.json"))
                 and os.path.isfile(os.path.join(spirv, f"shard{i}.json")))
     ]
-    if len(todo) < jobs:
-        log(f"  keeping {jobs - len(todo)} of {jobs} shards finished by the run before")
-    tool = os.path.join(TOOLS, "rdna2spirv.py")
+    if len(todo) < shards:
+        log(f"  keeping {shards - len(todo)} of {shards} shards finished by the run before")
+    tool = os.path.join(translator_tools(), "rdna2spirv.py")
     extra = ["--wave64-emulate"] if emulate else []
     extra.extend(fallbacks)
     if todo:
-        which = f"0..{jobs - 1}" if len(todo) == jobs else ",".join(str(i) for i in todo)
-        log(f"  rdna2spirv.py {disasm} --out {spirv} --shard {which}/{jobs}" + "".join(" " + e for e in extra))
+        which = f"0..{shards - 1}" if len(todo) == shards else ",".join(str(i) for i in todo)
+        log(f"  rdna2spirv.py {disasm} --out {spirv} --shard {which}/{shards}" + "".join(" " + e for e in extra))
     # --no-asm: keep only the .spv modules; the .spvasm text would add ~35 GB for the corpus
     board = leonida_tui.current_board()
     stage = leonida_tui.current_stage()
@@ -2087,18 +2213,25 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
     procs: dict[int, object] = {}
     pumps: dict[int, threading.Thread] = {}
     bad = []
-    try:
-        for i in todo:
+    pending = list(todo)
+
+    def start() -> None:
+        while pending and len(procs) < jobs:
+            i = pending.pop(0)
             procs[i] = subprocess.Popen(
-                [sys.executable, "-I", tool, disasm, "--out", spirv, "--shard", f"{i}/{jobs}",
+                [sys.executable, "-I", tool, disasm, "--out", spirv, "--shard", f"{i}/{shards}",
                  "--no-asm", *extra], **popen_kw)
-        if board is not None:
-            for i, p in procs.items():
-                t = threading.Thread(target=leonida_tui.pump_process, args=(p, stage, board), daemon=True)
+            if board is not None:
+                t = threading.Thread(target=leonida_tui.pump_process, args=(procs[i], stage, board), daemon=True)
                 pumps[i] = t
                 t.start()
-        progress = Progress("shaders: translate", jobs, every_s=10.0)
-        progress.set(jobs - len(todo), force=True)
+
+    stream = start_stream(spirv, jobs)
+    try:
+        start()
+        stream_budget(stream, len(procs), len(pending))
+        progress = Progress("shaders: translate", shards, every_s=10.0)
+        progress.set(shards - len(todo), force=True)
         while procs:
             for i, p in list(procs.items()):
                 code = p.poll()
@@ -2111,6 +2244,8 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
                 if code != 0:
                     bad.append(f"shard {i} exited with {code}")
                 progress.tick(force=True)
+            start()
+            stream_budget(stream, len(procs), len(pending))
             if procs:
                 time.sleep(1.0)
     except BaseException:
@@ -2121,6 +2256,7 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
         # failed translation as finished. The next successful --merge writes it again.
         fail("rdna2spirv.py: " + ", ".join(bad) + "." + drop_index(os.path.join(spirv, "index.json")))
     py("rdna2spirv.py", disasm, "--out", spirv, "--merge")
+    stream_budget(stream, 0, 0)
     index = os.path.join(spirv, "index.json")
     if os.path.isfile(index):
         # Present but empty or unreadable: the merge published nothing, and the next run would read that as finished.

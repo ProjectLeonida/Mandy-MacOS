@@ -157,6 +157,8 @@ Traced runs: `build/audio_out-host/run/logs/t1-on.log`, `t2-on.log`, `t3-on.log`
   | `GTA6RT_AUDIO_TARGET_MS` | queued audio the spatial and IAudioClient pacers keep | 50 |
   | `GTA6RT_AUDIO_NULL_CHANNELS` | channel count in null mode | 2 |
   | `GTA6RT_XAPU_OPUS=0\|1` | override the XApu decode | on when `GTA6RT_AUDIO` is on or null |
+  | `GTA6RT_AUDIO_KERNELS=0\|1` | SSE2 / NEON mix in the device callback, straight from the stream ring; limiter and tap in blocks. Same output bits as `0` (`tests/kernels_test.cpp`) | 0 |
+  | `GTA6RT_AUDIO_SERVICE=0\|1` | the service thread sleeps to its next deadline (50 ms with no stream running) instead of polling every 2 ms | 0 |
 - **Every unimplemented path logs a named line and fails:**
   - a stream that is not 48 kHz, or has more than 8 channels or more than 16 streams;
   - an IAudioClient format that is not 48 kHz PCM16/24/32 or float32: it stays silent;
@@ -208,6 +210,7 @@ Traced runs: `build/audio_out-host/run/logs/t1-on.log`, `t2-on.log`, `t3-on.log`
 | test | what | arm64 | x86_64 (Rosetta) |
 |---|---|---|---|
 | `audio_out_downmix_test` | log sine sweep (20 Hz–20 kHz) per input channel through matrix + limiter, gains per third of the sweep, for 7.1→stereo, mono, 5.1 (L R C LFE Ls Rs), 7.1 device order; stereo bit-exact pass-through; 8 channels full scale in phase (3.121 before limiter, 0.9800 after); release to 1.0; NaN/inf frames zeroed | 421 PASS | 421 PASS |
+| `audio_out_kernels_test` | every channel layout 1..8 → 1..8, ring wrap, limiter, tap and each kernel: `GTA6RT_AUDIO_KERNELS` path against the scalar path, bit for bit | 9,436 PASS | 9,436 PASS |
 | `audio_out_src_test` | AudioConverter (the unit's converter class) 48 kHz → 44.1/96/32 kHz, 1 kHz tone | SNR 114–132 dB | SNR 114.4 / 123.1 / 125.3 dB, unity gain |
 | `audio_out_opus_test` | AudioToolbox Opus round trip, 1 and 2 ch | 10 PASS | 10 PASS |
 | `audio_out_stream_test` | null clock, jittery producer (10% of passes 5–20 ms late), 8 s | 20 PASS | 20 PASS |

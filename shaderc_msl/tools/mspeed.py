@@ -8,6 +8,7 @@ loads it), instrumented variants for the offline probe (tools/mspeed_probe.mm), 
   mspeed.py safe IN.metal OUT.metal               loads outside the probe heap (buffer 29: base, words) read 0
   mspeed.py capture IN.metal OUT.metal            outputs of every thread written to buffer 30 (A/B checks)
   mspeed.py lib IN.metal OUT.metallib             metal -c with the recipe's flags, metallib
+  mspeed.py passes IN.metal OUT.metal [a,b,...]   the named passes (mspeed_passes and the optional mspeed_passes2)
 """
 import gzip
 import os
@@ -42,18 +43,18 @@ def match_paren(s, i):
     raise ValueError("unbalanced parentheses")
 
 
+BRACE = re.compile(r"[{}]")
+
+
 def match_brace(s, i):
     depth = 0
-    n = len(s)
-    while i < n:
-        c = s[i]
-        if c == "{":
+    for m in BRACE.finditer(s, i):
+        if m.group() == "{":
             depth += 1
-        elif c == "}":
+        else:
             depth -= 1
             if depth == 0:
-                return i + 1
-        i += 1
+                return m.end()
     raise ValueError("unbalanced braces")
 
 
@@ -355,6 +356,11 @@ def main():
         print(info)
     elif cmd == "count":
         open(sys.argv[3], "w").write(count(open(sys.argv[2]).read()))
+    elif cmd == "passes":
+        import mspeed_passes2 as P2
+        msl, info = P2.apply(open(sys.argv[2]).read(), [n for n in (sys.argv[4] if len(sys.argv) > 4 else "").split(",") if n])
+        open(sys.argv[3], "w").write(msl)
+        print(info)
     elif cmd == "lib":
         print("compiled in %.1f s" % build_lib(sys.argv[2], sys.argv[3]))
     else:

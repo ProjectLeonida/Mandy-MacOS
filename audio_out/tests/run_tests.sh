@@ -22,6 +22,7 @@ run() {
     rc_all=1
 }
 run audio_out_downmix_test
+run audio_out_kernels_test
 run audio_out_src_test
 run audio_out_opus_test
 run audio_out_stream_test "$scratch/audio_out_stream_test.wav" 8

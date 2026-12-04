@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -17,6 +18,7 @@
 #include <string>
 #include <span>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -72,6 +74,143 @@ struct QueueErrors {
 
 using EventSignal = std::pair<id<MTLSharedEvent>, std::uint64_t>;
 
+enum class SubmitOpt : std::uint32_t { pass_keep, bind_cache, table_fast, pool, submit_fast, count };
+bool submit_opt(SubmitOpt opt);
+void set_submit_opt(SubmitOpt opt, int mode);
+
+struct OptStats {
+    std::atomic<std::uint64_t> passes_kept{0}, pops_deferred{0};
+    std::atomic<std::uint64_t> binds_issued{0}, binds_skipped{0}, binds_offset{0}, bytes_issued{0}, bytes_skipped{0},
+        pipelines_skipped{0}, draws_repeated{0}, va_front_hits{0}, va_front_misses{0};
+    std::atomic<std::uint64_t> slots_unchanged{0}, slots_written{0}, copies_fast{0}, retires_batched{0};
+    std::atomic<std::uint64_t> pool_reused{0}, pool_created{0}, pool_returned{0}, pool_dropped{0}, rect_buffers_pooled{0},
+        states_recycled{0};
+    std::atomic<std::uint64_t> handlers_merged{0}, gate_skipped{0}, keeps_deduped{0}, descriptors_reused{0},
+        named_lists_reused{0};
+};
+OptStats& opt_stats();
+
+class StampSet {
+public:
+    bool insert(const void* key) {
+        if (count_ * 2 >= slots_.size()) grow();
+        const std::size_t mask = slots_.size() - 1;
+        for (std::size_t i = hash(key) & mask;; i = (i + 1) & mask) {
+            Slot& s = slots_[i];
+            if (s.stamp != stamp_) {
+                s = {key, stamp_};
+                ++count_;
+                return true;
+            }
+            if (s.key == key) return false;
+        }
+    }
+    void clear() {
+        count_ = 0;
+        if (++stamp_ == 0) {
+            for (Slot& s : slots_) s.stamp = 0;
+            stamp_ = 1;
+        }
+    }
+    std::size_t size() const { return count_; }
+
+private:
+    struct Slot {
+        const void* key = nullptr;
+        std::uint32_t stamp = 0;
+    };
+    static std::size_t hash(const void* p) {
+        return std::size_t(((std::uint64_t(std::uintptr_t(p)) >> 4) * 0x9E3779B97F4A7C15ull) >> 32);
+    }
+    void grow() {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(old.empty() ? 64 : old.size() * 2, Slot{});
+        count_ = 0;
+        for (const Slot& s : old)
+            if (s.stamp == stamp_) insert(s.key);
+    }
+    std::vector<Slot> slots_;
+    std::uint32_t stamp_ = 1;
+    std::size_t count_ = 0;
+};
+
+struct PooledBuffer {
+    id<MTLBuffer> buffer = nil;
+    std::uint64_t bytes = 0;
+    std::uint32_t size_class = 0;
+};
+
+class TransientPool {
+public:
+    static constexpr std::uint32_t kMinShift = 12, kClasses = 13;
+    static constexpr std::uint64_t kIdleCap = 48ull << 20;
+    bool take(MetalDevice* device, std::uint64_t bytes, PooledBuffer* out, bool* reused);
+    void give(MetalDevice* device, const PooledBuffer& buffer);
+    void clear(MetalDevice* device);
+    std::uint64_t idle_bytes() const {
+        std::lock_guard lock(mutex_);
+        return idle_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::array<std::vector<id<MTLBuffer>>, kClasses> free_;
+    std::uint64_t idle_ = 0;
+};
+
+struct CbExtras {
+    NSMutableArray* kept = nil;
+    std::uint64_t ledger_bytes = 0;
+    std::vector<PooledBuffer> pooled;
+    bool empty() const { return !kept && !ledger_bytes && pooled.empty(); }
+};
+
+struct TableIdentity {
+    std::uint64_t raw = 0;
+    __unsafe_unretained id object = nil;
+    __unsafe_unretained id<MTLAllocation> allocation = nil;
+};
+
+struct StatePool {
+    std::vector<void*> free;
+    std::size_t block = 0;
+    std::uint64_t recycled = 0;
+    StatePool() = default;
+    StatePool(const StatePool&) = delete;
+    StatePool& operator=(const StatePool&) = delete;
+    ~StatePool() {
+        for (void* p : free) ::operator delete(p);
+    }
+};
+
+template <class T> struct StateAlloc {
+    using value_type = T;
+    StatePool* pool;
+    explicit StateAlloc(StatePool* p) : pool(p) {}
+    template <class U> StateAlloc(const StateAlloc<U>& o) : pool(o.pool) {}
+    T* allocate(std::size_t n) {
+        const std::size_t bytes = n * sizeof(T);
+        if (n == 1 && pool->block == bytes && !pool->free.empty()) {
+            void* p = pool->free.back();
+            pool->free.pop_back();
+            ++pool->recycled;
+            return static_cast<T*>(p);
+        }
+        return static_cast<T*>(::operator new(bytes));
+    }
+    void deallocate(T* p, std::size_t n) {
+        const std::size_t bytes = n * sizeof(T);
+        if (n == 1 && (!pool->block || pool->block == bytes) && pool->free.size() < 8192) {
+            pool->block = bytes;
+            pool->free.push_back(p);
+            return;
+        }
+        ::operator delete(p);
+    }
+    template <class U> bool operator==(const StateAlloc<U>& o) const { return pool == o.pool; }
+    template <class U> bool operator!=(const StateAlloc<U>& o) const { return pool != o.pool; }
+};
+
 // Per-category accounting of what the backend allocates (DESIGN.md 8).
 class MemoryLedger {
 public:
@@ -99,7 +238,12 @@ public:
     void release(std::uint64_t va, std::uint64_t size);
     void add(std::uint64_t va, std::uint64_t size, MetalBuffer* buffer);
     void remove(std::uint64_t va, MetalBuffer* buffer);
-    bool resolve(std::uint64_t va, MetalBuffer** buffer, std::uint64_t* offset) const;
+    struct Range {
+        std::uint64_t lo, hi, start;
+        MetalBuffer* buffer;
+    };
+    bool resolve(std::uint64_t va, MetalBuffer** buffer, std::uint64_t* offset, Range* range = nullptr) const;
+    std::uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
     struct Stats {
         std::uint64_t bump_used = 0, bump_size = 0, free_bytes = 0, reused = 0, exhausted = 0;
     };
@@ -107,6 +251,10 @@ public:
     template <class F> void visit(F&& f) const {
         std::lock_guard lock(mutex_);
         for (const auto& [va, e] : ranges_) f(e.buffer);
+    }
+    std::uint64_t memo_hits() const {
+        std::lock_guard lock(mutex_);
+        return memo_hits_;
     }
 
 private:
@@ -118,8 +266,16 @@ private:
         std::uint64_t size;
         std::int64_t released_ms;
     };
+    using Memo = Range;
+    static constexpr std::uint64_t kLargeRange = 256ull << 20;
+    static constexpr std::uint32_t kMemo = 8;
+    std::atomic<std::uint64_t> generation_{1};
     mutable std::mutex mutex_;
     std::multimap<std::uint64_t, Entry> ranges_;
+    std::multimap<std::uint64_t, Entry> large_;
+    mutable std::array<Memo, kMemo> memo_{};
+    mutable std::uint32_t memo_count_ = 0, memo_next_ = 0;
+    mutable std::uint64_t memo_hits_ = 0;
     std::map<std::uint64_t, Freed> freed_;
     std::uint64_t base_ = 0, next_ = 0, end_ = 0, freed_bytes_ = 0, reused_ = 0, exhausted_ = 0;
 };
@@ -140,8 +296,11 @@ public:
     bool placed() const override { return placed_; }
     id<MTLBuffer> mtl() const { return buffer_; }
     bool tracked() const { return tracked_; }
+    const TableIdentity& table_identity() const;
 
 private:
+    mutable std::once_flag identity_once_;
+    mutable TableIdentity identity_;
     MetalDevice* device_;
     id<MTLBuffer> buffer_;
     std::uint64_t va_, size_;
@@ -173,8 +332,11 @@ public:
     id<MTLTexture> storage() const { return parent_ ? parent_ : texture_; }
     const NativeFormat& format() const { return format_; }
     bool tracked() const { return !placed_; }
+    const TableIdentity& table_identity() const;
 
 private:
+    mutable std::once_flag identity_once_;
+    mutable TableIdentity identity_;
     MetalDevice* device_;
     id<MTLTexture> texture_;
     id<MTLTexture> view_ = nil;
@@ -212,8 +374,11 @@ public:
     MetalSampler(id<MTLSamplerState> state, bool exact) : state_(state), exact_(exact) {}
     bool border_exact() const override { return exact_; }
     id<MTLSamplerState> mtl() const { return state_; }
+    const TableIdentity& table_identity() const;
 
 private:
+    mutable std::once_flag identity_once_;
+    mutable TableIdentity identity_;
     id<MTLSamplerState> state_;
     bool exact_;
 };
@@ -238,6 +403,17 @@ public:
 
 private:
     void set_slot(std::uint32_t slot, std::uint64_t raw, id object, id<MTLAllocation> allocation);
+    struct FastWork {
+        std::vector<id> retired;
+        std::vector<id<MTLAllocation>> removed;
+        std::uint64_t unchanged = 0, written = 0;
+    };
+    void put_locked(std::uint32_t slot, std::uint64_t raw, __unsafe_unretained id object,
+                    __unsafe_unretained id<MTLAllocation> allocation, FastWork& work);
+    void finish_locked(FastWork& work);
+    void set_slot_fast(std::uint32_t slot, const TableIdentity& identity, std::uint64_t add);
+    Status copy_fast(std::uint32_t dst_slot, const MetalDescriptorHeap& src, std::uint32_t src_slot, std::uint32_t n);
+    std::uint64_t* raw_ = nullptr;
     MetalDevice* device_;
     DescriptorKind kind_;
     std::uint32_t count_;
@@ -595,6 +771,7 @@ private:
     DrawState& edit_state();
     std::shared_ptr<const DrawState> snapshot();
     QueueType type_;
+    StatePool pool_;
     std::vector<Cmd> commands_;
     std::shared_ptr<DrawState> state_ = std::make_shared<DrawState>();
     bool state_shared_ = false;
@@ -624,6 +801,38 @@ private:
 
 class MetalSwapchain;
 
+struct StateCache {
+    enum Slot : std::uint32_t {
+        pipeline, depth_stencil, cull, winding, fill, bias, clip, viewport, scissor, blend, stencil, slots
+    };
+    static constexpr std::size_t kBytes = 48;
+    static constexpr std::uint32_t kStages = 5, kIndices = 31;
+    bool on = false;
+    std::uint32_t valid = 0;
+    std::array<std::array<unsigned char, kBytes>, slots> bytes{};
+    std::array<const void*, kStages> plan{};
+    std::array<std::array<const void*, kIndices>, kStages> tables{};
+    void reset() {
+        valid = 0;
+        plan = {};
+    }
+    template <class T> bool set(Slot slot, const T& v) {
+        static_assert(sizeof(T) <= kBytes && std::is_trivially_copyable_v<T>);
+        if (!on) return true;
+        const std::uint32_t bit = 1u << slot;
+        if ((valid & bit) && !std::memcmp(bytes[slot].data(), &v, sizeof(T))) return false;
+        std::memcpy(bytes[slot].data(), &v, sizeof(T));
+        valid |= bit;
+        return true;
+    }
+    bool table(std::uint32_t stage, bool same, std::uint32_t index, const void* heap) {
+        if (!on || index >= kIndices) return true;
+        const bool skip = same && tables[stage][index] == heap;
+        tables[stage][index] = heap;
+        return !skip;
+    }
+};
+
 // Fences one encoder waits on before it runs and the fence it updates when it is done (DESIGN.md 3.3).
 struct EncoderFences {
     std::array<id<MTLFence>, 9> wait{};
@@ -650,7 +859,7 @@ public:
     // Encodes the given event signals and the timeline signal, then commits. A command buffer that fails skips its
     // remaining event signals; its completed handler does them on the CPU (DESIGN.md 3.12).
     void end_command_buffer(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals = {},
-                            std::string summary = {});
+                            std::string summary = {}, CbExtras* extras = nullptr);
     void inject_failure(bool as_victim) {
         inject_victim_ = as_victim;
         inject_failure_ = true;
@@ -676,6 +885,10 @@ public:
     id<MTLBuffer> plane_scratch(std::uint64_t bytes);
 
 private:
+    void end_command_buffer_fast(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals, std::string summary,
+                                 CbExtras* extras);
+    MTLCommandBufferDescriptor* cb_descriptor_ = nil;
+    std::shared_ptr<const std::string> label_text_;
     id<MTLBuffer> plane_scratch_ = nil;
     static constexpr std::uint32_t kFencePool = 9;
     static constexpr std::uint32_t kMaxLive = kFencePool - 1;
@@ -880,6 +1093,8 @@ public:
     RetireMarks retire_marks();
     static bool marks_reached(const RetireMarks& marks);
     void retire(id object, id<MTLAllocation> evict_allocation = nil);
+    void retire_batch(std::vector<id>& objects, const RetireMarks& marks);
+    TransientPool& transients() { return transients_; }
     void collect_retired(bool everything = false);
     void add_queue(MetalQueue* queue);
     void remove_queue(MetalQueue* queue);
@@ -930,6 +1145,7 @@ private:
     std::vector<MetalQueue*> queues_;
     std::deque<Retired> retired_;
     std::uint64_t retired_bytes_ = 0;
+    TransientPool transients_;
     bool table_residency_ = true;
     // Shards (open_pipeline_cache): archive_mutex_ guards the lists and stats, archive_add_mutex_ the adds into the
     // writable archive_ (a seal takes both, briefly), archive_flush_mutex_ one flush at a time.
@@ -971,5 +1187,6 @@ private:
 
 double now_seconds();
 bool env_flag(const char* name);
+void set_state_cache(int mode);
 
 }  // namespace gta6rt::metal

@@ -103,13 +103,14 @@ def structure(succ, out_pcs=None):
                 body.add(x)
                 work.extend(preds[x])
     inner = {}
+    outer = {}                                        # loop -> the loop around it
     for h in sorted(bodies, key=lambda h: len(bodies[h])):
         for x in bodies[h]:
             inner.setdefault(x, h)
-    outer = {}                                        # loop -> the loop around it
+            if x != h and x in bodies:
+                outer.setdefault(x, h)
     for h in bodies:
-        around = [g for g in bodies if g != h and h in bodies[g]]
-        outer[h] = min(around, key=lambda g: len(bodies[g])) if around else None
+        outer.setdefault(h, None)
 
     def member(x, region):
         """The member of `region` that block x belongs to: x itself, or the loop inside the region holding it.

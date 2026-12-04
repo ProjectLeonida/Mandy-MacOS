@@ -295,7 +295,38 @@ time_t modified_time(const fs::path& p) {
     return ::stat(p.c_str(), &st) == 0 ? st.st_mtime : 0;
 }
 
+bool fast_io() {
+    static const bool on = rt::gdk::env_switch("GTA6RT_GDK_SAVE_FAST_IO");
+    return on;
+}
+
+bool read_whole(const fs::path& p, void* out, bool text) {
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return false;
+    struct stat st{};
+    bool ok = ::fstat(fileno(f), &st) == 0 && st.st_size >= 0;
+    if (ok) {
+        const size_t size = static_cast<size_t>(st.st_size);
+        if (text) {
+            auto* s = static_cast<std::string*>(out);
+            s->resize(size);
+            ok = size == 0 || std::fread(s->data(), 1, size, f) == size;
+        } else {
+            auto* v = static_cast<std::vector<uint8_t>*>(out);
+            v->resize(size);
+            ok = size == 0 || std::fread(v->data(), 1, size, f) == size;
+        }
+        if (ok && std::fgetc(f) != EOF) ok = false;
+    }
+    std::fclose(f);
+    return ok;
+}
+
 std::string read_text(const fs::path& p) {
+    if (fast_io()) {
+        std::string s;
+        if (read_whole(p, &s, true)) return s;
+    }
     std::ifstream f(p, std::ios::binary);
     return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()) : std::string{};
 }
@@ -435,6 +466,13 @@ HRESULT read_blobs(const fs::path& dir, const char* const* names, uint32_t count
         for (const BlobFile& b : list_blobs(dir)) wanted.push_back(b.name);
     }
     for (const std::string& name : wanted) {
+        if (fast_io()) {
+            std::vector<uint8_t> bytes;
+            if (read_whole(dir / widen(encode_name(name)), &bytes, false)) {
+                out.push_back({name, std::move(bytes)});
+                continue;
+            }
+        }
         std::ifstream f(dir / widen(encode_name(name)), std::ios::binary);
         if (!f) return E_GS_BLOB_NOT_FOUND;
         out.push_back({name, std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())});

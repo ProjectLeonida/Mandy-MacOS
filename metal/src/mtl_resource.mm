@@ -1,5 +1,6 @@
 #include "mtl_internal.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -74,29 +75,67 @@ VaSpace::Stats VaSpace::stats() const {
 
 void VaSpace::add(std::uint64_t va, std::uint64_t size, MetalBuffer* buffer) {
     std::lock_guard lock(mutex_);
+    memo_count_ = 0;
+    generation_.fetch_add(1, std::memory_order_release);
     ranges_.emplace(va, Entry{size, buffer});
+    if (size > kLargeRange) large_.emplace(va, Entry{size, buffer});
 }
 
 void VaSpace::remove(std::uint64_t va, MetalBuffer* buffer) {
     std::lock_guard lock(mutex_);
+    memo_count_ = 0;
+    generation_.fetch_add(1, std::memory_order_release);
     auto [lo, hi] = ranges_.equal_range(va);
     for (auto it = lo; it != hi; ++it) {
-        if (it->second.buffer == buffer) {
-            ranges_.erase(it);
-            return;
+        if (it->second.buffer != buffer) continue;
+        const std::uint64_t size = it->second.size;
+        ranges_.erase(it);
+        if (size <= kLargeRange) return;
+        auto [llo, lhi] = large_.equal_range(va);
+        for (auto l = llo; l != lhi; ++l) {
+            if (l->second.buffer == buffer && l->second.size == size) {
+                large_.erase(l);
+                return;
+            }
         }
+        return;
     }
 }
 
-bool VaSpace::resolve(std::uint64_t va, MetalBuffer** buffer, std::uint64_t* offset) const {
+bool VaSpace::resolve(std::uint64_t va, MetalBuffer** buffer, std::uint64_t* offset, Range* range) const {
     std::lock_guard lock(mutex_);
-    auto it = ranges_.upper_bound(va);
-    while (it != ranges_.begin()) {
-        --it;
-        if (va - it->first < it->second.size) {
-            *buffer = it->second.buffer;
-            *offset = va - it->first;
+    for (std::uint32_t i = 0; i < memo_count_; ++i) {
+        const Memo& m = memo_[i];
+        if (va >= m.lo && va < m.hi) {
+            *buffer = m.buffer;
+            *offset = va - m.start;
+            ++memo_hits_;
+            if (range) *range = m;
             return true;
+        }
+    }
+    std::uint64_t lo = 0;
+    for (const auto* map : {&ranges_, &large_}) {
+        auto it = map->upper_bound(va);
+        while (it != map->begin()) {
+            --it;
+            if (map == &ranges_ && va - it->first >= kLargeRange) {
+                lo = std::max(lo, it->first + kLargeRange);
+                break;
+            }
+            if (va - it->first < it->second.size) {
+                std::uint64_t hi = it->first + it->second.size;
+                if (hi < it->first) hi = UINT64_MAX;
+                const auto above = ranges_.upper_bound(va);
+                if (above != ranges_.end()) hi = std::min(hi, above->first);
+                Memo& m = memo_[memo_count_ < kMemo ? memo_count_++ : memo_next_++ % kMemo];
+                m = {std::max(lo, it->first), hi, it->first, it->second.buffer};
+                if (range) *range = m;
+                *buffer = it->second.buffer;
+                *offset = va - it->first;
+                return true;
+            }
+            lo = std::max(lo, it->first + it->second.size);
         }
     }
     return false;
@@ -124,6 +163,38 @@ MetalBuffer::~MetalBuffer() {
     if (va_ && owns_va_) device_->va_space().release(va_, size_);
     device_->retire(buffer_, placed_ ? nil : buffer_);
     if (!placed_) device_->ledger().remove(category_, accounted_);
+}
+
+static id<MTLAllocation> allocation_of(id<MTLResource> resource) {
+    if (resource.heap) return resource.heap;
+    return resource;
+}
+
+const TableIdentity& MetalBuffer::table_identity() const {
+    std::call_once(identity_once_, [this] {
+        identity_.raw = buffer_.gpuAddress;
+        identity_.object = buffer_;
+        identity_.allocation = allocation_of(buffer_);
+    });
+    return identity_;
+}
+
+const TableIdentity& MetalTexture::table_identity() const {
+    std::call_once(identity_once_, [this] {
+        id<MTLTexture> v = sample_view();
+        identity_.raw = v.gpuResourceID._impl;
+        identity_.object = v;
+        identity_.allocation = allocation_of(storage());
+    });
+    return identity_;
+}
+
+const TableIdentity& MetalSampler::table_identity() const {
+    std::call_once(identity_once_, [this] {
+        identity_.raw = state_.gpuResourceID._impl;
+        identity_.object = state_;
+    });
+    return identity_;
 }
 
 void* MetalBuffer::cpu_pointer() {
@@ -200,6 +271,7 @@ MetalDescriptorHeap::MetalDescriptorHeap(MetalDevice* device, const DescriptorHe
                                          id<MTLResidencySet> residency)
     : device_(device), kind_(desc.kind), count_(desc.count), buffer_(buffer), residency_(residency),
       kept_(desc.count, nil), slot_allocation_(desc.count, nil) {
+    raw_ = static_cast<std::uint64_t*>(buffer_.contents);
     std::memset(buffer_.contents, 0, std::size_t(desc.count) * 8);
     accounted_ = buffer_.allocatedSize;
     device_->ledger().add(MemoryCategory::descriptor_table, accounted_);
@@ -238,14 +310,85 @@ void MetalDescriptorHeap::set_slot(std::uint32_t slot, std::uint64_t raw, id obj
     }
 }
 
-static id<MTLAllocation> allocation_of(id<MTLResource> resource) {
-    if (resource.heap) return resource.heap;
-    return resource;
+void MetalDescriptorHeap::put_locked(std::uint32_t slot, std::uint64_t raw, __unsafe_unretained id object,
+                                     __unsafe_unretained id<MTLAllocation> allocation, FastWork& work) {
+    __unsafe_unretained id kept = kept_[slot];
+    __unsafe_unretained id<MTLAllocation> old = slot_allocation_[slot];
+    if (raw_[slot] == raw && kept == object && old == allocation) {
+        ++work.unchanged;
+        return;
+    }
+    ++work.written;
+    raw_[slot] = raw;
+    if (kept != object) {
+        if (kept) work.retired.push_back(kept);
+        kept_[slot] = object;
+    }
+    if (old == allocation) return;
+    if (old) {
+        auto it = allocation_refs_.find((__bridge void*)old);
+        if (it != allocation_refs_.end() && --it->second == 0) {
+            allocation_refs_.erase(it);
+            if (residency_) work.removed.push_back(old);
+        }
+    }
+    slot_allocation_[slot] = allocation;
+    if (allocation) {
+        if (allocation_refs_[(__bridge void*)allocation]++ == 0) {
+            if (residency_) [residency_ addAllocation:allocation];
+            dirty_ = true;
+        }
+    }
+}
+
+void MetalDescriptorHeap::finish_locked(FastWork& work) {
+    OptStats& o = opt_stats();
+    o.slots_unchanged.fetch_add(work.unchanged, std::memory_order_relaxed);
+    o.slots_written.fetch_add(work.written, std::memory_order_relaxed);
+    if (work.retired.empty() && work.removed.empty()) return;
+    const RetireMarks marks = device_->retire_marks();
+    for (id<MTLAllocation> a : work.removed) pending_removals_.push_back({a, marks});
+    if (!work.retired.empty()) {
+        o.retires_batched.fetch_add(work.retired.size(), std::memory_order_relaxed);
+        device_->retire_batch(work.retired, marks);
+    }
+}
+
+void MetalDescriptorHeap::set_slot_fast(std::uint32_t slot, const TableIdentity& identity, std::uint64_t add) {
+    FastWork work;
+    std::lock_guard lock(mutex_);
+    put_locked(slot, identity.raw + add, identity.object, identity.allocation, work);
+    finish_locked(work);
+}
+
+Status MetalDescriptorHeap::copy_fast(std::uint32_t dst_slot, const MetalDescriptorHeap& src, std::uint32_t src_slot,
+                                      std::uint32_t n) {
+    FastWork work;
+    std::unique_lock<std::mutex> mine(mutex_, std::defer_lock), theirs;
+    if (&src != this) {
+        theirs = std::unique_lock<std::mutex>(src.mutex_, std::defer_lock);
+        std::lock(mine, theirs);
+    } else {
+        mine.lock();
+    }
+    const std::uint64_t* from = src.raw_ + src_slot;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        __unsafe_unretained id object = src.kept_[src_slot + i];
+        __unsafe_unretained id<MTLAllocation> allocation = src.slot_allocation_[src_slot + i];
+        put_locked(dst_slot + i, from[i], object, allocation, work);
+    }
+    finish_locked(work);
+    opt_stats().copies_fast.fetch_add(1, std::memory_order_relaxed);
+    return Status::ok;
 }
 
 Status MetalDescriptorHeap::write_texture(std::uint32_t slot, gpu::Texture* texture) {
     if (slot >= count_ || kind_ != DescriptorKind::texture || !texture) return Status::invalid_argument;
     auto* mt = static_cast<MetalTexture*>(texture);
+    if (submit_opt(SubmitOpt::table_fast)) {
+        set_slot_fast(slot, mt->table_identity(), 0);
+        return Status::ok;
+    }
     id<MTLTexture> t = mt->storage();
     id<MTLTexture> v = mt->sample_view();
     set_slot(slot, v.gpuResourceID._impl, v, allocation_of(t));
@@ -254,6 +397,10 @@ Status MetalDescriptorHeap::write_texture(std::uint32_t slot, gpu::Texture* text
 
 Status MetalDescriptorHeap::write_sampler(std::uint32_t slot, gpu::Sampler* sampler) {
     if (slot >= count_ || kind_ != DescriptorKind::sampler || !sampler) return Status::invalid_argument;
+    if (submit_opt(SubmitOpt::table_fast)) {
+        set_slot_fast(slot, static_cast<MetalSampler*>(sampler)->table_identity(), 0);
+        return Status::ok;
+    }
     id<MTLSamplerState> s = static_cast<MetalSampler*>(sampler)->mtl();
     set_slot(slot, s.gpuResourceID._impl, s, nil);
     return Status::ok;
@@ -263,12 +410,20 @@ Status MetalDescriptorHeap::write_buffer(std::uint32_t slot, gpu::Buffer* buffer
     if (slot >= count_ || kind_ != DescriptorKind::buffer || !buffer) return Status::invalid_argument;
     id<MTLBuffer> b = static_cast<MetalBuffer*>(buffer)->mtl();
     if (offset >= b.length) return Status::invalid_argument;
+    if (submit_opt(SubmitOpt::table_fast)) {
+        set_slot_fast(slot, static_cast<MetalBuffer*>(buffer)->table_identity(), offset);
+        return Status::ok;
+    }
     set_slot(slot, b.gpuAddress + offset, b, allocation_of(b));
     return Status::ok;
 }
 
 Status MetalDescriptorHeap::clear(std::uint32_t slot) {
     if (slot >= count_) return Status::invalid_argument;
+    if (submit_opt(SubmitOpt::table_fast)) {
+        set_slot_fast(slot, TableIdentity{}, 0);
+        return Status::ok;
+    }
     set_slot(slot, 0, nil, nil);
     return Status::ok;
 }
@@ -277,6 +432,7 @@ Status MetalDescriptorHeap::copy(std::uint32_t dst_slot, const gpu::DescriptorHe
                                  std::uint32_t n) {
     const auto& s = static_cast<const MetalDescriptorHeap&>(src);
     if (s.kind_ != kind_ || dst_slot + n > count_ || src_slot + n > s.count_) return Status::invalid_argument;
+    if (submit_opt(SubmitOpt::table_fast)) return copy_fast(dst_slot, s, src_slot, n);
     for (std::uint32_t i = 0; i < n; ++i) {
         std::uint64_t raw;
         id object;

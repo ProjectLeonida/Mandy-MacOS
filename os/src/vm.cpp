@@ -95,6 +95,11 @@ pthread_mutex_t g_vm_mx = PTHREAD_MUTEX_INITIALIZER;
 std::map<uintptr_t, Region*>* g_regions;
 thread_local int t_in_vm;
 
+bool vm_fast() {
+    static const bool on = env_flag("GTA6RT_OS_VM_FAST");
+    return on;
+}
+
 struct VmLock {
     VmLock() {
         if (!g_host_page) g_host_page = (size_t)getpagesize();
@@ -178,6 +183,45 @@ void apply_host_prot(Region* r, size_t lo, size_t hi) {
 bool map_fresh(uintptr_t a, size_t n) {
     void* p = mmap((void*)a, n, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, -1, 0);
     return p != MAP_FAILED;
+}
+
+struct Changed {
+    size_t n = 0;
+    size_t lo[8], hi[8];
+    bool all = false;
+};
+
+void changed_runs(Region* r, size_t lo, size_t hi, Attr want, Changed* c) {
+    r->each(lo, hi, [&](size_t rlo, size_t rhi, Attr cur) {
+        if (cur == want || c->all) return;
+        if (c->n && c->hi[c->n - 1] == rlo) {
+            c->hi[c->n - 1] = rhi;
+            return;
+        }
+        if (c->n == 8) {
+            c->all = true;
+            return;
+        }
+        c->lo[c->n] = rlo;
+        c->hi[c->n] = rhi;
+        c->n++;
+    });
+}
+
+void retable(Region* r, size_t lo, size_t hi, Attr want) {
+    if (!vm_fast()) {
+        r->set(lo, hi, want);
+        apply_host_prot(r, lo, hi);
+        return;
+    }
+    Changed c;
+    changed_runs(r, lo, hi, want, &c);
+    r->set(lo, hi, want);
+    if (c.all) {
+        apply_host_prot(r, lo, hi);
+        return;
+    }
+    for (size_t i = 0; i < c.n; i++) apply_host_prot(r, c.lo[i], c.hi[i]);
 }
 
 uintptr_t g_anywhere_hint;
@@ -412,9 +456,8 @@ gta6rt_status gta6rt_vm_commit(void* addr, size_t size, uint32_t prot) {
     if (!r) return GTA6RT_E_NOT_FOUND;
     if (r->flags & GTA6RT_VM_PLACEHOLDER) return GTA6RT_E_ACCESS;
     if (r->type == RType::Mapped) return GTA6RT_E_ACCESS;
-    r->set(lo, hi, Attr{ST_COMMITTED, (uint8_t)prot});
     if (r->alloc_prot == GTA6RT_PROT_NONE && lo == 0) r->alloc_prot = prot;
-    apply_host_prot(r, lo, hi);
+    retable(r, lo, hi, Attr{ST_COMMITTED, (uint8_t)prot});
     return GTA6RT_OK;
 }
 
@@ -455,8 +498,8 @@ gta6rt_status gta6rt_vm_decommit(void* addr, size_t size) {
             ihi = hhi - 1;
         }
     }
-    if (ihi > ilo) map_fresh(r->base + ilo * g_host_page, (ihi - ilo) * g_host_page);
-    apply_host_prot(r, hlo * sub, hhi * sub);
+    const bool fresh = ihi > ilo && map_fresh(r->base + ilo * g_host_page, (ihi - ilo) * g_host_page);
+    if (!(vm_fast() && fresh && ilo == hlo && ihi == hhi)) apply_host_prot(r, hlo * sub, hhi * sub);
     return GTA6RT_OK;
 }
 
@@ -497,8 +540,7 @@ gta6rt_status gta6rt_vm_protect(void* addr, size_t size, uint32_t prot, uint32_t
     });
     if (!all_committed) return GTA6RT_E_NOT_FOUND;
     if (out_old_prot) *out_old_prot = r->get(lo).prot;
-    r->set(lo, hi, Attr{ST_COMMITTED, (uint8_t)prot});
-    apply_host_prot(r, lo, hi);
+    retable(r, lo, hi, Attr{ST_COMMITTED, (uint8_t)prot});
     return GTA6RT_OK;
 }
 

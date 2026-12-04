@@ -10,8 +10,15 @@ add_library(gta6rt_media STATIC
   src/xaudio2_com.cpp
   src/mf.cpp
   src/media_register.cpp)
-target_include_directories(gta6rt_media PRIVATE src "${GTA6RT_MEDIA_PORT_ROOT}/shims_core/src")
-target_link_libraries(gta6rt_media PUBLIC gta6rt_interfaces PRIVATE gta6rt_build_options gta6rt_os gta6rt_isa gta6rt_wincompat)
+target_include_directories(gta6rt_media PRIVATE src "${GTA6RT_MEDIA_PORT_ROOT}/shims_core/src"
+  "${GTA6RT_MEDIA_PORT_ROOT}/audio_out/src")
+if(TARGET gta6rt_isa)
+  set(_media_isa gta6rt_isa)
+else()
+  set(_media_isa "")
+endif()
+target_link_libraries(gta6rt_media PUBLIC gta6rt_interfaces PRIVATE gta6rt_build_options gta6rt_os ${_media_isa}
+  gta6rt_wincompat)
 target_compile_features(gta6rt_media PUBLIC cxx_std_20)
 target_compile_options(gta6rt_media PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(gta6rt_media PUBLIC "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio"
@@ -21,10 +28,13 @@ option(GTA6RT_MEDIA_TESTS "Build the gta6rt_media tests" ON)
 if(GTA6RT_MEDIA_TESTS)
   # Unit tests drive the guest-facing COM objects directly from the host (a fake client), with a direct invoker for
   # callbacks. They link gta6rt_os/gta6rt_isa but not shims_core (media_register.o is not pulled in).
-  foreach(_t xaudio2_test mf_test xaudio2_timing_test)
+  foreach(_t xaudio2_test mf_test xaudio2_timing_test audio_opt_test audio_opt_bench)
     add_executable(media_${_t} tests/${_t}.cpp)
     target_include_directories(media_${_t} PRIVATE src)
-    target_link_libraries(media_${_t} PRIVATE gta6rt_media gta6rt_build_options gta6rt_os gta6rt_isa)
+    target_link_libraries(media_${_t} PRIVATE gta6rt_media gta6rt_build_options gta6rt_os ${_media_isa})
+    if(NOT TARGET gta6rt_isa)
+      target_sources(media_${_t} PRIVATE tests/isa_stub.cpp)
+    endif()
   endforeach()
 
   if(TARGET gta6rt_shims_core)

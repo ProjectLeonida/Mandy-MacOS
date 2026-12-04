@@ -32,34 +32,22 @@ MetalContext::~MetalContext() = default;
 void MetalContext::add_resource(ResourceId id, const MetalBinding& binding) {
     std::unique_lock lock(resource_mutex_);
     const auto old = resources_.find(id);
-    if (old != resources_.end() && old->second.buffer && old->second.va) {
-        auto [lo, hi] = vas_.equal_range(old->second.va);
-        for (auto it = lo; it != hi; ++it)
-            if (it->second.id == id) {
-                vas_.erase(it);
-                break;
-            }
-    }
+    if (old != resources_.end() && old->second.buffer && old->second.va)
+        vas_.erase_first(old->second.va, [id](const VaRange& r) { return r.id == id; });
     resources_[id] = binding;
-    if (binding.buffer && binding.va && binding.size) {
-        vas_.emplace(binding.va, VaRange{binding.va + binding.size, binding.buffer, binding.buffer_offset, id});
-        max_range_ = std::max(max_range_, binding.size);
-    }
+    if (binding.buffer && binding.va && binding.size)
+        vas_.add(binding.va, binding.size, VaRange{binding.va + binding.size, binding.buffer, binding.buffer_offset, id});
+    va_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void MetalContext::remove_resource(ResourceId id) {
     std::unique_lock lock(resource_mutex_);
     const auto it = resources_.find(id);
     if (it == resources_.end()) return;
-    if (it->second.buffer && it->second.va) {
-        auto [lo, hi] = vas_.equal_range(it->second.va);
-        for (auto v = lo; v != hi; ++v)
-            if (v->second.id == id) {
-                vas_.erase(v);
-                break;
-            }
-    }
+    if (it->second.buffer && it->second.va)
+        vas_.erase_first(it->second.va, [id](const VaRange& r) { return r.id == id; });
     resources_.erase(it);
+    va_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool MetalContext::binding(ResourceId id, MetalBinding& out) const {
@@ -78,22 +66,7 @@ bool MetalContext::has_resource(ResourceId id) const {
 bool MetalContext::buffer_at(std::uint64_t va, std::uint64_t& bytes, gpu::Buffer*& buffer,
                              std::uint64_t& offset) const {
     std::shared_lock lock(resource_mutex_);
-    auto it = vas_.upper_bound(va);
-    const VaRange* best = nullptr;
-    std::uint64_t best_start = 0;
-    while (it != vas_.begin()) {
-        --it;
-        if (va - it->first > max_range_) break;
-        if (va < it->second.end) {
-            const bool holds_all = bytes <= it->second.end - va;
-            const bool best_holds = best && bytes <= best->end - va;
-            if (!best || (holds_all && !best_holds)) {
-                best = &it->second;
-                best_start = it->first;
-                if (holds_all) break;
-            }
-        }
-    }
+    const auto* best = vas_.best(va, bytes);
     if (!best) {
         if (arena_buffer_ && va < arena_size_) {
             buffer = arena_buffer_;
@@ -103,71 +76,49 @@ bool MetalContext::buffer_at(std::uint64_t va, std::uint64_t& bytes, gpu::Buffer
         }
         return false;
     }
-    buffer = best->buffer;
-    offset = best->offset + (va - best_start);
+    buffer = best->value.buffer;
+    offset = best->value.offset + (va - best->start);
     bytes = std::min(bytes, best->end - va);
     return true;
 }
 
 bool MetalContext::host_at(std::uint64_t va, std::uint64_t bytes, const std::uint8_t*& host) const {
     std::shared_lock lock(resource_mutex_);
-    auto it = vas_.upper_bound(va);
-    while (it != vas_.begin()) {
-        --it;
-        if (va - it->first > max_range_) break;
-        if (va < it->second.end && bytes <= it->second.end - va && it->second.id) {
-            const auto r = resources_.find(it->second.id);
-            if (r == resources_.end() || !r->second.host) return false;
-            host = r->second.host + (va - it->first);
-            return true;
-        }
-    }
-    return false;
+    const auto* found = vas_.first_holding(va, bytes, [](const VaRange& r) { return r.id != 0; });
+    if (!found) return false;
+    const auto r = resources_.find(found->value.id);
+    if (r == resources_.end() || !r->second.host) return false;
+    host = r->second.host + (va - found->start);
+    return true;
 }
 
 bool MetalContext::knows_buffer_va(std::uint64_t va, std::uint64_t bytes) const {
     std::shared_lock lock(resource_mutex_);
-    auto it = vas_.upper_bound(va);
-    while (it != vas_.begin()) {
-        --it;
-        if (va - it->first > max_range_) break;
-        if (va < it->second.end && bytes <= it->second.end - va) return true;
-    }
-    return false;
+    return vas_.first_holding(va, bytes, [](const VaRange&) { return true; }) != nullptr;
 }
 
 bool MetalContext::buffer_resource_at(std::uint64_t va, std::uint64_t bytes, ResourceId& id, std::uint64_t& start,
                                       std::uint64_t& size, const std::function<bool(ResourceId)>& accept) const {
     std::shared_lock lock(resource_mutex_);
-    auto it = vas_.upper_bound(va);
-    while (it != vas_.begin()) {
-        --it;
-        if (va - it->first > max_range_) break;
-        if (!it->second.id || va >= it->second.end || bytes > it->second.end - va) continue;
-        if (accept && !accept(it->second.id)) continue;
-        id = it->second.id;
-        start = it->first;
-        size = it->second.end - it->first;
-        return true;
-    }
-    return false;
+    const auto* found = vas_.first_holding(va, bytes, [&](const VaRange& r) { return r.id && (!accept || accept(r.id)); });
+    if (!found) return false;
+    id = found->value.id;
+    start = found->start;
+    size = found->end - found->start;
+    return true;
 }
 
 void MetalContext::add_va_range(std::uint64_t va, std::uint64_t bytes, gpu::Buffer* buffer, std::uint64_t offset) {
     if (!va || !bytes || !buffer) return;
     std::unique_lock lock(resource_mutex_);
-    vas_.emplace(va, VaRange{va + bytes, buffer, offset, 0});
-    max_range_ = std::max(max_range_, bytes);
+    vas_.add(va, bytes, VaRange{va + bytes, buffer, offset, 0});
+    va_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void MetalContext::remove_va_range(std::uint64_t va, gpu::Buffer* buffer) {
     std::unique_lock lock(resource_mutex_);
-    auto [lo, hi] = vas_.equal_range(va);
-    for (auto it = lo; it != hi; ++it)
-        if (it->second.buffer == buffer && !it->second.id) {
-            vas_.erase(it);
-            return;
-        }
+    vas_.erase_first(va, [buffer](const VaRange& r) { return r.buffer == buffer && !r.id; });
+    va_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool MetalContext::resolve_write(std::uint64_t va, gpu::Buffer*& buffer, std::uint64_t& offset) const {
@@ -179,17 +130,20 @@ bool MetalContext::resolve_write(std::uint64_t va, gpu::Buffer*& buffer, std::ui
 void MetalContext::add_pipeline(std::uintptr_t id, const MetalComputePipeline& pipeline) {
     std::unique_lock lock(pipeline_mutex_);
     compute_[id] = pipeline;
+    pipeline_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void MetalContext::add_graphics_pipeline(std::uintptr_t id, const MetalGraphicsPipeline& pipeline) {
     std::unique_lock lock(pipeline_mutex_);
     graphics_[id] = pipeline;
+    pipeline_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void MetalContext::remove_pipeline(std::uintptr_t id) {
     std::unique_lock lock(pipeline_mutex_);
     compute_.erase(id);
     graphics_.erase(id);
+    pipeline_gen_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool MetalContext::compute_pipeline(std::uintptr_t id, MetalComputePipeline& out) const {
@@ -2123,6 +2077,7 @@ void SceneProbe::check_report() {
         if (!s.reads.empty() && (!best || s.calls > best->calls)) best = &s;
     check_args_report(best ? best->rt0 : 0);
     check_args_.reset();
+    check_args_retired_.clear();
     check_arg_notes_.clear();
     if (!best) {
         std::fprintf(stderr, "[rt] d3d12-metal G-buffer check (world+%.0f s, upscaled frame %llu): no render-size pass of "
@@ -2188,6 +2143,7 @@ void SceneProbe::end_frame() {
         ++check_upscaled_;
         check_passes_ = 0;
         check_sets_.clear();
+        if (metal_fixes_on() && check_args_) check_args_retired_.push_back(std::move(check_args_));
         check_args_.reset();
         check_arg_notes_.clear();
     } else if (check_armed_.load(std::memory_order_relaxed)) {

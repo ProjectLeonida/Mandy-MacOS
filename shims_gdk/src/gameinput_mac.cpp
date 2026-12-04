@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -30,12 +32,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "gameinput_abi.h"
 #include "gameinput_backend.h"
 #include "gameinput_script.h"
+#include "gdk_env.h"
 #include "gdk_thread.h"
 #include "shims.h"
 
@@ -485,6 +489,12 @@ struct Device final : IGameInputDevice {
     mac::PadState last;
     bool last_guide = false;
     GameInputRumbleParams rumble{};
+    std::atomic<Reading*> snap{nullptr};
+    mac::RumbleLevels rumble_out{};
+    mac::Backend* rumble_backend = nullptr;
+    uint64_t rumble_sent_us = 0;
+    bool rumble_sent = false;
+    bool rumble_queued = false;
 
 private:
     static HRESULT no_raw(void** out) {
@@ -532,6 +542,8 @@ struct Event {
     bool pressed;
 };
 
+bool is_idle(const Reading* r);
+
 struct Hub final : mac::Sink {
     enum class KeyboardMode { Auto, On, Off };
 
@@ -558,12 +570,99 @@ struct Hub final : mac::Sink {
     std::unique_ptr<mac::Backend> backend;
     mac::RumbleObserver rumble_observer = nullptr;
 
+    static constexpr size_t kSnapDevices = 32;
+    static constexpr size_t kSnapForms = 8;
+    std::atomic<bool> snapshot{false};
+    std::array<std::atomic<Device*>, kSnapDevices> snap_devices{};
+    std::atomic<size_t> snap_count{0};
+    std::array<std::atomic<const void*>, kSnapForms> snap_forms{};
+    std::atomic<size_t> snap_form_count{0};
+    std::atomic<Reading*> snap_any{nullptr};
+    std::atomic<uint32_t> snap_readers{0};
+    std::vector<Reading*> snap_retired;
+
+    static constexpr uint64_t kRumbleIntervalUs = 8000;
+    std::atomic<bool> rumble_coalesce{false};
+    std::atomic<bool> history_search{false};
+    std::mutex rumble_mu;
+    std::condition_variable rumble_cv;
+    std::vector<Device*> rumble_queue;
+    bool rumble_flusher = false;
+
+    static uint64_t steady_us() {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    }
+
+    void queue_rumble(Device* d, mac::Backend* backend, const mac::RumbleLevels& levels) {
+        const uint64_t now = steady_us();
+        std::lock_guard lock(rumble_mu);
+        d->rumble_out = levels;
+        d->rumble_backend = backend;
+        if (d->rumble_queued) return;
+        if (!d->rumble_sent || now - d->rumble_sent_us >= kRumbleIntervalUs) {
+            d->rumble_sent = true;
+            d->rumble_sent_us = now;
+            backend->set_rumble(d->handle, levels);
+            return;
+        }
+        d->rumble_queued = true;
+        rumble_queue.push_back(d);
+        if (!rumble_flusher) {
+            rumble_flusher = true;
+            std::thread([this] { flush_rumble(); }).detach();
+        }
+        rumble_cv.notify_one();
+    }
+
+    void flush_rumble() {
+        std::unique_lock lock(rumble_mu);
+        for (;;) {
+            if (rumble_queue.empty()) {
+                rumble_cv.wait(lock);
+                continue;
+            }
+            const uint64_t now = steady_us();
+            uint64_t next = UINT64_MAX;
+            for (size_t i = 0; i < rumble_queue.size();) {
+                Device* d = rumble_queue[i];
+                const uint64_t due = d->rumble_sent_us + kRumbleIntervalUs;
+                if (due <= now) {
+                    d->rumble_queued = false;
+                    d->rumble_sent_us = now;
+                    d->rumble_backend->set_rumble(d->handle, d->rumble_out);
+                    rumble_queue[i] = rumble_queue.back();
+                    rumble_queue.pop_back();
+                } else {
+                    next = std::min(next, due);
+                    ++i;
+                }
+            }
+            if (next != UINT64_MAX) rumble_cv.wait_for(lock, std::chrono::microseconds(next - now));
+        }
+    }
+
+    template <class F>
+    void for_candidates(Device* filter, F&& fn) {
+        if (filter && filter->source != Source::Aggregate) {
+            fn(filter);
+            return;
+        }
+        for (Device* d : devices)
+            if (d->source != Source::Aggregate && d->status.load() != GameInputDeviceNoStatus) fn(d);
+    }
+
     std::vector<const void*> logged_polls;
     void log_poll_form(IGameInputDevice* asked, Device* dev) {
         const void* key = asked;
         for (const void* k : logged_polls)
             if (k == key) return;
         logged_polls.push_back(key);
+        if (const size_t n = snap_form_count.load(); n < kSnapForms) {
+            snap_forms[n].store(key);
+            snap_form_count.store(n + 1);
+        }
         std::fprintf(stderr, "[rt] gameinput: GetCurrentReading asked for %s\n",
                      !asked ? "no device (the newest non-idle reading of any connected device)"
                             : dev ? dev->name.c_str() : "an unknown device");
@@ -625,6 +724,83 @@ struct Hub final : mac::Sink {
     }
 
     // Under mu. Takes a reading when the state differs from the last.
+    void snap_swap(std::atomic<Reading*>& slot, Reading* want) {
+        if (slot.load() == want) return;
+        if (want) want->AddRef();
+        if (Reading* old = slot.exchange(want)) snap_retired.push_back(old);
+    }
+
+    void snap_add_device(Device* d) {
+        const size_t n = snap_count.load();
+        if (n >= kSnapDevices) {
+            snapshot.store(false);
+            return;
+        }
+        snap_devices[n].store(d);
+        snap_count.store(n + 1);
+    }
+
+    void enable_snapshot() {
+        if (script_pad) return;
+        for (Device* d : devices) snap_add_device(d);
+        if (snap_count.load() < devices.size()) return;
+        snapshot.store(true);
+        publish_snapshot();
+    }
+
+    void publish_snapshot() {
+        if (!snapshot.load(std::memory_order_relaxed)) return;
+        Reading* best = nullptr;
+        for (Device* d : devices) {
+            if (d->source == Source::Aggregate) continue;
+            Reading* r = d->history.empty() ? nullptr : d->history.back();
+            snap_swap(d->snap, r);
+            if (!r || d->status.load() == GameInputDeviceNoStatus) continue;
+            if (!best || (!is_idle(r) && is_idle(best)) || (is_idle(r) == is_idle(best) && r->order() > best->order()))
+                best = r;
+        }
+        snap_swap(snap_any, best);
+        if (!snap_retired.empty() && snap_readers.load() == 0) {
+            for (Reading* r : snap_retired) r->Release();
+            snap_retired.clear();
+        }
+    }
+
+    bool snap_form_logged(const void* key) const {
+        const size_t n = snap_form_count.load();
+        for (size_t i = 0; i < n; ++i)
+            if (snap_forms[i].load(std::memory_order_relaxed) == key) return true;
+        return false;
+    }
+
+    bool snapshot_reading(IGameInputDevice* device, IGameInputReading** out, HRESULT* hr) {
+        if (!snap_form_logged(device)) return false;
+        Device* dev = nullptr;
+        if (device) {
+            if (device == static_cast<IGameInputDevice*>(aggregate)) {
+                dev = aggregate;
+            } else {
+                const size_t n = snap_count.load();
+                for (size_t i = 0; i < n && !dev; ++i)
+                    if (Device* d = snap_devices[i].load(); static_cast<IGameInputDevice*>(d) == device) dev = d;
+                if (!dev) return false;
+            }
+        }
+        const bool single = dev && dev->source != Source::Aggregate;
+        if (single && dev->status.load() == GameInputDeviceNoStatus) {
+            *hr = GAMEINPUT_E_DEVICE_DISCONNECTED;
+            return true;
+        }
+        snap_readers.fetch_add(1);
+        Reading* r = single ? dev->snap.load() : snap_any.load();
+        if (r) r->AddRef();
+        snap_readers.fetch_sub(1);
+        if (!r) return false;
+        *out = r;
+        *hr = S_OK;
+        return true;
+    }
+
     void push_reading(Device& d, const mac::PadState& state, bool guide, uint64_t now) {
         const bool first = d.history.empty();
         if (!first && state == d.last && guide == d.last_guide) return;
@@ -643,6 +819,7 @@ struct Hub final : mac::Sink {
         if (guide != guide_was)
             for (Callback& c : callbacks)
                 if (callback_wants(c, CbType::Guide, &d)) post({c.token, CbType::Guide, &d, now, 0, 0, nullptr, guide});
+        publish_snapshot();
     }
 
     // Under mu. Changes a device's status, reports it, and keeps the history in step.
@@ -657,6 +834,7 @@ struct Hub final : mac::Sink {
             d.evicted_order = order;
             d.last = {};
             d.last_guide = false;
+            publish_snapshot();
         }
         for (const Callback& c : callbacks)
             if (callback_wants(c, CbType::Device, &d) && (c.kind == GameInputKindUnknown || (c.kind & kKinds)) &&
@@ -698,6 +876,7 @@ struct Hub final : mac::Sink {
             d = new Device(desc.kind == mac::PadKind::Keyboard ? Source::Keyboard : Source::Controller, key, desc);
             devices.push_back(d);
             d->handle = devices.size();
+            if (snapshot.load()) snap_add_device(d);
         }
         d->hw_present = true;
         if (d->source == Source::Keyboard) refresh_keyboard(now);
@@ -917,7 +1096,8 @@ void Device::SetRumbleState(const GameInputRumbleParams* params) {
         observer = h.rumble_observer;
     }
     if (observer) observer(handle, levels);
-    if (backend) backend->set_rumble(handle, levels);
+    if (backend && h.rumble_coalesce.load(std::memory_order_relaxed)) h.queue_rumble(this, backend, levels);
+    else if (backend) backend->set_rumble(handle, levels);
 }
 
 class Dispatcher final : public IGameInputDispatcher {
@@ -998,6 +1178,28 @@ HRESULT find_reading(IGameInputReading* ref, uint32_t kind, IGameInputDevice* de
         return GAMEINPUT_E_DEVICE_DISCONNECTED;
     const auto* reference = static_cast<Reading*>(ref);
     const uint64_t r = reference->order();
+    if (h.history_search.load(std::memory_order_relaxed)) {
+        uint64_t horizon = 0;
+        h.for_candidates(dev, [&](Device* d) { horizon = std::max(horizon, d->evicted_order); });
+        if (!dev || dev->source == Source::Aggregate) horizon = std::max(horizon, reference->device()->evicted_order);
+        if (forward ? horizon > r : horizon >= r) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
+        Reading* best = nullptr;
+        h.for_candidates(dev, [&](Device* d) {
+            if (forward) {
+                const auto it = std::upper_bound(d->history.begin(), d->history.end(), r,
+                                                 [](uint64_t v, const Reading* c) { return v < c->order(); });
+                if (it != d->history.end() && (!best || (*it)->order() < best->order())) best = *it;
+            } else {
+                const auto it = std::lower_bound(d->history.begin(), d->history.end(), r,
+                                                 [](const Reading* c, uint64_t v) { return c->order() < v; });
+                if (it != d->history.begin() && (!best || (*(it - 1))->order() > best->order())) best = *(it - 1);
+            }
+        });
+        if (!best) return GAMEINPUT_E_READING_NOT_FOUND;
+        best->AddRef();
+        *out = best;
+        return S_OK;
+    }
     std::vector<Device*> searched = h.candidates(dev);
     uint64_t horizon = 0;
     for (Device* d : searched) horizon = std::max(horizon, d->evicted_order);
@@ -1048,6 +1250,10 @@ public:
         *out = nullptr;
         Hub& h = hub();
         if (!h.kind_matches(kind)) return GAMEINPUT_E_READING_NOT_FOUND;
+        if (h.snapshot.load(std::memory_order_acquire)) {
+            HRESULT hr = S_OK;
+            if (h.snapshot_reading(device, out, &hr)) return hr;
+        }
         std::lock_guard lock(h.mu);
         Device* dev = resolve(device);
         if (device && !dev) return GAMEINPUT_E_DEVICE_NOT_FOUND;
@@ -1313,6 +1519,9 @@ MacInput* served() {
                                                   : ", alongside the keyboard pad, the mouse and real controllers");
             }
             if (use_backend && !h.backend) h.backend = mac::make_gc_backend();
+            if (rt::gdk::env_switch("GTA6RT_GDK_INPUT_SNAPSHOT")) h.enable_snapshot();
+            h.rumble_coalesce.store(rt::gdk::env_switch("GTA6RT_GDK_INPUT_RUMBLE_COALESCE"));
+            h.history_search.store(rt::gdk::env_switch("GTA6RT_GDK_INPUT_HISTORY_SEARCH"));
         }
         mac::Backend* backend;
         {

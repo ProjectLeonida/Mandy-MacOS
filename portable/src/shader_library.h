@@ -16,6 +16,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,9 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace leonida {
 
@@ -913,6 +917,256 @@ inline bool descriptor_hash_kind_from_env(const char* value, DescriptorHashKind*
     return false;
 }
 
+class ShaderIndexCache {
+public:
+    struct Parsed {
+        ShaderEntry entry;
+        bool by_fssm = false;
+        bool by_fspx = false;
+        bool fmix = false;
+    };
+
+    static bool enabled() {
+        const char* v = std::getenv("GTA6RT_HOST_SHADER_INDEX_CACHE");
+        return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0);
+    }
+
+    struct Stamp {
+        std::uint64_t size = 0;
+        std::uint64_t mtime_ns = 0;
+        std::uint64_t inode = 0;
+    };
+
+    static bool stamp_of(const std::filesystem::path& file, Stamp* out) {
+        struct stat st {};
+        if (::stat(file.c_str(), &st) != 0) return false;
+        out->size = static_cast<std::uint64_t>(st.st_size);
+#if defined(__APPLE__)
+        out->mtime_ns = static_cast<std::uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ull + st.st_mtimespec.tv_nsec;
+#else
+        out->mtime_ns = static_cast<std::uint64_t>(st.st_mtim.tv_sec) * 1000000000ull + st.st_mtim.tv_nsec;
+#endif
+        out->inode = static_cast<std::uint64_t>(st.st_ino);
+        return true;
+    }
+
+    static std::uint64_t fnv64(std::string_view bytes, std::uint64_t h = 0xcbf29ce484222325ull) {
+        for (const unsigned char c : bytes) h = (h ^ c) * 0x100000001b3ull;
+        return h;
+    }
+
+    static std::vector<std::filesystem::path> locations(const std::filesystem::path& index) {
+        std::vector<std::filesystem::path> out;
+        out.push_back(std::filesystem::path(index.string() + ".gta6rt-cache"));
+        if (const char* dir = std::getenv("GTA6RT_HOST_SHADER_INDEX_CACHE_DIR"); dir && *dir)
+            out.insert(out.begin(), std::filesystem::path(dir) / name_for(index));
+        const char* tmp = std::getenv("TMPDIR");
+        out.push_back(std::filesystem::path(tmp && *tmp ? tmp : "/tmp") / name_for(index));
+        return out;
+    }
+
+    static bool read_file(const std::filesystem::path& file, std::string* out) {
+        FILE* f = std::fopen(file.c_str(), "rb");
+        if (!f) return false;
+        struct stat st {};
+        if (::fstat(fileno(f), &st) != 0 || st.st_size < 0) {
+            std::fclose(f);
+            return false;
+        }
+        out->resize(static_cast<std::size_t>(st.st_size));
+        const std::size_t got = out->empty() ? 0 : std::fread(out->data(), 1, out->size(), f);
+        std::fclose(f);
+        if (got != out->size()) return false;
+        return true;
+    }
+
+    static bool load(const std::filesystem::path& index, const Stamp& stamp, const std::string& prefix,
+                     std::vector<Parsed>* out) {
+        for (const auto& where : locations(index)) {
+            std::string bytes;
+            if (!read_file(where, &bytes)) continue;
+            Reader r{bytes};
+            if (decode(r, index, stamp, prefix, out)) return true;
+            out->clear();
+        }
+        return false;
+    }
+
+    static void store(const std::filesystem::path& index, const Stamp& stamp, const std::string& prefix,
+                      const std::vector<Parsed>& parsed) {
+        std::string body;
+        put_u64(body, parsed.size());
+        for (const Parsed& p : parsed) put_entry(body, p);
+        std::string head = "G6SIDX02";
+        put_str(head, index.string());
+        put_str(head, prefix);
+        put_u64(head, stamp.size);
+        put_u64(head, stamp.mtime_ns);
+        put_u64(head, stamp.inode);
+        put_u64(head, body.size());
+        put_u64(head, fnv64(body));
+        const std::string bytes = head + body;
+        for (const auto& where : locations(index)) {
+            const std::string tmp = where.string() + "." + std::to_string(::getpid()) + ".tmp";
+            FILE* f = std::fopen(tmp.c_str(), "wb");
+            if (!f) continue;
+            const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+            if (std::fclose(f) == 0 && ok && std::rename(tmp.c_str(), where.c_str()) == 0) return;
+            std::remove(tmp.c_str());
+        }
+    }
+
+private:
+    static std::string name_for(const std::filesystem::path& index) {
+        char name[64];
+        std::snprintf(name, sizeof name, "gta6rt-shader-index-%016llx.bin",
+                      static_cast<unsigned long long>(fnv64(index.string())));
+        return name;
+    }
+
+    struct Reader {
+        std::string_view bytes;
+        std::size_t at = 0;
+        bool ok = true;
+        std::uint64_t u64() {
+            if (bytes.size() - at < 8) {
+                ok = false;
+                return 0;
+            }
+            std::uint64_t v;
+            std::memcpy(&v, bytes.data() + at, 8);
+            at += 8;
+            return v;
+        }
+        std::uint32_t u32() {
+            if (bytes.size() - at < 4) {
+                ok = false;
+                return 0;
+            }
+            std::uint32_t v;
+            std::memcpy(&v, bytes.data() + at, 4);
+            at += 4;
+            return v;
+        }
+        std::string str() {
+            const std::uint32_t n = u32();
+            if (!ok || bytes.size() - at < n) {
+                ok = false;
+                return {};
+            }
+            std::string v(bytes.substr(at, n));
+            at += n;
+            return v;
+        }
+    };
+
+    static void put_u64(std::string& out, std::uint64_t v) { out.append(reinterpret_cast<const char*>(&v), 8); }
+    static void put_u32(std::string& out, std::uint32_t v) { out.append(reinterpret_cast<const char*>(&v), 4); }
+    static void put_str(std::string& out, std::string_view v) {
+        put_u32(out, static_cast<std::uint32_t>(v.size()));
+        out.append(v);
+    }
+
+    static void put_entry(std::string& out, const Parsed& p) {
+        const ShaderEntry& e = p.entry;
+        put_u32(out, (p.by_fssm ? 1u : 0u) | (p.by_fspx ? 2u : 0u) | (p.fmix ? 4u : 0u) | (e.uses_code_base ? 8u : 0u) |
+                         (e.code_base_known ? 16u : 0u) | (e.wave64 ? 32u : 0u) | (e.graphics_root_window ? 64u : 0u));
+        for (const std::string* v : {&e.name, &e.spv_file, &e.stage, &e.fssm_sha256, &e.fspx_code_sha256,
+                                     &e.fspx_state_sha256, &e.wave64_exchange, &e.wave64_graphics})
+            put_str(out, *v);
+        put_u64(out, e.binding_count);
+        for (std::uint32_t v : {e.push_constant_bytes, e.local_size[0], e.local_size[1], e.local_size[2], e.lds_bytes,
+                                e.subgroup_size, e.max_vertices, e.max_primitives})
+            put_u32(out, v);
+        put_u32(out, static_cast<std::uint32_t>(e.input_signature.size()));
+        for (const SignatureElement& s : e.input_signature) {
+            put_str(out, s.semantic);
+            put_u32(out, s.semantic_index);
+            put_u32(out, s.register_index);
+            put_u32(out, s.system_value);
+            put_str(out, s.component_type);
+        }
+        for (const std::vector<std::uint32_t>* list : {&e.inputs, &e.outputs}) {
+            put_u32(out, static_cast<std::uint32_t>(list->size()));
+            for (std::uint32_t v : *list) put_u32(out, v);
+        }
+        put_u32(out, static_cast<std::uint32_t>(e.f16_halves.size()));
+        for (const auto& [param, halves] : e.f16_halves) {
+            put_u32(out, param);
+            put_u32(out, halves[0]);
+            put_u32(out, halves[1]);
+        }
+        put_u32(out, static_cast<std::uint32_t>(e.literal_samplers.size()));
+        for (const auto& words : e.literal_samplers)
+            for (std::uint32_t w : words) put_u32(out, w);
+    }
+
+    static bool get_entry(Reader& r, Parsed* p) {
+        ShaderEntry& e = p->entry;
+        const std::uint32_t flags = r.u32();
+        p->by_fssm = flags & 1u;
+        p->by_fspx = flags & 2u;
+        p->fmix = flags & 4u;
+        e.uses_code_base = flags & 8u;
+        e.code_base_known = flags & 16u;
+        e.wave64 = flags & 32u;
+        e.graphics_root_window = flags & 64u;
+        for (std::string* v : {&e.name, &e.spv_file, &e.stage, &e.fssm_sha256, &e.fspx_code_sha256, &e.fspx_state_sha256,
+                               &e.wave64_exchange, &e.wave64_graphics})
+            *v = r.str();
+        e.binding_count = static_cast<std::size_t>(r.u64());
+        for (std::uint32_t* v : {&e.push_constant_bytes, &e.local_size[0], &e.local_size[1], &e.local_size[2], &e.lds_bytes,
+                                 &e.subgroup_size, &e.max_vertices, &e.max_primitives})
+            *v = r.u32();
+        const std::uint32_t signature = r.u32();
+        if (!r.ok || signature > r.bytes.size()) return false;
+        e.input_signature.resize(signature);
+        for (SignatureElement& s : e.input_signature) {
+            s.semantic = r.str();
+            s.semantic_index = r.u32();
+            s.register_index = r.u32();
+            s.system_value = r.u32();
+            s.component_type = r.str();
+        }
+        for (std::vector<std::uint32_t>* list : {&e.inputs, &e.outputs}) {
+            const std::uint32_t n = r.u32();
+            if (!r.ok || n > r.bytes.size()) return false;
+            list->resize(n);
+            for (std::uint32_t& v : *list) v = r.u32();
+        }
+        const std::uint32_t halves = r.u32();
+        if (!r.ok || halves > r.bytes.size()) return false;
+        for (std::uint32_t i = 0; i < halves; ++i) {
+            const std::uint32_t param = r.u32();
+            const std::uint32_t lo = r.u32();
+            e.f16_halves[param] = {lo, r.u32()};
+        }
+        const std::uint32_t samplers = r.u32();
+        if (!r.ok || samplers > r.bytes.size()) return false;
+        e.literal_samplers.resize(samplers);
+        for (auto& words : e.literal_samplers)
+            for (std::uint32_t& w : words) w = r.u32();
+        return r.ok;
+    }
+
+    static bool decode(Reader& r, const std::filesystem::path& index, const Stamp& stamp, const std::string& prefix,
+                       std::vector<Parsed>* out) {
+        if (r.bytes.size() < 8 || r.bytes.substr(0, 8) != "G6SIDX02") return false;
+        r.at = 8;
+        if (r.str() != index.string() || r.str() != prefix) return false;
+        if (r.u64() != stamp.size || r.u64() != stamp.mtime_ns || r.u64() != stamp.inode) return false;
+        const std::uint64_t body_size = r.u64();
+        const std::uint64_t checksum = r.u64();
+        if (!r.ok || r.bytes.size() - r.at != body_size || fnv64(r.bytes.substr(r.at)) != checksum) return false;
+        const std::uint64_t count = r.u64();
+        if (!r.ok || count > r.bytes.size()) return false;
+        out->resize(static_cast<std::size_t>(count));
+        for (Parsed& p : *out)
+            if (!get_entry(r, &p)) return false;
+        return r.ok && r.at == r.bytes.size();
+    }
+};
+
 class ShaderLibrary {
 public:
     // Reads <dir>/index.json, then the indexes of the programs make_game.py translates from the package's DLLs and the
@@ -1138,32 +1392,64 @@ private:
 
     // Reads <dir>/index.json. With an empty prefix it replaces what was loaded (the main index); with a prefix it
     // adds its entries under "<prefix><name>", the path of their modules relative to the main folder.
+    void reset_for_main(const std::filesystem::path& dir) {
+        dir_ = dir;
+        entries_.clear();
+        fspx_entries_.clear();
+        count_ = 0;
+        fspx_count_ = 0;
+        fspx_compute_count_ = 0;
+        fspx_gfx_count_ = 0;
+        bvh_count_ = 0;
+        exe_count_ = 0;
+        descriptor_hash_census_ = {};
+    }
+
+    void add_entry(ShaderEntry&& e, bool by_fssm, bool by_fspx, bool fmix, const std::string& prefix) {
+        if (fmix) ++descriptor_hash_census_.fnv1a_fmix32;
+        else ++descriptor_hash_census_.fnv1a;
+        if (by_fspx) fspx_entries_[{e.stage, e.fspx_code_sha256}].push_back(e);
+        if (by_fssm) entries_[{e.stage, e.fssm_sha256}].push_back(std::move(e));
+        if (by_fspx && (prefix == "fspx/" || prefix == "library/")) ++fspx_count_;
+        if (by_fspx && prefix == "fspx_compute/") ++fspx_compute_count_;
+        if (by_fspx && prefix == "fspx_gfx/") ++fspx_gfx_count_;
+        if (prefix == "bvh/") ++bvh_count_;
+        if (prefix == "exe/") ++exe_count_;
+        ++count_;
+    }
+
     template<typename Fail>
     bool load_index(const std::filesystem::path& dir, const std::string& prefix, Fail&& fail) {
         const auto index = dir / "index.json";
-        std::ifstream file(index, std::ios::binary);
-        if (!file) {
-            const auto path = index.u8string();
-            return fail("cannot open " + std::string(path.begin(), path.end()));
+        const bool cached = ShaderIndexCache::enabled();
+        ShaderIndexCache::Stamp stamp;
+        std::string text;
+        if (cached) {
+            std::vector<ShaderIndexCache::Parsed> parsed;
+            if (ShaderIndexCache::stamp_of(index, &stamp) && ShaderIndexCache::load(index, stamp, prefix, &parsed)) {
+                if (prefix.empty()) reset_for_main(dir);
+                for (ShaderIndexCache::Parsed& p : parsed) add_entry(std::move(p.entry), p.by_fssm, p.by_fspx, p.fmix, prefix);
+                return true;
+            }
+            if (!ShaderIndexCache::read_file(index, &text)) {
+                const auto path = index.u8string();
+                return fail("cannot open " + std::string(path.begin(), path.end()));
+            }
+        } else {
+            std::ifstream file(index, std::ios::binary);
+            if (!file) {
+                const auto path = index.u8string();
+                return fail("cannot open " + std::string(path.begin(), path.end()));
+            }
+            text.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         }
-        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         constexpr std::string_view utf8_bom = "\xef\xbb\xbf";
         std::string_view json(text);
         if (json.starts_with(utf8_bom)) json.remove_prefix(utf8_bom.size());
         Json root;
         if (!JsonReader(json).parse(root) || root.kind != Json::Kind::object) return fail("index.json is not a JSON object");
-        if (prefix.empty()) {
-            dir_ = dir;
-            entries_.clear();
-            fspx_entries_.clear();
-            count_ = 0;
-            fspx_count_ = 0;
-            fspx_compute_count_ = 0;
-            fspx_gfx_count_ = 0;
-            bvh_count_ = 0;
-            exe_count_ = 0;
-            descriptor_hash_census_ = {};
-        }
+        std::vector<ShaderIndexCache::Parsed> record;
+        if (prefix.empty()) reset_for_main(dir);
         for (const auto& [name, meta] : root.object) {
             const Json* hash = meta.find("fssm_sha256");
             const Json* code_hash = meta.find("fspx_code_sha256");
@@ -1253,20 +1539,15 @@ private:
             e.max_primitives = u32(meta.find("max_primitives"));
             // Which finalizer this module's shader probes the descriptor table with (descriptor_table.h). Absent, or not
             // a kind this runtime knows, is the old bare FNV-1a.
-            if (const Json* dh = meta.find("descriptor_hash");
-                dh && dh->kind == Json::Kind::string && dh->string == "fnv1a_fmix32")
-                ++descriptor_hash_census_.fnv1a_fmix32;
-            else
-                ++descriptor_hash_census_.fnv1a;
-            if (by_fspx) fspx_entries_[{e.stage, e.fspx_code_sha256}].push_back(e);
-            if (by_fssm) entries_[{e.stage, e.fssm_sha256}].push_back(std::move(e));
-            if (by_fspx && (prefix == "fspx/" || prefix == "library/")) ++fspx_count_;
-            if (by_fspx && prefix == "fspx_compute/") ++fspx_compute_count_;
-            if (by_fspx && prefix == "fspx_gfx/") ++fspx_gfx_count_;
-            if (prefix == "bvh/") ++bvh_count_;
-            if (prefix == "exe/") ++exe_count_;
-            ++count_;
+            const Json* dh = meta.find("descriptor_hash");
+            const bool fmix = dh && dh->kind == Json::Kind::string && dh->string == "fnv1a_fmix32";
+            if (cached) record.push_back({e, by_fssm, by_fspx, fmix});
+            add_entry(std::move(e), by_fssm, by_fspx, fmix, prefix);
         }
+        ShaderIndexCache::Stamp after;
+        if (cached && stamp.size == text.size() && ShaderIndexCache::stamp_of(index, &after) && after.size == stamp.size &&
+            after.mtime_ns == stamp.mtime_ns && after.inode == stamp.inode)
+            ShaderIndexCache::store(index, stamp, prefix, record);
         return true;
     }
 
