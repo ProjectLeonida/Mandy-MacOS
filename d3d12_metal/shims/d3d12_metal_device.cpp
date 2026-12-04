@@ -5675,6 +5675,11 @@ struct DeviceState {
         SlotBits empty_slots;
         std::uint32_t next_empty = 0;
         std::size_t retry_at = 0;  // where retry_console_slots goes on
+        // sweep_retired_tsharps: T#s retired textures lost, being looked for (now) and logged since (next)
+        std::unordered_set<std::uint64_t> retired_now, retired_next;
+        std::vector<std::uint64_t> retired_filter;  // one bit per hash value mod 2^16 of retired_now
+        std::uint64_t retired_seen = 0;
+        std::size_t retired_at = 0, retired_left = 0;
         // scan_console_heap: per 4 KiB page, zero in the copies already; the ranges it copied this time; counters
         std::vector<std::uint8_t> scan_zero;
         std::vector<std::pair<std::size_t, std::size_t>> scan_changed;
@@ -6068,6 +6073,75 @@ struct DeviceState {
         heap.retried += visited;
     }
 
+    // GTA6RT_METAL_TITLE_RETIRE_USED=2: the slots of a resource heap holding a T# whose hash-table entry an overlap
+    // retirement erased (forget_retired_image) go on the retry list. A sweep visits every slot once, at most
+    // retire_sweep_slots a refresh; T#s logged during a sweep wait for the next one.
+    void sweep_retired_tsharps(ConsoleHeap& heap) {
+        if (!retire_requeue_on() || !heap.resource_heap || !heap.previous) return;
+        const std::size_t slots = std::min<std::size_t>(std::size_t(heap.bytes / kDescriptorSize), heap.retry.size());
+        if (!slots) return;
+        {
+            std::lock_guard ring(retired_mutex);
+            if (retired_written - heap.retired_seen > kRetiredRing) heap.retired_seen = retired_written - kRetiredRing;
+            for (; heap.retired_seen < retired_written; ++heap.retired_seen)
+                heap.retired_next.insert(retired_ring[heap.retired_seen % kRetiredRing]);
+        }
+        if (heap.retired_now.empty()) {
+            if (heap.retired_next.empty()) return;
+            heap.retired_now.swap(heap.retired_next);
+            heap.retired_left = slots;
+            heap.retired_filter.assign(1024, 0);
+            for (const std::uint64_t h : heap.retired_now) heap.retired_filter[(h >> 6) & 1023] |= 1ull << (h & 63);
+        }
+        const std::size_t n = std::min(heap.retired_left, retire_sweep_slots());
+        std::size_t slot = heap.retired_at < slots ? heap.retired_at : 0;
+        std::uint64_t matched = 0, queued = 0;
+        for (std::size_t i = 0; i < n; ++i, ++slot) {
+            if (slot >= slots) slot = 0;
+            const auto* w = reinterpret_cast<const std::uint32_t*>(heap.previous + slot * kDescriptorSize);
+            if (!(w[3] >> 30)) continue;
+            const std::uint64_t h = vsharp_memo_hash(w);
+            if (!((heap.retired_filter[(h >> 6) & 1023] >> (h & 63)) & 1) || !heap.retired_now.count(h)) continue;
+            ++matched;
+            if (heap.retry[slot]) continue;
+            heap.retry[slot] = 1;
+            heap.retries.push_back(std::uint32_t(slot));
+            ++queued;
+        }
+        heap.retired_at = slot;
+        heap.retired_left -= n;
+        if (!heap.retired_left) heap.retired_now.clear();
+        retire_census.matched.fetch_add(matched, std::memory_order_relaxed);
+        retire_census.queued.fetch_add(queued, std::memory_order_relaxed);
+    }
+
+    void retire_census_report() {
+        if (!retire_census_on() && !retire_used_on()) return;
+        static std::chrono::steady_clock::time_point last{};
+        static std::uint64_t before[9] = {};
+        const auto now = std::chrono::steady_clock::now();
+        if (last != std::chrono::steady_clock::time_point{} && now - last < std::chrono::seconds(10)) return;
+        last = now;
+        const RetireCensus& c = retire_census;
+        const std::uint64_t v[9] = {c.retired.load(), c.named.load(), c.keyed.load(), c.keys.load(), c.kept.load(),
+                                    c.logged.load(), c.matched.load(), c.queued.load(), c.misses.load()};
+        std::uint64_t d[9];
+        for (int i = 0; i < 9; ++i) d[i] = v[i] - before[i], before[i] = v[i];
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: title textures retired by an overlap (last 10 s / all; "
+                     "GTA6RT_METAL_TITLE_RETIRE_USED %d): "
+                     "%llu/%llu, named by a title T# %llu/%llu, with hash-table T#s %llu/%llu (%llu/%llu T#s); kept "
+                     "by their used levels %llu/%llu; T#s logged %llu/%llu, heap slots holding one %llu/%llu, queued "
+                     "for a retry %llu/%llu; T# misses at a retired texture's address %llu/%llu\n",
+                     retire_used_level(), (unsigned long long)d[0], (unsigned long long)v[0],
+                     (unsigned long long)d[1], (unsigned long long)v[1], (unsigned long long)d[2],
+                     (unsigned long long)v[2], (unsigned long long)d[3], (unsigned long long)v[3],
+                     (unsigned long long)d[4], (unsigned long long)v[4], (unsigned long long)d[5],
+                     (unsigned long long)v[5], (unsigned long long)d[6], (unsigned long long)v[6],
+                     (unsigned long long)d[7], (unsigned long long)v[7], (unsigned long long)d[8],
+                     (unsigned long long)v[8]);
+    }
+
     void note_refused_tsharp(ConsoleHeap& heap, std::size_t offset, const leonida::gfx10::ImageWords& words,
                              const char* why) {
         unbound_tsharp_tracker().note(heap.console_va, offset, words, why);
@@ -6418,8 +6492,10 @@ struct DeviceState {
                 }
             }
         }
+        sweep_retired_tsharps(heap);
         if (!heap.retries.empty()) retry_console_slots(heap);
         wake_report(heap);
+        retire_census_report();
         const auto t3 = clock::now();
         heap.pages_ms += ms(t0, t1);
         heap.fix_ms += ms(t1, t2);
@@ -7655,6 +7731,87 @@ struct DeviceState {
             release(entry);
             return true;
         });
+    }
+
+    // GTA6RT_METAL_TITLE_RETIRE_USED (off; 1 or 2). A title texture retired because a newer one overlaps it
+    // (Device::retire_overlapped_title_textures) loses its T#s' hash-table entries at once, but a console heap slot is
+    // fixed again only when the title rewrites it: a T# bound before the retirement and still in use reads the fallback
+    // (black) for as long as its slot keeps the same words. 1: the overlap test measures a texture below the new one by
+    // the levels its T#s or views name (Device::retire_used_span). 2: also, the T#s a retirement erases are logged here
+    // and every resource heap sweeps its slots for them (sweep_retired_tsharps), queueing each one found for a retry,
+    // where it finds the texture now at its address or gets one made (make_orphan_textures); this also wakes T#s the
+    // title no longer samples.
+    static int retire_used_level() {
+        static const int level = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_RETIRE_USED");
+            return v && *v ? std::clamp(std::atoi(v), 0, 2) : 0;
+        }();
+        return level;
+    }
+    static bool retire_used_on() { return retire_used_level() > 0; }
+    static bool retire_requeue_on() { return retire_used_level() > 1; }
+    // GTA6RT_METAL_RETIRE_CENSUS=1 (off): diagnostics only, a line every 10 s (retire_census_report).
+    static bool retire_census_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_RETIRE_CENSUS");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+    // GTA6RT_METAL_TITLE_RETIRE_SWEEP: slots a resource heap's refresh compares with the logged T#s (32768).
+    static std::size_t retire_sweep_slots() {
+        static const std::size_t n = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_RETIRE_SWEEP");
+            const unsigned long long x = v && *v ? std::strtoull(v, nullptr, 10) : 32768ull;
+            return std::size_t(std::max(1024ull, x));
+        }();
+        return n;
+    }
+    struct RetireCensus {
+        std::atomic<std::uint64_t> retired{0}, named{0}, keyed{0}, keys{0}, kept{0}, logged{0}, matched{0},
+            queued{0}, misses{0};
+    };
+    RetireCensus retire_census;
+    static constexpr std::size_t kRetiredRing = std::size_t(1) << 16;
+    std::mutex retired_mutex;  // a leaf lock: retired_ring, retired_written
+    std::vector<std::uint64_t> retired_ring;
+    std::uint64_t retired_written = 0;
+    std::unordered_set<std::uint64_t> retired_addresses;  // descriptor_mutex; census of T# misses there
+
+    // forget_image for a title texture retired by an overlap; `named`: a title-built T# had named it.
+    void forget_retired_image(std::uint64_t address, bool named) {
+        const bool log = retire_requeue_on(), census = retire_census_on() || retire_used_on();
+        std::lock_guard lock(descriptor_mutex);
+        if (log || census) {
+            const auto [first, last] = image_keys.equal_range(address);
+            std::uint64_t keys = 0;
+            std::vector<std::uint64_t> hashes;
+            for (auto it = first; it != last; ++it, ++keys)
+                if (log) hashes.push_back(vsharp_memo_hash(it->second.data()));
+            if (!hashes.empty()) {
+                std::lock_guard ring(retired_mutex);
+                if (retired_ring.size() != kRetiredRing) retired_ring.assign(kRetiredRing, 0);
+                for (const std::uint64_t h : hashes) retired_ring[retired_written++ % kRetiredRing] = h;
+                retire_census.logged.fetch_add(hashes.size(), std::memory_order_relaxed);
+            }
+            retire_census.retired.fetch_add(1, std::memory_order_relaxed);
+            retire_census.named.fetch_add(named, std::memory_order_relaxed);
+            retire_census.keyed.fetch_add(keys != 0, std::memory_order_relaxed);
+            retire_census.keys.fetch_add(keys, std::memory_order_relaxed);
+            if (census) {
+                if (retired_addresses.size() >= (std::size_t(1) << 16)) retired_addresses.clear();
+                retired_addresses.insert(address);
+            }
+        }
+        images_by_address.erase(address);
+        forget_image_views_locked(address);
+    }
+    // descriptor_mutex held: a T# that found no texture at its address.
+    void note_retired_miss(std::uint64_t address) {
+        if (retired_addresses.empty()) return;
+        const std::uint64_t other = leonida::title_gpu_views::other_view(address);
+        if (retired_addresses.erase(address) || (other && retired_addresses.erase(other)))
+            retire_census.misses.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Every view of the image at `address` made again over `texture` (a title texture whose Metal texture now holds
@@ -11786,6 +11943,7 @@ struct TitleTexture {
     bool base_floor_made = false;    // made from a title-built T# (make_orphan_textures)
     std::uint64_t twin_of = 0;       // a format twin (GTA6RT_METAL_TSHARP_TWINS): the registered texture's address
     std::uint64_t twin_base_fills = 0;  // the registered texture's fills when the twin was last filled
+    std::uint32_t view_base = ~0u;   // the lowest first level its slot-70 views named (GTA6RT_METAL_TITLE_RETIRE_USED)
     std::uint64_t readable_span() const { return layout.layout.size - std::min(short_tail, layout.layout.size); }
 };
 
@@ -12133,6 +12291,7 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
         }
         if (!owner) {
             if (why) *why = "no texture at T# address";
+            device.note_retired_miss(image.address);
             note_tsharp_miss(image.address, words);
             return TitleImage::unknown;
         }
@@ -15358,6 +15517,7 @@ private:
         } else {
             t = make_title_texture(d, words, srv, address, {});
         }
+        if (t) t->view_base = std::min(t->view_base, view_first_level(srv));
         return t && write(*t);
     }
 
@@ -15476,6 +15636,9 @@ private:
     // for a slot-70 view over bytes that a newer texture now occupies (another made image or a slot-133 placement
     // overlapping its range at another address) shows what is no longer there: it is retired (its T#s leave the hash
     // table now, the image goes once the queues passed what was submitted). LEONIDA_TITLE_OVERLAP_RETIRE=0: kept.
+    // GTA6RT_METAL_TITLE_RETIRE_USED: a texture below `address` whose T#s use levels that end before it is kept (the
+    // title packs streamed textures behind another's used levels, as make_orphan_textures' overlap test already
+    // assumes); =2 also looks for the T#s of a retired one in the heaps again (DeviceState::forget_retired_image).
     // Caller holds title_texture_mutex.
     void retire_overlapped_title_textures(std::uint64_t address, std::uint64_t span, const char* by) {
         static const bool on = [] {
@@ -15483,11 +15646,18 @@ private:
             return !v || std::strcmp(v, "0");
         }();
         if (!on || !span) return;
+        const bool used_rule = DeviceState::retire_used_on();
         auto& textures = state_.title_textures;
         const std::uint64_t from = address > max_title_span_ ? address - max_title_span_ : 0;
         for (auto it = textures.lower_bound(from); it != textures.end() && it->first < address + span;) {
             TitleTexture& t = *it->second;
             if (it->first == address || !t.owned || !t.resource || it->first + t.span <= address) {
+                ++it;
+                continue;
+            }
+            if (used_rule && it->first < address &&
+                it->first + std::max<std::uint64_t>(retire_used_span(t), 1) <= address) {
+                state_.retire_census.kept.fetch_add(1, std::memory_order_relaxed);
                 ++it;
                 continue;
             }
@@ -15503,17 +15673,21 @@ private:
                              static_cast<unsigned long long>(t.resource->desc().Width), t.resource->desc().Height,
                              int(t.resource->desc().Format), by, static_cast<unsigned long long>(address),
                              static_cast<unsigned long long>(span));
-            retire_title_texture(t);
+            retire_title_texture(t, true);
             it = textures.erase(it);
         }
     }
     std::uint64_t max_title_span_ = 0, overlap_retired_ = 0, overlap_retired_bytes_ = 0;
 
-    void retire_title_texture(TitleTexture& t) {
+    // overlapped: retired by retire_overlapped_title_textures (DeviceState::forget_retired_image).
+    void retire_title_texture(TitleTexture& t, bool overlapped = false) {
         if (!t.owned || !t.resource) return;
         // Its T#s leave the hash table now (a later texture at the address takes them over); the image itself goes
         // once every queue completed what it had submitted by now.
-        if (t.resource->image_address()) state_.forget_image(t.resource->image_address());
+        if (const std::uint64_t image = t.resource->image_address(); image && overlapped)
+            state_.forget_retired_image(image, t.resource->tsharp_base() != ~0u);
+        else if (image)
+            state_.forget_image(image);
         retired_backing_ += t.resource->image_backing_bytes();
         retired_title_textures_.emplace_back(state_.context->submitted(), t.resource);
         t.resource = nullptr;
@@ -16522,6 +16696,26 @@ private:
         if (!b || b >= t.layout.layout.mips) return t.span;
         const auto& mip = t.layout.layout.plane[0].mips[b];
         return std::min<std::uint64_t>(t.span, mip.offset + mip.size);
+    }
+    // used_span for retire_overlapped_title_textures: with no title-built T# naming it yet, the lowest first level of
+    // its slot-70 views stands for the T#'s BASE_LEVEL (the layer wrote that level into those views' T#s).
+    static std::uint64_t retire_used_span(const TitleTexture& t) {
+        if (!t.resource || t.resource->tsharp_base() != ~0u || t.view_base == ~0u || !t.view_base ||
+            !t.layout_known || t.gpu_written || t.layout.array != 1 ||
+            t.layout.layout.dimension == rt::xg_xs::kTexture3D)
+            return used_span(t);
+        const std::uint32_t b = std::max(t.resident_mip, t.view_base);
+        if (b >= t.layout.layout.mips) return t.span;
+        const auto& mip = t.layout.layout.plane[0].mips[b];
+        return std::min<std::uint64_t>(t.span, mip.offset + mip.size);
+    }
+    // The first level a slot-70 view names (MostDetailedMip, raised by a whole ResourceMinLODClamp); 0 for other kinds.
+    static std::uint32_t view_first_level(const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) {
+        if (srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D) return 0;
+        std::uint32_t level = srv.Texture2D.MostDetailedMip;
+        const float clamp = srv.Texture2D.ResourceMinLODClamp;
+        if (clamp >= 1.0f && clamp < 16.0f) level = std::max(level, std::uint32_t(clamp));
+        return std::min<std::uint32_t>(level, 15);
     }
 
     TitleTexture* registered_at(std::uint64_t address) {
