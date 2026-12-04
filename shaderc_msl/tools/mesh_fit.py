@@ -95,7 +95,9 @@ def ps_reads(path):
             v = words[i + k]
             if v in loaded:
                 width[loaded[v]] = 4
-    return width
+    import shaderc_msl
+    links = shaderc_msl.ps_input_links(path, words)
+    return {links.get(loc, loc): w for loc, w in width.items()}
 
 
 def vertex_scalars(outs, drop=(), widths=None):

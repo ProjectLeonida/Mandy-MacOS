@@ -6,6 +6,7 @@ Recipe (version in RECIPE["version"]):
      split_bindings     always: set-0 binding b -> set 1 + b (one argument buffer per contract binding)
      lower_vertex_lane  vs whose code loads SubgroupLocalInvocationId, when vs_route == "lane"
      drop_outputs       ms (or vs) with a dead-output list from tools/mesh_fit.py
+     link_inputs        ps whose console attribute numbering differs from the producer's params (ps_input_links)
   2. spirv-cross --msl --msl-version 30100 --msl-argument-buffers --msl-argument-buffer-tier 1
                  --msl-device-argument-buffer 1..29 [--msl-vertex-for-tessellation when vs_route == "kernel"]
   3. metal -c -std=metal3.1 (timeout, then one -O0 retry), metallib
@@ -119,6 +120,10 @@ def prepare(words, stage, opts):
         passes.append({"pass": "x_buf_device", "x_buf_words": info["x_buf_words"], "binding": info["binding"]})
     w, r = spv.split_bindings(words)
     passes.append({"pass": "split_bindings", "moved": r["moved"]})
+    if opts.get("link_inputs") and stage == "ps":
+        w, r = spv.link_inputs(w, opts["link_inputs"])
+        if r["linked"]:
+            passes.append({"pass": "link_inputs", "locations": {str(k): v for k, v in r["linked"].items()}})
     if opts.get("dual_source") and stage == "ps":
         w, r = spv.dual_source(w)
         if r["moved"]:
@@ -582,10 +587,65 @@ def declared_output_variants(spv_path, opts):
     return opts
 
 
+def _input_registers(dxbc_path):
+    import struct
+    b = open(dxbc_path, "rb").read()
+    i = b.find(b"DXBC")
+    if i < 0:
+        return None
+    for o in struct.unpack_from("<%dI" % struct.unpack_from("<I", b, i + 28)[0], b, i + 32):
+        tag, size = b[i + o:i + o + 4], struct.unpack_from("<I", b, i + o + 4)[0]
+        if tag not in (b"ISGN", b"ISG1"):
+            continue
+        d = b[i + o + 8:i + o + 8 + size]
+        es, skip = (24, 0) if tag == b"ISGN" else (32, 4)
+        regs = {}
+        for k in range(struct.unpack_from("<I", d, 0)[0]):
+            _name, _si, sv, _ct, reg = struct.unpack_from("<5I", d, 8 + k * es + skip)
+            regs.setdefault(reg, set()).add(sv)
+        return regs
+    return None
+
+
+def ps_input_links(spv_path, words=None):
+    """{attribute: location} for a pixel shader whose console attribute numbering differs from its producer's param
+    numbering ({} otherwise). Attribute k reads the register its FSSM input record names (byte 1); producers export
+    one param per output register but SV_Position, in register order, so the param is that register's position among
+    the signature's registers other than SV_Position. Not applied with 16-bit records or inputs past the table."""
+    if os.environ.get("SHADERC_PS_LINK", "0") == "0":
+        return {}
+    dxbc = dxbc_of(spv_path)
+    stem = os.path.basename(dxbc)[:-5]
+    try:
+        blob = open(os.path.join(os.path.dirname(dxbc), "fssm", stem + ".fssm"), "rb").read()
+        regs = _input_registers(dxbc)
+    except (OSError, ValueError):
+        return {}
+    table, o = [], 0x138
+    while o + 8 <= len(blob) and blob[o] == 6:
+        table.append((blob[o + 1], blob[o + 7]))
+        o += 8
+    if not table or not regs or any(flags & 0x10 for _, flags in table):
+        return {}
+    order = sorted(r for r, svs in regs.items() if 1 not in svs)
+    if any(sem not in order for sem, _ in table):
+        return {}
+    links = {k: order.index(sem) for k, (sem, _) in enumerate(table)}
+    if len(set(links.values())) != len(links) or all(k == v for k, v in links.items()):
+        return {}
+    m = spv.Module(words if words is not None else spv.load(spv_path))
+    if any(d["sc"] == "in" and d["builtin"] is None and (d["location"] is None or d["location"] >= len(table))
+           for d in m.interface()):
+        return {}
+    return {k: v for k, v in links.items() if k != v}
+
+
 def compile_one(spv_path, stage, cas, translator, opts=None, tmp=None, keep_msl=False):
     opts = opts or {}
     if stage == "ps" and opts.get("declared_output_variants", True):
         opts = declared_output_variants(spv_path, opts)
+    if stage == "ps" and "link_inputs" not in opts:
+        opts = dict(opts, link_inputs=ps_input_links(spv_path))
     t_start = time.monotonic()
     raw = open(spv_path, "rb").read()
     words = list(spv.struct.unpack("<%dI" % (len(raw) // 4), raw))

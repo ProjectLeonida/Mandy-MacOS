@@ -5,6 +5,7 @@ Passes (each returns new words plus a report dict; all are no-ops when nothing a
   lower_vertex_lane   vertex shaders: SubgroupLocalInvocationId -> Private uint set to
                       OpGroupNonUniformIAdd(ExclusiveScan, 1) at entry (MSL: simd_prefix_exclusive_sum(1u))
   drop_outputs        mesh/vertex shaders: remove user outputs at the given locations (stores deleted)
+  link_inputs         fragment shaders: renumber user input locations (attribute -> producer param)
 """
 import struct
 
@@ -385,6 +386,26 @@ def drop_outputs(words, locations):
 
 
 DEC_INDEX = 32
+
+
+def link_inputs(words, locations):
+    """Fragment shaders: user input at Location k -> Location locations[k] (the producer param the console links
+    attribute k to). Returns words and the applied {old: new}."""
+    m = Module(words)
+    locations = {int(k): int(v) for k, v in locations.items()}
+    ins = {d["id"]: d["location"] for d in m.interface() if d["sc"] == "in" and d["builtin"] is None}
+    final = {loc: locations.get(loc, loc) for loc in ins.values()}
+    if m.model != "ps" or len(set(final.values())) != len(final):
+        return words, {"linked": {}}
+    out = list(words)
+    linked = {}
+    for v, loc in ins.items():
+        if loc in locations and locations[loc] != loc:
+            for k, args, pos in m.decor.get(v, []):
+                if k == DEC_LOCATION:
+                    out[pos + 3] = locations[loc]
+                    linked[loc] = locations[loc]
+    return out, {"linked": dict(sorted(linked.items()))}
 
 
 def dual_source(words):

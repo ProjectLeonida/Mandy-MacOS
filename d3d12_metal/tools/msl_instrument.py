@@ -51,6 +51,8 @@ def opts_from(meta):
             o["dual_source"] = True
         elif p["pass"] == "x_buf_device":
             o["x_buf_device"] = True
+        elif p["pass"] == "link_inputs":
+            o["link_inputs"] = {int(k): v for k, v in p["locations"].items()}
     return o
 
 
