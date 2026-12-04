@@ -140,6 +140,21 @@ def to_python(fn_text):
     if not m or lines[1] != "{" or lines[-1] != "}":
         raise ValueError("not a lookup function: " + lines[0][:120])
     args = re.findall(r"uint (\w+)", m.group(2)) + [m.group(4)]
+    # tmem's loop cap (a trip counter and "if (++trip > N) { break; }") is far above any probe length: not part of
+    # the lookup's answer, so it is left out of the model.
+    kept, i = lines[:2], 2
+    while i < len(lines) - 1:
+        t = lines[i].strip()
+        if re.match(r"uint spvLoopTrip\d+ = 0u;$", t):
+            i += 1
+            continue
+        if (re.match(r"if \(\+\+spvLoopTrip\d+ > \d+u\)$", t)
+                and [x.strip() for x in lines[i + 1:i + 4]] == ["{", "break;", "}"]):
+            i += 4
+            continue
+        kept.append(lines[i])
+        i += 1
+    lines = kept + [lines[-1]]
 
     def expr(e):
         e = re.sub(r"\b(\d+)u\b", r"U32(\1)", e)
