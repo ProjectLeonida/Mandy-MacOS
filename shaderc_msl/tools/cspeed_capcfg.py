@@ -10,6 +10,11 @@ tables) and one per 4-word window as an S# key (4 words + 4 x 0xffffffff).
 
   cspeed_capcfg.py kernel.metal capture.cap out_prefix [--index spirv/library/index.json] [--max-groups 65536]
 Writes out_prefix.json (bindings), out_prefix.heap (heap image), out_prefix.table (hash table words).
+
+CSCAP002 captures (capfile.py) name each table's user-data word: a table a word pair named (a 48-bit pointer) has
+both words rebased (the high word's low 16 bits, as the program forms the pointer), whatever the index calls them; a
+V# range kept in part is laid out with zeros after its captured bytes up to 16 MiB (a longer V# gets its record count
+cut to that). Version-1 captures are rebased as before (the index's ptr32_lo words).
 """
 import argparse, json, os, re, struct, sys
 
@@ -29,19 +34,16 @@ def fnv(words):
 
 
 def read_cap(path):
-    b = open(path, "rb").read()
-    assert b[:8] == b"CSCAP001", "not a capture"
-    at = 8
-    (n,) = struct.unpack_from("<I", b, at); at += 4
-    label = b[at:at + n].decode(); at += n
-    x, y, z, ind = struct.unpack_from("<4I", b, at); at += 16
-    ud = list(struct.unpack_from("<32I", b, at)); at += 128
-    (nr,) = struct.unpack_from("<I", b, at); at += 4
-    regions = []
-    for _ in range(nr):
-        va, size, kind = struct.unpack_from("<QQI", b, at); at += 20
-        regions.append({"va": va, "data": bytearray(b[at:at + size]), "kind": kind}); at += size
-    return {"label": label, "groups": [x, y, z], "indirect": ind, "user_data": ud, "regions": regions}
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import capfile
+    return capfile.read_cs(path)
+
+
+ROOM_MAX = 16 << 20
+
+
+def room(r):
+    return max(len(r["data"]), min(r.get("full", 0), ROOM_MAX))
 
 
 def valid_swizzle(w3):
@@ -113,24 +115,34 @@ def main():
     name = cap["label"].split(" ")[0].split("/")[-1]
     meta = json.load(open(a.index))[name]
     ptr_sgprs = [r["sgpr"] for r in meta["user_sgpr_reads"] if r["kind"] == "ptr32_lo"]
-    if any(r["kind"] not in ("ptr32_lo", "const32") for r in meta["user_sgpr_reads"]):
+    pair_sgprs = [r["sgpr"] for r in meta["user_sgpr_reads"] if r["kind"] == "ptr64_lo"]
+    if any(r["kind"] not in ("ptr32_lo", "ptr64_lo", "ptr64_hi", "const32") for r in meta["user_sgpr_reads"]):
         raise SystemExit("user sgpr kinds not handled: %r" % meta["user_sgpr_reads"])
+    if pair_sgprs and cap["version"] < 2:
+        raise SystemExit("the index reads s%s as 64-bit pointers: a version-1 capture read their tables at the 32-bit "
+                         "address; recapture (CSCAP002)" % pair_sgprs)
 
     regions = cap["regions"]
     layout, at = {}, VA0 + PAD
     for r in regions:
         layout[r["va"]] = at
-        at += (len(r["data"]) + PAD + 4095) & ~4095
+        at += (room(r) + PAD + 4095) & ~4095
     heap_bytes = at - VA0
     dummy = VA0
 
     def rebase(addr, size):
         for r in regions:
-            if r["kind"] == 1 and r["va"] == addr and len(r["data"]) >= size:
+            if r["kind"] == 1 and r["va"] == addr and room(r) >= size:
                 return layout[addr]
         return None
 
-    patched = uncaptured = 0
+    def partial(addr):
+        for r in regions:
+            if r["kind"] == 1 and r["va"] == addr and r.get("full", 0) > len(r["data"]):
+                return r
+        return None
+
+    patched = uncaptured = clamped = 0
     for r in regions:
         if r["kind"] != 0:
             continue
@@ -141,11 +153,16 @@ def main():
             if not v or v[0] < 0x10000:
                 continue
             new = rebase(v[0], (v[1] + 3) & ~3)
-            if new is None:
+            stride = (w[1] >> 16) & 0x3FFF
+            q = partial(v[0]) if new is None else None
+            if q is not None:
+                new = layout[q["va"]]
+                w[2] = min(w[2], (room(q) // stride) if stride else room(q))
+                clamped += 1
+            elif new is None:
                 if v[1] > (1 << 32):
                     continue
                 new = dummy
-                stride = (w[1] >> 16) & 0x3FFF
                 w[2] = min(w[2], (PAD // stride) if stride else PAD)
                 uncaptured += 1
             else:
@@ -156,7 +173,20 @@ def main():
 
     ud = list(cap["user_data"])
     tables = {r["va"]: r for r in regions if r["kind"] == 0}
+    paired = set()
+    for r in tables.values():
+        if r.get("pair"):
+            i, new = r["word"], layout[r["va"]]
+            ud[i] = (new & 0xFFFFFFFC) | (ud[i] & 3)
+            ud[i + 1] = (ud[i + 1] & 0xFFFF0000) | ((new >> 32) & 0xFFFF)
+            paired |= {i, i + 1}
+    for i in pair_sgprs:
+        if i not in paired:
+            raise SystemExit("the index reads s%d:s%d as a 64-bit pointer, but no captured table was named by that "
+                             "pair (its address was not proven memory in the title?)" % (i, i + 1))
     for i in ptr_sgprs:
+        if i in paired:
+            continue
         t = ud[i] & ~3
         if t in tables:
             ud[i] = layout[t] | (ud[i] & 3)
@@ -227,7 +257,9 @@ def main():
     json.dump(cfg, open(a.out + ".json", "w"))
     print(json.dumps({"label": cap["label"], "groups": cap["groups"], "used_groups": groups, "capped": capped,
                       "regions": len(regions), "tables": len(tables), "heap_mib": round(heap_bytes / 2**20, 1),
-                      "vsharps_rebased": patched, "vsharps_uncaptured": uncaptured, "tsharp_slots": len(slot_class) - 1,
+                      "vsharps_rebased": patched, "vsharps_uncaptured": uncaptured, "vsharps_clamped": clamped,
+                      "pairs_rebased": sorted(i for i in paired if i + 1 in paired), "capture_version": cap["version"],
+                      "tsharp_slots": len(slot_class) - 1,
                       "keys": len(keys), "keys_lost": lost, "arm_types": arm_types,
                       "bindings": [(b["index"], b["kind"], b.get("type"), b.get("elem"), b.get("write")) for b in binds]}))
     return 0

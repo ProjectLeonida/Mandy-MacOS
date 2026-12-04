@@ -6,6 +6,7 @@
 #include "metal_context.h"
 #include "metal_capture.h"
 #include "metal_rt_alias.h"
+#include "metal_xdxr_replay.h"
 #include "pcache.h"
 #include "present_dump.h"
 #include "gfx10_descriptors.h"
@@ -31,6 +32,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+namespace rt::xmem {  // shims_core/src/xmem.h: the title pool
+bool title_pool_view(std::uint64_t va, void** host, std::uint64_t* run_bytes);
+}
 
 namespace leonida {
 
@@ -921,9 +926,86 @@ private:
         });
         if (!ok) unsupported("upscale stage (marker without a usable frame)");
     }
-    void record(const BuildAccelerationStructure&) { unsupported("BuildRaytracingAccelerationStructure"); }
-    void record(const CopyAccelerationStructure&) { unsupported("CopyRaytracingAccelerationStructure"); }
-    void record(const AccelerationStructurePostbuild&) { unsupported("EmitRaytracingAccelerationStructurePostbuildInfo"); }
+    void record(const BuildAccelerationStructure& c) { xdxr(c, "BuildRaytracingAccelerationStructure"); }
+    void record(const CopyAccelerationStructure& c) { xdxr(c, "CopyRaytracingAccelerationStructure"); }
+    void record(const AccelerationStructurePostbuild& c) { xdxr(c, "EmitRaytracingAccelerationStructurePostbuildInfo"); }
+    // GTA6RT_METAL_RAYTRACING=1: XDXR records (metal_xdxr_replay.h). The builder binds its own pipeline.
+    template <class C>
+    void xdxr(const C& c, const char* name) {
+        if (!metal_xdxr::enabled()) return unsupported(name);
+        const char* why = metal_xdxr::record(context_, out_, temps_, c);
+        bound_compute_ = nullptr;
+        if (why) {
+            metal_xdxr::refused_replay(why);
+            unsupported(why);
+        }
+        metal_xdxr::summary();
+    }
+    // CopyMemoryToMemoryX by address (console list slot 62, GTA6RT_XS_SLOT_62=1): each end resolved as a view's address
+    // is (Replay::va: a layer buffer, else the window or pool chunk the alias table gives the title's memory), then
+    // checked to be that address's own memory: a buffer resource there, or title memory the GPU reaches in place (an
+    // in-place window, a title pool chunk). A source may also be a mirrored window (refreshed from the title's pages
+    // before each submission); a destination may not (the write would never reach the title). Else refused, loudly.
+    const char* copy_end_kind(std::uint64_t address, std::uint64_t bytes, const Resolved& r, bool write) {
+        ResourceId id = 0;
+        std::uint64_t start = 0, size = 0;
+        if (context_.buffer_resource_at(address, bytes, id, start, size, {})) {
+            std::uint64_t n = bytes, off = 0;
+            gpu::Buffer* b = nullptr;
+            return context_.buffer_at(address, n, b, off) && b == r.buffer && off == r.offset ? "a buffer resource" : nullptr;
+        }
+        if (const auto* cpu = static_cast<const std::uint8_t*>(r.buffer->cpu_pointer())) {
+            const std::uint64_t host = std::uint64_t(reinterpret_cast<std::uintptr_t>(cpu)) + r.offset;
+            if (host == address) return "title memory in place";
+            void* pool = nullptr;
+            std::uint64_t run = 0;
+            if (::rt::xmem::title_pool_view(address, &pool, &run) && run >= bytes &&
+                std::uint64_t(reinterpret_cast<std::uintptr_t>(pool)) == host)
+                return "a title pool chunk";
+        }
+        std::uint64_t shader = 0, avail = 0;
+        if (!write && title_va_aliases().range_of(address, shader, avail) && avail >= bytes) {
+            std::uint64_t n = bytes, off = 0;
+            gpu::Buffer* b = nullptr;
+            if (context_.buffer_at(shader, n, b, off) && b == r.buffer && off == r.offset && n >= bytes)
+                return "a mirrored window of title memory";
+        }
+        return nullptr;
+    }
+    void record(const CopyMemoryByAddress& c) {
+        static std::atomic<std::uint64_t> copied{0}, refused{0};
+        const auto refuse = [&](const char* why) {
+            const std::uint64_t n = refused.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8 || !(n & (n - 1)))
+                std::fprintf(stderr, "[rt] d3d12-metal: CopyMemoryToMemoryX 0x%llx <- 0x%llx (%llu bytes) not replayed: %s "
+                                     "(%llu refused, %llu copied so far)\n",
+                             static_cast<unsigned long long>(c.dst_va), static_cast<unsigned long long>(c.src_va),
+                             static_cast<unsigned long long>(c.bytes), why, static_cast<unsigned long long>(n),
+                             static_cast<unsigned long long>(copied.load(std::memory_order_relaxed)));
+            unsupported("CopyMemoryToMemoryX by address");
+        };
+        if (!c.bytes || c.dst_va > UINT64_MAX - c.bytes || c.src_va > UINT64_MAX - c.bytes) return refuse("an empty or wrapping range");
+        Resolved s, d;
+        if (!va(c.src_va, c.bytes, s, TitleVaAliases::root_view) || s.bytes < c.bytes || !s.buffer)
+            return refuse("no GPU memory holds the whole source");
+        if (!va(c.dst_va, c.bytes, d, TitleVaAliases::root_view) || d.bytes < c.bytes || !d.buffer)
+            return refuse("no GPU memory holds the whole destination");
+        const char* from = copy_end_kind(c.src_va, c.bytes, s, false);
+        if (!from) return refuse("the memory found for the source is not the source address's own");
+        const char* to = copy_end_kind(c.dst_va, c.bytes, d, true);
+        if (!to) return refuse("the destination resolves to no memory the title reads back (not a resource, not title "
+                               "memory in place or a pool chunk)");
+        if (d.buffer == s.buffer && d.offset < s.offset + c.bytes && s.offset < d.offset + c.bytes)
+            return refuse("source and destination overlap in one buffer");
+        out_.copy_buffer(d.buffer, d.offset, s.buffer, s.offset, c.bytes);
+        context_.stats().copies.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t n = copied.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || !(n & (n - 1)))
+            std::fprintf(stderr, "[rt] d3d12-metal: CopyMemoryToMemoryX 0x%llx <- 0x%llx (%llu bytes) replayed: destination "
+                                 "%s, source %s (%llu copied so far)\n",
+                         static_cast<unsigned long long>(c.dst_va), static_cast<unsigned long long>(c.src_va),
+                         static_cast<unsigned long long>(c.bytes), to, from, static_cast<unsigned long long>(n));
+    }
 
     using Work = MetalContext::Work;
     using Fate = MetalContext::Fate;
@@ -1160,6 +1242,78 @@ private:
         }
         return Fate::recorded;
     }
+    // What a capture may read, in this order: a layer buffer (the arena included), a title range the alias table maps
+    // to a layer buffer, title-pool memory (xmem's pool view), a title range the layer registered. capture_mapped says
+    // how many bytes from va on one of them proves (0: none, never read); capture_read reads only through the same.
+    struct CaptureTitles {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        bool loaded = false;
+    };
+    static std::uint64_t capture_pool(std::uint64_t va, std::uint64_t want, std::uint8_t* to) {
+        std::uint64_t got = 0;
+        for (int k = 0; got < want && k < 4096; ++k) {
+            void* host = nullptr;
+            std::uint64_t run = 0;
+            if (!::rt::xmem::title_pool_view(va + got, &host, &run) || !host || !run) break;
+            run = std::min(run, want - got);
+            if (to) std::memcpy(to + got, host, std::size_t(run));
+            got += run;
+        }
+        return got;
+    }
+    std::uint64_t capture_mapped(std::uint64_t va, std::uint64_t want, CaptureTitles& t) {
+        if (!va || !want || va >= (1ull << 47) || want > (1ull << 40)) return 0;
+        std::uint64_t n = want, off = 0;
+        gpu::Buffer* b = nullptr;
+        if (context_.buffer_at(va, n, b, off) && b && n) return n;
+        std::uint64_t shader = 0, avail = 0;
+        if (title_va_aliases().range_of(va, shader, avail) && shader != va) {
+            n = std::min(want, avail);
+            if (context_.buffer_at(shader, n, b, off) && b && n) return n;
+        }
+        if (const std::uint64_t pool = capture_pool(va, want, nullptr)) return pool;
+        if (!t.loaded) t.ranges = title_va_aliases().title_memory_ranges(), t.loaded = true;
+        auto it = std::upper_bound(t.ranges.begin(), t.ranges.end(), std::pair<std::uint64_t, std::uint64_t>(va, ~0ull));
+        if (it == t.ranges.begin()) return 0;
+        --it;
+        return va >= it->first && va < it->second ? std::min(want, it->second - va) : 0;
+    }
+    bool capture_read(std::uint64_t va, std::uint8_t* to, std::uint64_t bytes, CaptureTitles& t) {
+        const auto from_buffer = [&](std::uint64_t at, bool& found) {
+            std::uint64_t n = bytes, off = 0;
+            gpu::Buffer* b = nullptr;
+            found = context_.buffer_at(at, n, b, off) && b && n;
+            if (!found || n < bytes || !b->cpu_pointer()) return false;
+            std::memcpy(to, static_cast<const std::uint8_t*>(b->cpu_pointer()) + off, std::size_t(bytes));
+            return true;
+        };
+        bool found = false;
+        const bool ok = from_buffer(va, found);
+        if (found) return ok;
+        std::uint64_t shader = 0, avail = 0;
+        if (title_va_aliases().range_of(va, shader, avail) && shader != va && avail >= bytes) {
+            if (from_buffer(shader, found)) return true;
+            if (found) return false;
+        }
+        if (capture_pool(va, bytes, nullptr) >= bytes) return capture_pool(va, bytes, to) >= bytes;
+        if (capture_mapped(va, bytes, t) < bytes) return false;
+        mach_vm_size_t got = 0;
+        return mach_vm_read_overwrite(mach_task_self(), va, bytes, mach_vm_address_t(to), &got) == KERN_SUCCESS &&
+               got == bytes;
+    }
+    // GTA6RT_METAL_MS_CAPTURE: the textures a mesh draw's tables name are taken only when the reflection of its object
+    // or mesh stage binds something besides the push block (a lookup table): known only once the pipeline has a plan.
+    static bool capture_textures_reached(const MetalGraphicsPipeline& p) {
+        if (!p.mesh) return true;
+        const gpu::PipelineReflection& r = p.mesh->reflection();
+        bool any = false;
+        for (const gpu::BindingPlanEntry& e : r.plan) {
+            if (e.stage != 3 && e.stage != 4) continue;
+            any = true;
+            if (e.what != gpu::BindingPlanEntry::What::push_block) return true;
+        }
+        return !any;
+    }
     // GTA6RT_METAL_CS_CAPTURE=<dir>:<label substring>[,<substring>...] (off by default): the first
     // GTA6RT_METAL_CS_CAPTURE_MAX (4) recorded dispatches of each matching compute pipeline, 3 s apart and from
     // GTA6RT_METAL_CS_CAPTURE_AFTER_S after the first matching dispatch, are written to <dir> as the
@@ -1215,47 +1369,36 @@ private:
             index = n++;
             last = now;
         }
-        struct Region {
-            std::uint64_t va;
-            std::vector<std::uint8_t> bytes;
-            std::uint32_t kind;
-        };
-        std::vector<Region> regions;
-        std::set<std::uint64_t> seen;
-        std::uint64_t total = 0;
-        const auto take = [&](std::uint64_t va, std::uint64_t bytes, std::uint32_t kind) {
-            if (!seen.insert(va).second || total + bytes > (256ull << 20)) return false;
-            Region r{va, std::vector<std::uint8_t>(std::size_t(bytes)), kind};
-            mach_vm_size_t got = 0;
-            if (!read_va(va, r.bytes.data(), bytes) &&
-                (mach_vm_read_overwrite(mach_task_self(), va, bytes, mach_vm_address_t(r.bytes.data()), &got) != KERN_SUCCESS ||
-                 got != bytes)) {
-                seen.erase(va);
-                return false;
-            }
-            total += bytes;
-            regions.push_back(std::move(r));
-            return true;
-        };
-        for (std::uint32_t i = 0; i < 32; ++i) {
-            const std::uint64_t t = user_data[i] & ~3ull;
-            if (t < 0x10000) continue;
-            for (std::uint64_t n : {65536ull, 16384ull, 4096ull, 1024ull, 256ull})
-                if (take(t, n, 0)) break;
-        }
-        const std::size_t tables = regions.size();
-        for (std::size_t r = 0; r < tables; ++r) {
-            const std::vector<std::uint8_t> table = regions[r].bytes;
-            for (std::size_t at = 0; at + 16 <= table.size(); at += 16) {
-                gfx10::BufferWords bw{};
-                std::memcpy(bw.data(), table.data() + at, 16);
-                gfx10::Buffer v{};
-                if (!gfx10::decode(bw, v) || !v.num_records) continue;
-                const std::uint64_t base = std::uint64_t(std::int64_t(v.address << 16) >> 16);
-                const std::uint64_t bytes = v.stride ? std::uint64_t(v.stride) * v.num_records : v.num_records;
-                if (base < 0x10000 || !bytes || bytes > (16ull << 20)) continue;
-                take(base, (bytes + 3) & ~3ull, 1);
-            }
+        std::string kernel = label.substr(0, label.find(' '));
+        kernel = kernel.substr(kernel.rfind('/') + 1);
+        bool reach_known = false;
+        auto c = std::make_shared<capture::MeshCapture>();
+        c->label = label;
+        c->user_data = user_data;
+        c->grid = {x, y, z};
+        c->indirect = indirect;
+        c->words = capture::reach_words(kernel, reach_known);
+        c->flags = (reach_known ? capture::kFlagReachFile : 0) | (capture::range_prefix() ? capture::kFlagRangePrefix : 0) |
+                   (capture::dedup_on() ? capture::kFlagDedup : 0);
+        static const bool on_gpu = [] {
+            const char* g = std::getenv("GTA6RT_METAL_CS_CAPTURE_GPU");
+            return g && *g && *g != '0';
+        }();
+        CaptureTitles titles;
+        c->tables = capture::collect_regions(
+            user_data, c->words, c->regions, capture::range_cap_bytes(), capture::range_prefix(),
+            capture::capture_cap_bytes(), c->stats,
+            [&](std::uint64_t va, std::uint64_t n) { return capture_mapped(va, n, titles); },
+            [&](std::uint64_t va, std::uint64_t n) {
+                std::uint64_t m = n, off = 0;
+                gpu::Buffer* b = nullptr;
+                return on_gpu && context_.buffer_at(va, m, b, off) && b && m >= n;
+            },
+            [&](std::uint64_t va, std::uint8_t* to, std::uint64_t n) { return capture_read(va, to, n, titles); });
+        std::uint64_t total = 0, at = 0;
+        for (capture::Region& r : c->regions) {
+            total += r.size;
+            if (r.staged >= 0) r.staged = std::int64_t(at), at += (r.size + 255) & ~255ull;
         }
         std::string file = label.substr(0, label.find(' '));
         std::replace(file.begin(), file.end(), '/', '_');
@@ -1267,96 +1410,69 @@ private:
         }
         if (capture::cs_textures_on()) {
             std::vector<capture::Span> spans;
-            for (std::size_t r = 0; r < tables; ++r) spans.push_back({regions[r].bytes.data(), regions[r].bytes.size()});
+            for (std::uint32_t r = 0; r < c->tables; ++r) spans.push_back({c->regions[r].bytes.data(), c->regions[r].bytes.size()});
             capture_textures(spans, file.substr(0, file.size() - 4) + ".tex");
         }
-        struct Staged {
-            std::size_t region;
-            std::unique_ptr<gpu::Buffer> buffer;
-        };
-        auto job = std::make_shared<std::pair<std::vector<Region>, std::vector<Staged>>>();
-        static const bool on_gpu = [] {
-            const char* g = std::getenv("GTA6RT_METAL_CS_CAPTURE_GPU");
-            return g && *g && *g != '0';
-        }();
-        std::unique_ptr<gpu::Buffer> args_copy;
-        if (on_gpu) {
-            const auto stage = [&](gpu::Buffer* src, std::uint64_t offset, std::uint64_t bytes) -> std::unique_ptr<gpu::Buffer> {
-                gpu::BufferDesc bd;
-                bd.size = bytes;
-                bd.memory = gpu::MemoryKind::readback;
-                bd.usage = gpu::usage::copy;
-                bd.label = "cs capture";
-                auto b = context_.gpu().create_buffer(bd);
-                if (b && b->cpu_pointer()) out_.copy_buffer(b.get(), 0, src, offset, bytes);
-                else b.reset();
-                return b;
-            };
-            barrier_all(d3d12_state::unordered_access, d3d12_state::copy_source);
-            for (std::size_t i = 0; i < regions.size(); ++i) {
-                std::uint64_t n = regions[i].bytes.size();
-                gpu::Buffer* buf = nullptr;
-                std::uint64_t off = 0;
-                if (!context_.buffer_at(regions[i].va, n, buf, off) || !buf || n < regions[i].bytes.size()) continue;
-                if (auto b = stage(buf, off, regions[i].bytes.size())) job->second.push_back({i, std::move(b)});
-            }
-            if (args) args_copy = stage(args, args_offset, 12);
-            barrier_all(d3d12_state::copy_source, d3d12_state::unordered_access);
-        }
-        job->first = std::move(regions);
-        const std::array<std::uint32_t, 32> ud = user_data;
-        const std::uint32_t staged = std::uint32_t(job->second.size());
-        const bool gpu_part = !job->second.empty() || args_copy;
-        auto write = [job, file, label, ud, x, y, z, indirect, tables, total, staged,
-                      args_copy = std::shared_ptr<gpu::Buffer>(std::move(args_copy))](bool gpu_done) mutable {
-            std::uint32_t gx = x, gy = y, gz = z;
-            const bool cpu_view = !gpu_done && (!job->second.empty() || args_copy);
-            if (gpu_done) {
-                for (Staged& s : job->second)
-                    std::memcpy(job->first[s.region].bytes.data(), s.buffer->cpu_pointer(), job->first[s.region].bytes.size());
-                if (args_copy) {
-                    const auto* g = static_cast<const std::uint32_t*>(args_copy->cpu_pointer());
-                    gx = g[0], gy = g[1], gz = g[2];
-                }
-            }
-            std::FILE* f = std::fopen(file.c_str(), "wb");
-            if (!f) {
-                std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s: WRITE FAILED (cannot open)\n", file.c_str());
+        const std::int64_t args_at = on_gpu && args ? std::int64_t(at) : -1;
+        if (args_at >= 0) at += 256;
+        if (at) {
+            gpu::BufferDesc bd;
+            bd.size = at;
+            bd.memory = gpu::MemoryKind::readback;
+            bd.usage = gpu::usage::copy;
+            bd.label = "cs capture";
+            std::unique_ptr<gpu::Buffer> rb = context_.gpu().create_buffer(bd);
+            if (!rb || !rb->cpu_pointer()) {
+                capture::unreserve(total);
+                std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s not made: no readback buffer\n", file.c_str());
                 return;
             }
-            const auto put32 = [&](std::uint32_t w) { std::fwrite(&w, 4, 1, f); };
-            std::fwrite("CSCAP001", 1, 8, f);
-            put32(std::uint32_t(label.size()));
-            std::fwrite(label.data(), 1, label.size(), f);
-            put32(gx), put32(gy), put32(gz), put32(indirect);
-            std::fwrite(ud.data(), 4, 32, f);
-            put32(std::uint32_t(job->first.size()));
-            for (const Region& r : job->first) {
-                std::fwrite(&r.va, 8, 1, f);
-                const std::uint64_t n = r.bytes.size();
-                std::fwrite(&n, 8, 1, f);
-                put32(r.kind);
-                std::fwrite(r.bytes.data(), 1, r.bytes.size(), f);
+            c->readback = std::move(rb);
+            barrier_all(d3d12_state::unordered_access, d3d12_state::copy_source);
+            for (const capture::Region& r : c->regions) {
+                if (r.staged < 0) continue;
+                std::uint64_t n = r.size, off = 0;
+                gpu::Buffer* b = nullptr;
+                if (context_.buffer_at(r.va, n, b, off) && b) out_.copy_buffer(c->readback.get(), std::uint64_t(r.staged), b, off, r.size);
             }
-            const bool ok = !std::ferror(f);
-            const bool closed = std::fclose(f) == 0;
-            std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s%s: %ux%ux%u%s, %zu tables, %zu buffers (%u read on the GPU "
-                                 "before the dispatch), %.1f MiB%s\n",
-                         file.c_str(), ok && closed ? "" : " WRITE FAILED", gx, gy, gz,
-                         indirect ? " (indirect, first record)" : "", tables, job->first.size() - tables,
-                         cpu_view ? 0u : staged, double(total) / 1048576.0,
-                         cpu_view ? "; its GPU copies never ran: the CPU's view at encode" : "");
+            if (args_at >= 0) out_.copy_buffer(c->readback.get(), std::uint64_t(args_at), args, args_offset, 12);
+            barrier_all(d3d12_state::copy_source, d3d12_state::unordered_access);
+        }
+        c->reserved = total;
+        auto write = [c, file, args_at](bool gpu_done) {
+            const auto* rb = c->readback ? static_cast<const std::uint8_t*>(c->readback->cpu_pointer()) : nullptr;
+            if (c->readback && !gpu_done) {
+                capture::unreserve(c->reserved);
+                std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s not written: its submission failed\n", file.c_str());
+                return;
+            }
+            std::size_t staged = 0;
+            for (capture::Region& r : c->regions)
+                if (r.staged >= 0 && rb) r.bytes.assign(rb + r.staged, rb + r.staged + r.size), ++staged;
+            if (rb && args_at >= 0) std::memcpy(c->grid.data(), rb + args_at, 12);
+            std::uint64_t reused = 0;
+            const bool ok = capture::write_cs(file, *c, &reused);
+            capture::unreserve(reused);
+            c->readback.reset();
+            std::fprintf(stderr, "[rt] d3d12-metal: cs capture %s%s: %ux%ux%u%s, %u tables (%u through a 48-bit word pair), "
+                                 "%zu buffers (%zu read on the GPU before the dispatch, %u in part), %u candidates not "
+                                 "proven memory (not read), %.1f MiB (new on disk %.1f MiB)\n",
+                         file.c_str(), ok ? "" : " WRITE FAILED", c->grid[0], c->grid[1], c->grid[2],
+                         c->indirect ? " (indirect, first record)" : "", c->tables, c->stats.pairs,
+                         c->regions.size() - c->tables, staged, c->stats.partial, c->stats.unproven,
+                         double(c->reserved) / 1048576.0, double(c->reserved - std::min(reused, c->reserved)) / 1048576.0);
+            capture::budget().finished.fetch_add(1);
         };
-        if (on_gpu && gpu_part) {
+        if (c->readback) {
             std::shared_ptr<capture::Flight> flight = capture::track("cs " + file, 0);
             capture::after_gpu(
-                [write, flight](bool done) mutable {
+                [write, flight](bool done) {
                     capture::settle(flight, done);
-                    std::thread([write, done]() mutable { write(done); }).detach();
+                    std::thread([write, done] { write(done); }).detach();
                 },
                 flight);
         } else {
-            std::thread([write]() mutable { write(false); }).detach();
+            std::thread([write] { write(true); }).detach();
         }
     }
 
@@ -1388,19 +1504,22 @@ private:
         c->indirect = a != nullptr;
         c->split = p.split;
         c->code_base = p.code_base;
+        bool reach_known = false;
+        c->words = capture::reach_words(taken.name, reach_known);
+        const bool textures_reached = capture_textures_reached(p);
+        c->flags = (reach_known ? capture::kFlagReachFile : 0) | (textures_reached ? 0 : capture::kFlagNoTextureReach) |
+                   (capture::range_prefix() ? capture::kFlagRangePrefix : 0) | (capture::dedup_on() ? capture::kFlagDedup : 0);
+        CaptureTitles titles;
         c->tables = capture::collect_regions(
-            draw.user_data, c->regions, 16ull << 20, 256ull << 20,
+            draw.user_data, c->words, c->regions, capture::range_cap_bytes(), capture::range_prefix(),
+            capture::capture_cap_bytes(), c->stats,
+            [&](std::uint64_t va, std::uint64_t n) { return capture_mapped(va, n, titles); },
             [&](std::uint64_t va, std::uint64_t bytes) {
                 std::uint64_t n = bytes, off = 0;
                 gpu::Buffer* b = nullptr;
                 return context_.buffer_at(va, n, b, off) && b && n >= bytes;
             },
-            [&](std::uint64_t va, std::uint8_t* to, std::uint64_t bytes) {
-                mach_vm_size_t got = 0;
-                return read_va(va, to, bytes) ||
-                       (mach_vm_read_overwrite(mach_task_self(), va, bytes, mach_vm_address_t(to), &got) == KERN_SUCCESS &&
-                        got == bytes);
-            });
+            [&](std::uint64_t va, std::uint8_t* to, std::uint64_t bytes) { return capture_read(va, to, bytes, titles); });
         std::uint64_t at = 0;
         for (capture::Region& r : c->regions)
             if (r.staged >= 0) r.staged = std::int64_t(at), at += (r.size + 255) & ~255ull;
@@ -1438,7 +1557,7 @@ private:
             }
             c->readback = std::move(rb);
         }
-        if (capture::mesh_config().textures) {
+        if (capture::mesh_config().textures && textures_reached) {
             std::vector<capture::Span> spans;
             for (std::uint32_t r = 0; r < c->tables; ++r) spans.push_back({c->regions[r].bytes.data(), c->regions[r].bytes.size()});
             c->tex = capture::plan_textures(context_.gpu(), spans);
@@ -1462,12 +1581,15 @@ private:
         c->flight = capture::track(c->path, c->reserved + tex_bytes);
         std::size_t staged = 0;
         for (const capture::Region& r : c->regions) staged += r.staged >= 0;
-        std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s: encoded in %.1f ms (%u tables, %zu ranges, %zu on the GPU, "
-                             "%.1f MiB); textures: %s; written when its command buffer completes\n",
+        std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s: encoded in %.1f ms (%u tables, %u through a 48-bit word "
+                             "pair, %zu ranges, %zu on the GPU, %.1f MiB; user-data words %08x%s; %u candidates not "
+                             "proven memory); textures: %s; written when its command buffer completes\n",
                      c->path.c_str(),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - encode_start).count(),
-                     c->tables, c->regions.size() - c->tables, staged, double(c->reserved) / 1048576.0,
-                     c->tex ? capture::tex_summary(*c->tex).c_str() : "off");
+                     c->tables, c->stats.pairs, c->regions.size() - c->tables, staged, double(c->reserved) / 1048576.0,
+                     c->words, reach_known ? " (reach file)" : "", c->stats.unproven,
+                     c->tex ? capture::tex_summary(*c->tex).c_str()
+                            : textures_reached ? "off" : "none reachable (no table binding in the mesh stage's reflection)");
         capture::after_gpu([c](bool done) { capture::finish_mesh(c, done); }, c->flight);
     }
 
@@ -1540,6 +1662,60 @@ private:
         for (auto& s : since) s = 0;
     }
 
+    // GTA6RT_METAL_CS_XBUF=<pipeline>[,<pipeline>...] (off): compute pipelines whose library is an x_buf_push row
+    // (shaderc_msl/tools/tgm_cs.py: the wave64 exchange buffer moved out of threadgroup memory) get, for each direct
+    // dispatch, a scratch buffer of (2 L + 6 ceil(L / 64) + 7) words a workgroup for L threads, living as long as the
+    // submission: its GPU address in user data dwords 30-31, the group count in 28, a check word in 29. Indirect
+    // dispatches of such a pipeline are skipped and counted (the group count is not known when they are encoded).
+    static const std::vector<std::string>& xbuf_names() {
+        static const std::vector<std::string> names = [] {
+            std::vector<std::string> v;
+            const char* e = std::getenv("GTA6RT_METAL_CS_XBUF");
+            for (std::string t = e ? e : ""; !t.empty();) {
+                const auto comma = t.find(',');
+                if (comma) v.push_back(t.substr(0, comma));
+                t = comma == std::string::npos ? "" : t.substr(comma + 1);
+            }
+            return v;
+        }();
+        return names;
+    }
+    static bool xbuf_listed(const char* name) {
+        const auto& names = xbuf_names();
+        return !names.empty() && name && std::find(names.begin(), names.end(), std::string_view(name)) != names.end();
+    }
+    const char* xbuf_scratch(const MetalComputePipeline& p, std::uint32_t x, std::uint32_t y, std::uint32_t z,
+                             std::array<std::uint32_t, 32>& user_data) {
+        if (!xbuf_listed(p.name)) return nullptr;
+        if (!temps_ || !p.pipeline) return "x_buf scratch: no submission buffers";
+        const auto t = p.pipeline->threads();
+        const std::uint64_t lanes = std::uint64_t(t[0]) * t[1] * t[2];
+        const std::uint64_t words = 2 * lanes + 6 * ((lanes + 63) / 64) + 7;
+        const std::uint64_t groups = std::uint64_t(x) * y * z;
+        if (!lanes || !groups || groups > 0xffffffffull || words * 4 * groups > (256ull << 20))
+            return "x_buf scratch: no threads or over 256 MiB";
+        gpu::BufferDesc bd;
+        bd.size = words * 4 * groups;
+        bd.memory = gpu::MemoryKind::device_local;
+        bd.usage = gpu::usage::unordered_access;
+        bd.label = "cs x_buf scratch";
+        auto buffer = context_.gpu().create_buffer(bd);
+        const std::uint64_t a = buffer ? buffer->host_gpu_address() : 0;
+        if (!a) return "x_buf scratch: no buffer";
+        user_data[28] = std::uint32_t(groups);
+        user_data[30] = std::uint32_t(a);
+        user_data[31] = std::uint32_t(a >> 32);
+        user_data[29] = 0x7467A11Fu ^ user_data[30] ^ user_data[31] ^ std::uint32_t(words);
+        temps_->push_back(std::move(buffer));
+        static std::atomic<std::uint64_t> uses{0};
+        const std::uint64_t n = ++uses;
+        if (n <= 8 || !(n & (n - 1)))
+            std::fprintf(stderr, "[rt] d3d12-metal: x_buf scratch for %s: %llu groups x %llu words (%llu dispatches so far)\n",
+                         p.name, static_cast<unsigned long long>(groups), static_cast<unsigned long long>(words),
+                         static_cast<unsigned long long>(n));
+        return nullptr;
+    }
+
     void record(const Dispatch& c) {
         auto& st = context_.stats();
         MetalComputePipeline p;
@@ -1554,11 +1730,17 @@ private:
             if (MetalContext::census_on()) context_.note_census(p.name, "dispatch-skipped");
             return;
         }
+        std::array<std::uint32_t, 32> user_data = c.user_data;
+        if (const char* no = xbuf_scratch(p, c.x, c.y, c.z, user_data)) {
+            st.dispatches_skipped.fetch_add(1, std::memory_order_relaxed);
+            context_.note_work(Work::dispatch, Fate::not_implemented, no);
+            return;
+        }
         context_.note_work(Work::dispatch, Fate::recorded);
         if (MetalContext::census_on()) context_.note_census(p.name, "dispatch");
         stale_probe(p.name, c.user_data);
         cs_capture(p.name, c.user_data, c.x, c.y, c.z, false);
-        set_compute(p, c.user_data);
+        set_compute(p, user_data);
         out_.dispatch(c.x, c.y, c.z);
         st.dispatches.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1580,6 +1762,12 @@ private:
             st.dispatches_skipped.fetch_add(1, std::memory_order_relaxed);
             compute_skipped(p, true, f);
             context_.note_work(Work::indirect_dispatch, f, why);
+            return;
+        }
+        if (xbuf_listed(p.name)) {
+            st.dispatches_skipped.fetch_add(1, std::memory_order_relaxed);
+            context_.note_work(Work::indirect_dispatch, Fate::not_implemented,
+                               "x_buf scratch: an indirect dispatch (group count not known at encode)");
             return;
         }
         gpu::IndirectDesc d;

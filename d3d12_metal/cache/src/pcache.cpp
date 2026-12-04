@@ -120,6 +120,12 @@ struct State {
     Stats stats;
     std::thread worker, monitor;
     std::string run_lines;
+    // GTA6RT_METAL_PCACHE_DIRECT=1: refused keys (this directory's memo and the tiers'), and the round-20 label memo
+    // folded in (labels Metal refused for threadgroup memory, checked against the shaders' content keys).
+    bool direct = false;
+    std::string refused_path;
+    std::unordered_map<std::string, std::string> refused, refused_labels;
+    std::uint64_t refused_first_uses = 0, refused_learned = 0, variant_skipped = 0;
 };
 
 State& st() {
@@ -157,6 +163,18 @@ void log_line(const char* fmt, ...) {
 
 void note_cold_locked(State& s, const std::string& key) {
     if (s.cold_keys.insert(key).second) s.cold_lines += key + "\n";
+}
+
+std::string& archive_version_text();
+
+void learn_refusal_locked(State& s, const std::string& key, const std::string& text, const gpu::Pipeline& p) {
+    if (!s.direct || text.empty() || !function_refusal(p.status(), p.limit(), p.error())) return;
+    if (!s.refused.emplace(key, p.error().substr(0, 300)).second) return;
+    ++s.refused_learned;
+    log_line("refused-key memo: %s refused by Metal (%s); never compiled again for this archive", key.c_str(),
+             p.error().substr(0, 160).c_str());
+    if (!s.refused_path.empty() && !append_refused(s.refused_path, archive_version_text(), {key, text, p.error()}))
+        log_line("refused-key memo not written to %s", s.refused_path.c_str());
 }
 
 // Called with the lock held.
@@ -287,6 +305,16 @@ std::string report_locked(State& s) {
                   t.wait_longest * 1e3, t.wait_longest_label.empty() ? "-" : t.wait_longest_label.c_str(),
                   s.prior.size(), s.run.size());
     std::string out = buf;
+    if (s.direct) {
+        std::size_t variants = 0;
+        for (const auto& [k, h] : s.table) variants += !h->spec.split.empty() || h->spec.dual;
+        std::snprintf(buf, sizeof buf,
+                      "; direct: %zu split64/dual-source known, %zu refused keys (%llu learned this run), %llu first "
+                      "uses refused without a compile",
+                      variants, s.refused.size(), (unsigned long long)s.refused_learned,
+                      (unsigned long long)s.refused_first_uses);
+        out += buf;
+    }
     if (s.cfg.device) {
         const auto pc = s.cfg.device->pipeline_cache_stats();
         const auto ds = s.cfg.device->stats();
@@ -318,11 +346,17 @@ struct Made {
 // Creates the backend pipeline for a held entry (libraries resolved, no lock held; `spec`, `key`, `label` are not
 // changed by anyone once the entry exists).
 bool create_held(State& s, const Held& h, Made& made, std::string& why) {
-    gpu::ShaderRef refs[2];
-    for (int i = 0; i < 2; ++i) {
-        if (h.spec.names[i].empty()) continue;
+    gpu::ShaderRef refs[3];
+    for (int i = 0; i < 3; ++i) {
+        const bool object = i == 2;
+        if (object && h.spec.split.empty()) continue;
+        const std::string& name = h.spec.names[object ? 0 : i];
+        if (name.empty()) continue;
+        std::string stage = object ? "os" : stage_of(h.spec.kind, i);
+        if (!h.spec.split.empty() && i != 1) stage += "+split";
+        if (h.spec.dual && i == 1) stage += "+dual";
         const std::string key = h.key;
-        Library lib = s.cfg.libraries(h.spec.names[i], stage_of(h.spec.kind, i), [key] {
+        Library lib = s.cfg.libraries(name, stage.c_str(), [key] {
             State& s = st();
             std::lock_guard lock(s.m);
             auto it = s.table.find(key);
@@ -330,7 +364,7 @@ bool create_held(State& s, const Held& h, Made& made, std::string& why) {
         });
         if (lib.pending) return false;
         if (!lib.library) {
-            why = "no library for " + h.spec.names[i] + ": " + lib.error;
+            why = "no library for " + name + " (" + stage + "): " + lib.error;
             return false;
         }
         refs[i] = {lib.library, lib.entry};
@@ -352,6 +386,7 @@ bool create_held(State& s, const Held& h, Made& made, std::string& why) {
         gpu::MeshPipelineDesc d = h.spec.mesh;
         d.mesh = refs[0];
         d.ps = refs[1];
+        d.object = refs[2];
         d.root = s.cfg.root;
         d.mode = gpu::CompileMode::async;
         d.not_ready = gpu::NotReady::skip;
@@ -405,6 +440,10 @@ void worker_main() {
         auto it = s.table.find(key);
         if (it == s.table.end() || it->second->state != HeldState::queued) continue;
         Held& h = *it->second;
+        if (s.direct && s.refused.count(key)) {
+            h.state = HeldState::failed;
+            continue;
+        }
         if (entry_prebuild(s, h)) ++s.entry_started;
         h.state = HeldState::building;
         h.hold = should_hold_locked(s, h);
@@ -457,6 +496,7 @@ void poll_locked(State& s) {
             if (s.stats.prebuild_failed < 5) log_line("prebuild failed (%s): %s", h.label.c_str(), p->error().substr(0, 300).c_str());
             ++s.stats.prebuild_failed;
             ++s.stats.failures[p->error().substr(0, 80)];
+            learn_refusal_locked(s, h.key, h.text, *p);
             h.state = HeldState::failed;
             if (h.hold) --s.held_count;
             h.release();
@@ -512,6 +552,8 @@ void poll_locked(State& s) {
         } else {
             if (++s.stats.demand_failed <= 5)
                 log_line("pipeline failed at first use: %s", w.pipeline->error().substr(0, 300).c_str());
+            if (s.direct)
+                if (const Entry* e = s.run.find(w.key)) learn_refusal_locked(s, w.key, e->text, *w.pipeline);
         }
         s.watch.erase(s.watch.begin() + std::ptrdiff_t(i));
     }
@@ -711,15 +753,35 @@ void created_any(const std::string& pso_key, const std::string& label, const D& 
     add_locked(s, key, text, spec, *phase, true);
 }
 
+// A first use the refused-key memo (or the folded label memo) names: recorded, never compiled.
+bool refused_locked(State& s, const std::string& key, const std::string& text, const Spec& spec, std::string* why) {
+    if (!s.direct) return false;
+    auto r = s.refused.find(key);
+    if (r == s.refused.end()) {
+        auto l = s.refused_labels.find(label_of(spec));
+        if (l == s.refused_labels.end()) return false;
+        r = s.refused.emplace(key, l->second).first;
+        if (!s.refused_path.empty()) append_refused(s.refused_path, archive_version_text(), {key, text, l->second});
+    }
+    if (++s.refused_first_uses <= 8)
+        log_line("%s: refused by Metal for this archive before (%s); not compiled", label_of(spec).c_str(),
+                 r->second.substr(0, 160).c_str());
+    note_use_locked(s, key, text, spec, "refused-earlier");
+    if (why) *why = r->second;
+    return true;
+}
+
 template <class P, class D>
 std::unique_ptr<P> make_any(gpu::Device& device, const D& desc, const void* owner, const Spec& spec,
-                            std::unique_ptr<P> Held::*member, std::unique_ptr<P> (gpu::Device::*create)(const D&)) {
+                            std::unique_ptr<P> Held::*member, std::unique_ptr<P> (gpu::Device::*create)(const D&),
+                            std::string* refused = nullptr) {
     State& s = st();
     const std::string text = encode(spec), key = key_of(text);
     std::unique_ptr<P> out;
     bool bump = false;
     {
         std::lock_guard lock(s.m);
+        if (refused_locked(s, key, text, spec, refused)) return nullptr;
         auto it = s.table.find(key);
         if (it != s.table.end()) {
             Held& h = *it->second;
@@ -931,6 +993,49 @@ void load_refusals(const std::string& directory, const ContentKeyFn& ck) {
              r.path.c_str(), r.reasons.size(), dropped);
 }
 
+// GTA6RT_METAL_PCACHE_DIRECT=1: this directory's refused-key memo (rewritten without lines of another archive key or
+// shader content), the tiers' (read-only), and the round-20 label memo pcache-refused.txt (read-only, same checks as
+// load_refusals) folded in: a recorded pipeline it names is refused under its key, and so is a later first use.
+void load_refused_keys(State& s, const std::string& directory) {
+    s.refused_path = directory + "/" + kRefusedKeysFile;
+    const auto current = [&s](const Spec& spec) {
+        for (int k = 0; k < 2; ++k) {
+            if (spec.names[k].empty()) continue;
+            const std::string ck = s.cfg.content_key ? s.cfg.content_key(spec.names[k]) : std::string("-");
+            if ((ck.empty() ? std::string("-") : ck.substr(0, 16)) != spec.content[k]) return false;
+        }
+        return spec.split.empty() || (s.cfg.split_content && s.cfg.split_content(spec.names[0]) == spec.split);
+    };
+    std::size_t dropped = 0, from_tiers = 0, folded = 0;
+    for (const auto& r : load_refused(s.refused_path, archive_version_text(), current, true, &dropped))
+        s.refused.emplace(r.key, r.reason);
+    for (const auto& d : tier_dirs())
+        for (const auto& r : load_refused(d + "/" + kRefusedKeysFile, archive_version_text(), current, false))
+            from_tiers += s.refused.emplace(r.key, r.reason).second;
+    std::ifstream in(directory + "/pcache-refused.txt");
+    bool version_ok = false;
+    for (std::string line; std::getline(in, line);) {
+        if (line.rfind("# version ", 0) == 0) version_ok = line == version_line();
+        if (line.empty() || line[0] == '#' || !version_ok) continue;
+        const auto t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        const std::string label = line.substr(0, t1);
+        if (line.substr(t1 + 1, t2 - t1 - 1) == label_content(label, s.cfg.content_key))
+            s.refused_labels.emplace(label, line.substr(t2 + 1));
+    }
+    for (const auto& [k, h] : s.table) {
+        if (h->bootstrap || s.refused.count(k)) continue;
+        auto l = s.refused_labels.find(label_of(h->spec));
+        if (l == s.refused_labels.end()) continue;
+        s.refused.emplace(k, l->second);
+        append_refused(s.refused_path, archive_version_text(), {k, h->text, l->second});
+        ++folded;
+    }
+    log_line("refused-key memo %s (GTA6RT_METAL_PCACHE_DIRECT=1): %zu pipelines Metal refused are never compiled for "
+             "this archive (%zu from tiers, %zu recorded ones folded from %zu round-20 labels; %zu stale lines dropped)",
+             s.refused_path.c_str(), s.refused.size(), from_tiers, folded, s.refused_labels.size(), dropped);
+}
+
 // GTA6RT_METAL_PCACHE_WORLD_CHECK (default on, 0: off): one line at start on the recorded world set (this directory's
 // manifest and the tiers'): how many no tier lists, how many earlier runs compiled instead of finding in an archive.
 // The names go to <directory>/pcache-world-missing.txt (by recorded first use), not to the log.
@@ -1016,6 +1121,7 @@ void start(const StartConfig& config) {
     if (s.started) return;
     s.started = true;
     s.cfg = config;
+    s.direct = direct_enabled();
     if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_INFLIGHT")) s.cfg.max_in_flight = unsigned(std::atoi(v));
     if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_HOLD")) s.max_hold = std::size_t(std::atol(v));
     if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_QUIET_S")) s.quiet_s = std::atof(v);
@@ -1083,8 +1189,23 @@ void start(const StartConfig& config) {
                 ++bad;
                 continue;
             }
-            // A shader the store (or an overlay) now has at another content key: prebuild what a first use will ask for.
             bool changed = false;
+            if (!spec.split.empty() || spec.dual) {
+                if (!s.direct) {
+                    ++s.variant_skipped;
+                    continue;
+                }
+                if (!spec.split.empty()) {
+                    const std::string now = s.cfg.split_content ? s.cfg.split_content(spec.names[0]) : std::string();
+                    if (now.empty()) {
+                        ++s.variant_skipped;
+                        continue;
+                    }
+                    changed = now != spec.split;
+                    spec.split = now;
+                }
+            }
+            // A shader the store (or an overlay) now has at another content key: prebuild what a first use will ask for.
             for (int k = 0; k < 2; ++k) {
                 if (spec.names[k].empty() || !s.cfg.content_key) continue;
                 const std::string ck = s.cfg.content_key(spec.names[k]).substr(0, 16);
@@ -1134,8 +1255,17 @@ void start(const StartConfig& config) {
     }
     world_set_check(s, config.directory, tier_keys);
     if (refusal_memo_on()) load_refusals(config.directory, s.cfg.content_key);
+    if (s.direct) load_refused_keys(s, config.directory);
+    else if (s.variant_skipped)
+        log_line("%llu recorded split64 / dual-source pipelines not prebuilt (GTA6RT_METAL_PCACHE_DIRECT unset: they "
+                 "are created at first use as before); the manifest keeps them",
+                 (unsigned long long)s.variant_skipped);
     s.queue.clear();
     for (auto& [k, h] : s.table) {
+        if (s.direct && s.refused.count(k)) {
+            h->state = HeldState::failed;
+            continue;
+        }
         if ((s.cold_only || h->runs < s.min_runs) && h->archived) {
             h->state = HeldState::on_demand;
             ++s.stats.on_demand;
@@ -1227,6 +1357,49 @@ std::unique_ptr<gpu::ComputePipeline> make_compute(gpu::Device& device, const gp
                     &gpu::Device::create_compute_pipeline);
 }
 
+bool direct_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_PCACHE_DIRECT");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+std::unique_ptr<gpu::RenderPipeline> make_render(gpu::Device& device, const gpu::RenderPipelineDesc& desc,
+                                                 const void* owner, const std::string& vs, const std::string& ps,
+                                                 const Variant& variant, std::string* refused) {
+    State& s = st();
+    if (!s.ready.load(std::memory_order_acquire) || (variant.any() && !s.direct))
+        return device.create_render_pipeline(desc);
+    if (!variant.split.empty()) {
+        log_line("a render pipeline with a split64 variant (%s): not recorded", vs.c_str());
+        return device.create_render_pipeline(desc);
+    }
+    Spec spec = spec_of(desc, vs, ps, s.cfg.content_key);
+    spec.dual = variant.dual;
+    return make_any(device, desc, owner, spec, &Held::render, &gpu::Device::create_render_pipeline, refused);
+}
+
+std::unique_ptr<gpu::MeshPipeline> make_mesh(gpu::Device& device, const gpu::MeshPipelineDesc& desc, const void* owner,
+                                             const std::string& ms, const std::string& ps, const Variant& variant,
+                                             std::string* refused) {
+    State& s = st();
+    if (!s.ready.load(std::memory_order_acquire) || (variant.any() && !s.direct))
+        return device.create_mesh_pipeline(desc);
+    Spec spec = spec_of(desc, ms, ps, s.cfg.content_key);
+    spec.split = variant.split;
+    spec.dual = variant.dual;
+    return make_any(device, desc, owner, spec, &Held::mesh, &gpu::Device::create_mesh_pipeline, refused);
+}
+
+std::unique_ptr<gpu::ComputePipeline> make_compute(gpu::Device& device, const gpu::ComputePipelineDesc& desc,
+                                                   const void* owner, const std::string& cs, std::string* refused) {
+    State& s = st();
+    if (!s.ready.load(std::memory_order_acquire)) return device.create_compute_pipeline(desc);
+    return make_any(device, desc, owner, spec_of(desc, cs, s.cfg.content_key), &Held::compute,
+                    &gpu::Device::create_compute_pipeline, refused);
+}
+
 void forget(const void* owner) {
     State& s = st();
     if (!s.started) return;
@@ -1252,6 +1425,9 @@ Counters counters() {
     c.queued = s.queue.size() + s.in_flight.size();
     c.wait_longest = t.wait_longest;
     c.wait_sum = t.wait_sum;
+    c.refused_first_uses = s.refused_first_uses;
+    c.refused_learned = s.refused_learned;
+    c.refused_known = s.refused.size();
     return c;
 }
 
@@ -1280,6 +1456,8 @@ gpu::Status open_archive(gpu::Device& device, const std::string& directory, cons
     }
     return status;
 }
+
+std::string opened_archive_key() { return archive_version_text(); }
 
 // Each flush writes what was added since the last one as a new shard file; a failed write loses that shard only
 // (port/metal never overwrites a written shard and drops a shard that failed to serialise from its lookups).

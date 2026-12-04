@@ -1370,7 +1370,117 @@ leonida::bcpack::Calibration test_profile() {
     seven.ep_confirmed.fill(8);
     seven.ix_bits.fill(4);
     seven.ix_confirmed.fill(4);
+    // Entry 254: BC7 colour and indices known, alpha unknown (one alpha field with two leading bits); BC6H endpoints unknown.
+    auto& partial = history.bc7[254];
+    for (unsigned j = 0; j < 24; ++j) {
+        partial.ep[j] = j % 4 == 3 ? 0 : uint8_t(96 + 4 * j);
+        partial.ep_bits[j] = partial.ep_confirmed[j] = j % 4 == 3 ? 0 : 8;
+    }
+    partial.ep[23] = 0xc0;
+    partial.ep_bits[23] = 2;
+    partial.ix_bits.fill(4);
+    partial.ix_confirmed.fill(4);
+    auto& six_partial = history.bc6[254];
+    six_partial.ix_class = 3;
+    six_partial.ix_confirmed.fill(4);
     return history;
+}
+
+// Streams that reference history fields the profile lacks fail; the estimate retry and the neutral fill are opt-in.
+void test_bcpack_missing(Env& env) {
+    namespace bp = leonida::bcpack;
+    const auto profile = test_profile();
+    auto estimated = profile;
+    check(bp::estimate_unknown(estimated) > 0, "estimate_unknown fills unknown fields");
+    bool kept = true;
+    for (unsigned j = 0; j < 24; ++j) {
+        const auto& before = profile.bc7[254];
+        const auto& after = estimated.bc7[254];
+        if (j % 4 == 3) kept &= after.ep_bits[j] >= 4 && (j == 23 ? after.ep[j] == 0xc0 : after.ep[j] == 0);
+        else kept &= after.ep[j] == before.ep[j] && after.ep_bits[j] == 8;
+        kept &= after.ep_confirmed[j] == before.ep_confirmed[j];
+    }
+    kept &= std::memcmp(&profile.bc7[255], &estimated.bc7[255], sizeof profile.bc7[255]) == 0;
+    kept &= estimated.bc6[254].ep_class == 1 && profile.bc6[255].ep_class == estimated.bc6[255].ep_class;
+    check(kept, "estimates fill only unknown fields, keep known leading bits and stay unconfirmed");
+
+    auto* q = make_queue(env, 0x80, false, DSTORAGE_REQUEST_SOURCE_MEMORY, DSTORAGE_PRIORITY_REALTIME);
+    auto* status = make_status(env, 1);
+    auto run = [&](unsigned codec, std::span<const uint8_t> raw, std::vector<uint8_t>& out) {
+        std::fill(out.begin(), out.end(), 0xA5);
+        DSTORAGE_REQUEST r{};
+        r.Options.AsUINT64 = options::kSourceMemory | (uint64_t(codec) << options::kBcpackShift);
+        r.Source = raw.data();
+        r.SourceSize = static_cast<uint32_t>(raw.size());
+        r.Destination = out.data();
+        r.DestinationSize = static_cast<uint32_t>(out.size());
+        q->EnqueueRequest(&r);
+        q->EnqueueStatus(status, 0);
+        q->Submit();
+        check(wait_complete(status, 0), "missing-history request retires");
+        return status->GetHResult(0);
+    };
+    struct Case { unsigned codec; std::span<const uint8_t> raw; const char* name; };
+    const Case cases[] = {{6, missing_raw6, "BC6H endpoints"}, {7, missing_raw7a, "BC7 mode 4 alpha"},
+                          {7, missing_raw7b, "BC7 mode 7 subset-1 alpha"}};
+    for (const auto& c : cases) {
+        const std::string name = c.name;
+        std::vector<uint8_t> direct(512), explicit_out(512), out(512);
+        const char* why = nullptr;
+        check(bp::decode(c.codec, c.raw, direct, true, &profile, &why) == bp::Quality::failed && why &&
+              std::string(why).starts_with("missing-endpoint"), (name + ": the profile gap fails the stream").c_str());
+        auto spelled = profile;
+        if (c.codec == 6) spelled.bc6[254] = estimated.bc6[254];
+        else for (unsigned j = 3; j < 24; j += 4) {
+            spelled.bc7[254].ep[j] = estimated.bc7[254].ep[j];
+            spelled.bc7[254].ep_bits[j] = 8;
+        }
+        check(bp::decode(c.codec, c.raw, direct, true, &estimated) == bp::Quality::fitted &&
+              bp::decode(c.codec, c.raw, explicit_out, true, &spelled) == bp::Quality::fitted && direct == explicit_out,
+              (name + ": the estimated profile decodes as fitted, equal to the same values given explicitly").c_str());
+        if (c.codec == 7) {
+            const unsigned mode = c.raw.data() == missing_raw7a ? 4 : 7;
+            bool modes = true;
+            for (size_t b = 0; b < direct.size(); b += 16) modes &= (direct[b] & ((2u << mode) - 1)) == (1u << mode);
+            check(modes, (name + ": every rebuilt block carries its mode bits").c_str());
+        }
+        check_hr(run(c.codec, c.raw, out), E_DSTORAGE_DECOMPRESSION_ERROR, (name + ": switches unset, the request fails").c_str());
+        check(std::all_of(out.begin(), out.end(), [](uint8_t v) { return v == 0xA5; }), (name + ": nothing published").c_str());
+        setenv("GTA6RT_BCPACK_ESTIMATE", "1", 1);
+        check_hr(run(c.codec, c.raw, out), S_OK, (name + ": GTA6RT_BCPACK_ESTIMATE=1 decodes the request").c_str());
+        check(out == direct, (name + ": the published blocks equal the estimated decode").c_str());
+        unsetenv("GTA6RT_BCPACK_ESTIMATE");
+        setenv("GTA6RT_DSTORAGE_FAIL_FILL", "1", 1);
+        check_hr(run(c.codec, c.raw, out), S_OK, (name + ": GTA6RT_DSTORAGE_FAIL_FILL=1 completes the request").c_str());
+        uint8_t block[16];
+        const unsigned size = bp::neutral_block(c.codec, block);
+        bool neutral = size == 16;
+        for (size_t at = 0; at < out.size(); at += size) neutral &= std::memcmp(out.data() + at, block, size) == 0;
+        check(neutral, (name + ": the destination holds the neutral block pattern").c_str());
+        unsetenv("GTA6RT_DSTORAGE_FAIL_FILL");
+    }
+    {
+        const auto& v = vectors[0];
+        std::vector<uint8_t> out(v.plain.size());
+        setenv("GTA6RT_DSTORAGE_FAIL_FILL", "1", 1);
+        check_hr(run(v.codec, v.raw.first(v.raw.size() / 2), out), S_OK, "a truncated BC1 stream completes under FAIL_FILL");
+        uint8_t block[16];
+        bool neutral = bp::neutral_block(v.codec, block) == 8;
+        for (size_t at = 0; at < out.size(); at += 8) neutral &= std::memcmp(out.data() + at, block, 8) == 0;
+        check(neutral, "a truncated BC1 stream publishes neutral BC1 blocks");
+        unsetenv("GTA6RT_DSTORAGE_FAIL_FILL");
+    }
+    uint8_t block[16];
+    const unsigned sizes[] = {0, 8, 16, 16, 8, 16, 16, 16, 0};
+    bool sized = true;
+    for (unsigned codec = 0; codec <= 8; ++codec) sized &= bp::neutral_block(codec, block) == sizes[codec];
+    bp::neutral_block(7, block);
+    sized &= block[0] == 0x20;
+    bp::neutral_block(6, block);
+    sized &= block[0] == 0x03;
+    check(sized, "neutral blocks: 8 bytes for BC1/BC4, 16 otherwise; BC7 mode 5, BC6H mode 11; none for codec 0 or 8");
+    status->Release();
+    q->Release();
 }
 
 // Requests whose destination is a GPU-only alias of title memory (the stream pool's alias range): the registered
@@ -1657,6 +1767,7 @@ int main() {
     test_stats_timing(env);
     test_stats(env);
     test_extended(env);
+    test_bcpack_missing(env);
     test_alias_destinations(env);
     test_zlib(env);  // after test_stats, whose request totals it would change
 

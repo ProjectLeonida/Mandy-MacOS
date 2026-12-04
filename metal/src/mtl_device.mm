@@ -957,6 +957,11 @@ std::unique_ptr<gpu::Swapchain> MetalDevice::create_swapchain(const SwapchainDes
     layer.framebufferOnly = desc.keep_last_frame ? NO : YES;
     layer.drawableSize = CGSizeMake(desc.width, desc.height);
     layer.maximumDrawableCount = 3;
+    if (desc.srgb_colour_space) {
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        layer.colorspace = srgb;
+        if (srgb) CGColorSpaceRelease(srgb);
+    }
     std::vector<std::unique_ptr<MetalTexture>> buffers;
     for (std::uint32_t i = 0; i < desc.buffer_count; ++i) {
         TextureDesc td;

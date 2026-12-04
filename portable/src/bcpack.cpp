@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <vector>
 
 namespace leonida::bcpack {
 namespace {
@@ -419,5 +420,131 @@ Quality decode(unsigned codec, std::span<const uint8_t> source,
   if (valid && (!coverage.inconsistent || quality == Quality::fitted)) return quality;
   if (failure) *failure = coverage.inconsistent && valid ? "anchor-or-pbit" : reason;
   return Quality::failed;
+}
+
+namespace {
+template <size_t N>
+int most_common(const array<int, N> &count, int fallback) {
+  int best = -1;
+  for (size_t v = 0; v < N; ++v)
+    if (count[v] && (best < 0 || count[v] > count[best])) best = int(v);
+  return best < 0 ? fallback : best;
+}
+
+int keep_known(int old, int estimate, int bits, int width) {
+  const int known = ((1 << width) - 1) & ~((1 << (width - bits)) - 1);
+  return (old & known) | (estimate & ~known & ((1 << width) - 1));
+}
+} // namespace
+
+unsigned estimate_unknown(Calibration &profile) {
+  unsigned changed = 0;
+  // Colour: the other endpoint, then subset 0, then the per-field most common value.
+  // Alpha: zero, since a seed one step below a transparent value wraps to opaque.
+  array<int, 24> common{};
+  for (int j = 0; j < 24; ++j) {
+    array<int, 256> count{};
+    for (const auto &row : profile.bc7)
+      if (row.ep_bits[j] >= 8) ++count[row.ep[j]];
+    common[j] = most_common(count, 0x80);
+  }
+  array<int, 32> common_ix{};
+  for (int p = 0; p < 32; ++p) {
+    array<int, 16> count{};
+    for (const auto &row : profile.bc7)
+      if (row.ix_bits[p] >= 4) ++count[row.ix[p] & 15];
+    common_ix[p] = most_common(count, 0);
+  }
+  for (auto &row : profile.bc7) {
+    for (int j = 0; j < 24; ++j) {
+      if (row.ep_bits[j] >= 4) continue;
+      int estimate = j % 4 == 3 ? 0 : common[j];
+      for (int source : {j ^ 4, j % 8, (j % 8) ^ 4})
+        if (j % 4 != 3 && source != j && row.ep_bits[source] >= 4) {
+          estimate = row.ep[source];
+          break;
+        }
+      row.ep[j] = uint8_t(keep_known(row.ep[j], estimate, row.ep_bits[j], 8));
+      row.ep_bits[j] = 4;
+      ++changed;
+    }
+    for (int p = 0; p < 32; ++p) {
+      if (row.ix_bits[p] >= 4) continue;
+      row.ix[p] = uint8_t(keep_known(row.ix[p], common_ix[p], row.ix_bits[p], 4));
+      row.ix_bits[p] = 4;
+      ++changed;
+    }
+  }
+  // BC6H rows are known or unknown as a whole; take the per-field median of known rows.
+  array<int, 12> median_ep{};
+  array<int, 16> median_ix{};
+  for (int j = 0; j < 12; ++j) {
+    vector<int> values;
+    for (const auto &row : profile.bc6)
+      if (row.ep_class) values.push_back(row.ep[2 * j] | (row.ep[2 * j + 1] << 8));
+    const int zero[] = {32768, 512, 32, 32};
+    median_ep[j] = values.empty() ? zero[j % 4] : (nth_element(values.begin(), values.begin() + values.size() / 2, values.end()), values[values.size() / 2]);
+  }
+  for (int p = 0; p < 16; ++p) {
+    vector<int> values;
+    for (const auto &row : profile.bc6)
+      if (row.ix_class) values.push_back(row.ix[p]);
+    median_ix[p] = values.empty() ? 8 : (nth_element(values.begin(), values.begin() + values.size() / 2, values.end()), values[values.size() / 2]);
+  }
+  for (auto &row : profile.bc6) {
+    if (!row.ep_class) {
+      for (int j = 0; j < 12; ++j) {
+        row.ep[2 * j] = uint8_t(median_ep[j]);
+        row.ep[2 * j + 1] = uint8_t(median_ep[j] >> 8);
+      }
+      row.ep_class = 1;
+      ++changed;
+    }
+    if (!row.ix_class) {
+      for (int p = 0; p < 16; ++p) row.ix[p] = uint8_t(median_ix[p]);
+      row.ix_class = 1;
+      ++changed;
+    }
+  }
+  return changed;
+}
+
+unsigned neutral_block(unsigned codec, uint8_t *dst) {
+  constexpr uint8_t grey565[] = {0x10, 0x84, 0x10, 0x84, 0, 0, 0, 0};
+  switch (codec) {
+  case 1:
+    copy_n(grey565, 8, dst);
+    return 8;
+  case 2:
+    fill_n(dst, 8, 0xff);
+    copy_n(grey565, 8, dst + 8);
+    return 16;
+  case 3:
+    fill_n(dst, 8, 0);
+    dst[0] = dst[1] = 0xff;
+    copy_n(grey565, 8, dst + 8);
+    return 16;
+  case 4:
+  case 5:
+    for (unsigned k = 0; k < (codec == 5 ? 16u : 8u); ++k)
+      dst[k] = k % 8 < 2 ? 0x80 : 0;
+    return codec == 5 ? 16 : 8;
+  case 6:
+    fill_n(dst, 16, 0);
+    dst[0] = 0x03;
+    return 16;
+  case 7: {
+    fill_n(dst, 16, 0);
+    BitWriter writer{dst};
+    writer.put(1 << 5, 6);
+    writer.put(0, 2);
+    for (int k = 0; k < 6; ++k) writer.put(64, 7);
+    writer.put(255, 8);
+    writer.put(255, 8);
+    return 16;
+  }
+  default:
+    return 0;
+  }
 }
 } // namespace leonida::bcpack

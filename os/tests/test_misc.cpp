@@ -5,6 +5,8 @@
 #include <werapi.h>
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <ctime>
 #include <string>
 #include <strings.h>
@@ -44,6 +46,32 @@ static void test_time() {
     ULONGLONG ui = 0;
     CHECK(QueryUnbiasedInterruptTime(&ui));
     CHECK(ui > 0);
+
+    {
+        auto sample = [] {
+            struct S { double qpc, tick, unbiased, mono, uptime, steady; } s;
+            LARGE_INTEGER q;
+            ULONGLONG u = 0;
+            s.uptime = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
+            QueryPerformanceCounter(&q);
+            s.qpc = (double)q.QuadPart / 1e4;
+            s.tick = (double)GetTickCount64();
+            QueryUnbiasedInterruptTime(&u);
+            s.unbiased = (double)u / 1e4;
+            s.mono = (double)gta6rt_time_monotonic_ns() / 1e6;
+            s.steady = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6;
+            return s;
+        };
+        const auto a = sample();
+        Sleep(100);
+        const auto b = sample();
+        const double d[] = {b.qpc - a.qpc, b.tick - a.tick, b.unbiased - a.unbiased, b.mono - a.mono, b.uptime - a.uptime,
+                            b.steady - a.steady};
+        for (double x : d) CHECK(x >= 95 && x < 600);
+        const double base = a.uptime;
+        for (double x : {a.qpc, a.tick, a.unbiased, a.mono}) CHECK(std::fabs(x - base) < 50);
+    }
 
     m0 = gta6rt_time_monotonic_ns();
     Sleep(0);

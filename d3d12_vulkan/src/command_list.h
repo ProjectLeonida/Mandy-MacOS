@@ -702,12 +702,21 @@ struct AccelerationStructurePostbuild {
     std::uint64_t dest_room = 0;  // as CopyAccelerationStructure::dst_room
 };
 
+// The console's CopyMemoryToMemoryX (list slot 62, forwarded under GTA6RT_XS_SLOT_62=1): `bytes` from console VA
+// `src_va` to `dst_va`, in the list's order like any copy. Either address may lie in no resource (the title's own
+// memory): the replay resolves both by address. Only the Metal recorder makes one.
+struct CopyMemoryByAddress {
+    std::uint64_t dst_va = 0;
+    std::uint64_t src_va = 0;
+    std::uint64_t bytes = 0;
+};
+
 using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, GlobalBarrier, BufferBarrier,
                              TextureBarrier, ClearRenderTarget, ClearDepthStencil, CopyBuffer, CopyTexture,
                              CopyResource, ResolveSubresource, Predication, ClearUnorderedAccess, DiscardResource,
                              WriteImmediate, label::Write, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, DebugMarker,
                              ExecuteIndirect, BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
-                             AccelerationStructurePostbuild, IndirectRasterDraw>;
+                             AccelerationStructurePostbuild, IndirectRasterDraw, CopyMemoryByAddress>;
 
 struct DrawCommandView {
     const Draw* state = nullptr;
@@ -862,6 +871,11 @@ public:
     bool write_immediate(const WriteImmediate& write) {
         if (!write.address || write.address % 4 || write.mode > write_immediate_mode::marker_out) return false;
         return append(write);
+    }
+
+    bool copy_memory(const CopyMemoryByAddress& copy) {
+        if (!copy.dst_va || !copy.src_va || !copy.bytes) return false;
+        return append(copy);
     }
 
     // AtomicCopyBufferUINT/UINT64: both offsets aligned to the copy's size and each dependency on a named resource with

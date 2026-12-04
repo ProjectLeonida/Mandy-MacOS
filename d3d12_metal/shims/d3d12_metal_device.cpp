@@ -61,8 +61,10 @@
 #include "../src/metal_formats.h"
 #include "../src/metal_shaders.h"
 #include "../src/metal_capture.h"
+#include "../src/metal_xdxr_replay.h"
 #include "pcache.h"
 #include "upscale.h"
+#include "tsharp_rules.h"
 #include <gta6rt_metal/metal_backend.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "advapi32.lib")
@@ -4074,13 +4076,122 @@ struct DeviceState {
 
     // BuildRaytracingAccelerationStructure: every address of `b` in place, or false (logged) when one has no copy.
     // Unchanged on a device that builds KHR structures (they are named by their resources' VAs) or none.
-    // Ray tracing (XDXR acceleration-structure builds in compute) is not ported to Metal: the builds are refused.
-    bool resolve_xdxr_build(leonida::BuildAccelerationStructure&) {
+    // Ray tracing (XDXR acceleration-structure builds in compute) is refused unless GTA6RT_METAL_RAYTRACING=1
+    // (src/metal_xdxr.h); then the addresses resolve as on the Vulkan path.
+    bool resolve_xdxr_build(leonida::BuildAccelerationStructure& b) {
+        if (leonida::metal_xdxr::enabled()) return xdxr_counted(resolve_xdxr_build_metal(b));
         log_once("acceleration-structure builds are not implemented on Metal; refused", 0);
         return false;
     }
-    bool resolve_xdxr_copy(leonida::CopyAccelerationStructure&) { return false; }
-    bool resolve_xdxr_postbuild(leonida::AccelerationStructurePostbuild&) { return false; }
+    bool resolve_xdxr_copy(leonida::CopyAccelerationStructure& c) {
+        return leonida::metal_xdxr::enabled() && xdxr_counted(resolve_xdxr_copy_metal(c));
+    }
+    bool resolve_xdxr_postbuild(leonida::AccelerationStructurePostbuild& info) {
+        return leonida::metal_xdxr::enabled() && xdxr_counted(resolve_xdxr_postbuild_metal(info));
+    }
+
+    static bool xdxr_counted(bool resolved) {
+        auto& s = leonida::metal_xdxr::stats();
+        (resolved ? s.resolved : s.refused_resolve).fetch_add(1, std::memory_order_relaxed);
+        leonida::metal_xdxr::summary();
+        return resolved;
+    }
+
+    // d3d12_vulkan_device.cpp resolve_xdxr_build, on Metal: false (logged) when an address has no copy.
+    bool resolve_xdxr_build_metal(leonida::BuildAccelerationStructure& b) {
+        if (!context) return false;
+        leonida::XdxrLayout layout;
+        // A count the format cannot hold: left as it was, and refused at replay (metal_xdxr_replay.h).
+        if (!layout.compute(leonida::metal_xdxr::elements(b), b.is_tlas, leonida::metal_xdxr::box16(b))) return true;
+        const std::uint64_t title_dst = b.dst_va;
+        std::uint64_t out = 0;
+        // The destination holds the records the traversal shaders find by a 256-byte-unit address (an INSTANCE
+        // record's BLAS, a BVH descriptor's base), so its copy must keep that alignment.
+        if (!bvh_va(b.dst_va, layout.size, true, out) || (out & 255))
+            return bvh_refuse(bvh_dst, b.dst_va, layout.size), false;
+        b.dst_va = out;
+        if (!bvh_va(b.scratch_va, layout.scratch, true, out) || (out & 255))
+            return bvh_refuse(bvh_scratch, b.scratch_va, layout.scratch), false;
+        b.scratch_va = out;
+        if (b.update && b.src_va) {
+            if (b.src_va == title_dst) {
+                b.src_va = b.dst_va;
+            } else {
+                if (!bvh_va(b.src_va, layout.size, true, out) || (out & 255))
+                    return bvh_refuse(bvh_source, b.src_va, layout.size), false;
+                b.src_va = out;
+            }
+        }
+        if (b.is_tlas) {
+            // The builder reads 64-byte descs one after another; a pointer array would be read as descs.
+            if (b.instance_count && b.instance_pointers)
+                return bvh_refuse(bvh_layout, b.instances_va, 8ull * b.instance_count), false;
+            if (b.instance_count) {
+                if (!bvh_va(b.instances_va, 64ull * b.instance_count, false, out))
+                    return bvh_refuse(bvh_instances, b.instances_va, 64ull * b.instance_count), false;
+                b.instances_va = out;
+            }
+        } else {
+            for (auto& t : b.triangles) {
+                const std::uint64_t triangles = (t.index_type ? t.index_count : t.vertex_count) / 3;
+                if (!triangles) continue;
+                const std::uint64_t vertices = t.index_type ? t.vertex_count : 3 * triangles;
+                const std::uint64_t element = t.vertex_format == VK_FORMAT_R32G32_SFLOAT ? 8 : 12;
+                const std::uint64_t vertex_bytes = vertices ? (vertices - 1) * t.vertex_stride + element : 0;
+                if (vertex_bytes && !bvh_va(t.vertex_va, vertex_bytes, false, out))
+                    return bvh_refuse(bvh_vertices, t.vertex_va, vertex_bytes), false;
+                t.vertex_va = out;
+                if (t.index_type && t.index_va) {
+                    const std::uint64_t index_bytes = 3 * triangles * (t.index_type == 1 ? 2 : 4);
+                    if (!bvh_va(t.index_va, index_bytes, false, out))
+                        return bvh_refuse(bvh_indices, t.index_va, index_bytes), false;
+                    t.index_va = out;
+                }
+                if (t.transform_va) {
+                    if (!bvh_va(t.transform_va, 48, false, out))
+                        return bvh_refuse(bvh_transform, t.transform_va, 48), false;
+                    t.transform_va = out;
+                }
+            }
+        }
+        bvh_note_size(title_dst, layout.size);
+        bvh_resolved_builds.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool resolve_xdxr_copy_metal(leonida::CopyAccelerationStructure& c) {
+        if (!context) return false;
+        const std::uint64_t known = bvh_known_size(c.src_va);
+        const std::uint64_t want = known ? known : leonida::XdxrLayout::header_size;
+        const std::uint64_t title_dst = c.dst_va;
+        std::uint64_t out = 0, room = 0;
+        if (!bvh_va(c.src_va, want, true, out, &room) || (out & 255))
+            return bvh_refuse(bvh_copy_src, c.src_va, want), false;
+        c.src_va = out;
+        c.src_room = room;
+        if (!bvh_va(c.dst_va, want, true, out, &room) || (out & 255))
+            return bvh_refuse(bvh_copy_dst, c.dst_va, want), false;
+        c.dst_va = out;
+        c.dst_room = room;
+        if (known) bvh_note_size(title_dst, known);
+        return true;
+    }
+
+    bool resolve_xdxr_postbuild_metal(leonida::AccelerationStructurePostbuild& info) {
+        if (!context) return false;
+        std::uint64_t out = 0, room = 0;
+        const std::uint64_t bytes = 8ull * info.sources.size();
+        if (!bvh_va(info.dest_va, bytes, true, out, &room) || (out & 7))
+            return bvh_refuse(bvh_postbuild_dst, info.dest_va, bytes), false;
+        info.dest_va = out;
+        info.dest_room = room;
+        for (auto& source : info.sources) {
+            if (!bvh_va(source, leonida::XdxrLayout::header_size, true, out) || (out & 255))
+                return bvh_refuse(bvh_postbuild_src, source, leonida::XdxrLayout::header_size), false;
+            source = out;
+        }
+        return true;
+    }
 
     // A list value write (list_values::Pump::land, labels) to a VA past the arena is stored by the host at that
     // number. A buffer that missed a full arena has a shader VA in an external block (external_window): the value
@@ -10344,8 +10455,13 @@ public:
             compute_.not_ready = gpu::NotReady::skip;
             compute_.priority = gpu::Priority::demand;
             compute_.label = label_.c_str();
-            compute_pipeline_ = gta6rt::pcache::make_compute(*device_.gpu, compute_, this, stage_names_[0]);
-            if (!compute_pipeline_) return fail("compute pipeline creation failed");
+            std::string refused;
+            compute_pipeline_ = gta6rt::pcache::direct_enabled()
+                                    ? gta6rt::pcache::make_compute(*device_.gpu, compute_, this, stage_names_[0], &refused)
+                                    : gta6rt::pcache::make_compute(*device_.gpu, compute_, this, stage_names_[0]);
+            if (!compute_pipeline_)
+                return fail(refused.empty() ? "compute pipeline creation failed"
+                                            : ("refused by Metal for this archive before: " + refused).c_str());
             leonida::MetalComputePipeline e;
             e.pipeline = compute_pipeline_.get();
             e.code_base = code_base_;
@@ -10365,13 +10481,25 @@ public:
                 mesh_.object_threads = {1, 1, 1};
                 mesh_.mesh_threads = {128, 1, 1};
             }
-            mesh_pso_ = probed_ || split_mesh_ || dual_source_
-                            ? device_.gpu->create_mesh_pipeline(mesh_)
-                            : gta6rt::pcache::make_mesh(*device_.gpu, mesh_, this, stage_names_[0], stage_names_[1]);
+            const bool direct = gta6rt::pcache::direct_enabled();
+            std::string refused;
+            gta6rt::pcache::Variant variant;
+            if (direct && !probed_ && !pcache_variant(variant)) {
+                ++mesh_build_failed();
+                return fail("split64 row of the shader store changed since the PSO was created (pipeline cache key)");
+            }
+            if (probed_ || ((split_mesh_ || dual_source_) && !direct))
+                mesh_pso_ = device_.gpu->create_mesh_pipeline(mesh_);
+            else if (direct)
+                mesh_pso_ = gta6rt::pcache::make_mesh(*device_.gpu, mesh_, this, stage_names_[0], stage_names_[1], variant,
+                                                      &refused);
+            else
+                mesh_pso_ = gta6rt::pcache::make_mesh(*device_.gpu, mesh_, this, stage_names_[0], stage_names_[1]);
             if (mesh_pso_ && split_mesh_) ++split_built();
             if (!mesh_pso_) {
                 ++mesh_build_failed();
-                return fail("mesh pipeline creation failed");
+                return fail(refused.empty() ? "mesh pipeline creation failed"
+                                            : ("refused by Metal for this archive before: " + refused).c_str());
             }
             ++mesh_built();
             leonida::MetalGraphicsPipeline e;
@@ -10389,10 +10517,20 @@ public:
             render_.not_ready = gpu::NotReady::skip;
             render_.priority = gpu::Priority::demand;
             render_.label = label_.c_str();
-            render_pipeline_ = dual_source_
-                                   ? device_.gpu->create_render_pipeline(render_)
-                                   : gta6rt::pcache::make_render(*device_.gpu, render_, this, stage_names_[0], stage_names_[1]);
-            if (!render_pipeline_) return fail("render pipeline creation failed");
+            const bool direct = gta6rt::pcache::direct_enabled();
+            std::string refused;
+            gta6rt::pcache::Variant variant;
+            if (direct) pcache_variant(variant);
+            if (dual_source_ && !direct)
+                render_pipeline_ = device_.gpu->create_render_pipeline(render_);
+            else if (direct)
+                render_pipeline_ = gta6rt::pcache::make_render(*device_.gpu, render_, this, stage_names_[0],
+                                                               stage_names_[1], variant, &refused);
+            else
+                render_pipeline_ = gta6rt::pcache::make_render(*device_.gpu, render_, this, stage_names_[0], stage_names_[1]);
+            if (!render_pipeline_)
+                return fail(refused.empty() ? "render pipeline creation failed"
+                                            : ("refused by Metal for this archive before: " + refused).c_str());
             publish_render();
         }
         built_ = true;
@@ -10424,14 +10562,38 @@ public:
         d.rect = leonida::gpu::RectMode::vertex_expand;
         rect_label_ = label_ + " (rect list)";
         d.label = rect_label_.c_str();
-        rect_pipeline_ = gta6rt::pcache::make_render(*device_.gpu, d, this, stage_names_[0], stage_names_[1]);
+        std::string refused;
+        if (gta6rt::pcache::direct_enabled()) {
+            gta6rt::pcache::Variant variant;
+            pcache_variant(variant);
+            rect_pipeline_ = gta6rt::pcache::make_render(*device_.gpu, d, this, stage_names_[0], stage_names_[1], variant,
+                                                         &refused);
+        } else {
+            rect_pipeline_ = gta6rt::pcache::make_render(*device_.gpu, d, this, stage_names_[0], stage_names_[1]);
+        }
         if (!rect_pipeline_) {
             rect_failed_ = true;
-            std::fprintf(stderr, "[rt] d3d12-metal: rect-list variant refused: %s\n", label_.c_str());
+            std::fprintf(stderr, "[rt] d3d12-metal: rect-list variant refused: %s%s%s\n", label_.c_str(),
+                         refused.empty() ? "" : ": refused by Metal for this archive before: ", refused.c_str());
             return false;
         }
         rect_variants().fetch_add(1, std::memory_order_relaxed);
         publish_render();
+        return true;
+    }
+    // GTA6RT_METAL_PCACHE_DIRECT=1: what the pipeline cache key adds for this PSO (the split64 route's libraries as
+    // ensure_built loads them, the dual-source pixel shader). False when the store's split64 row is not the one the
+    // PSO was created with.
+    bool pcache_variant(gta6rt::pcache::Variant& v) const {
+        v = {};
+        v.dual = dual_source_ && dual_variant_enabled() && !stage_names_[1].empty();
+        if (!split_mesh_) return true;
+        const auto* m = device_.shaders ? device_.shaders->manifest_entry(stage_names_[0]) : nullptr;
+        if (!m || !m->split.present || m->split.mesh_metallib != split_mesh_lib_ ||
+            m->split.object_metallib != split_object_lib_)
+            return false;
+        v.split = gta6rt::pcache::split_content(m->split.chunks, m->split.vmax, m->split.pmax, split_mesh_lib_,
+                                                split_object_lib_);
         return true;
     }
     static std::atomic<long>& probe_budget() {
@@ -11377,7 +11539,7 @@ void note_tsharp_view_refused(const leonida::gfx10::ImageWords& words, const leo
 bool tsharp_twins_on() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_TSHARP_TWINS");
-        return v && std::strcmp(v, "0") != 0;
+        return (v && std::strcmp(v, "0") != 0) || tsharp_rules::class_on(tsharp_rules::format);
     }();
     return on;
 }
@@ -11436,8 +11598,12 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
         std::lock_guard lock(device.descriptor_mutex);
         if (!device.bindless) return refuse("no bindless set");
         if (device.image_entries.count(words)) return TitleImage::known;
-        if (g::has_hardware_volume_uav_slice_offset(words, image))
+        namespace tr = tsharp_rules;
+        const bool slice_offset = g::has_hardware_volume_uav_slice_offset(words, image);
+        if (slice_offset && (!tr::class_on(tr::volume) || !tr::under_cap(tr::volume))) {
+            tr::note(tr::volume, false);
             return refuse("a title-written 3D UAV with a slice offset is not supported");
+        }
         auto found = device.images_by_address.find(image.address);
         // Memory of the texture stream pool has two addresses, the CPU view's and the GPU-only alias the title hands
         // to the GPU (title_gpu_views): a T# naming either finds a texture registered under the other.
@@ -11472,12 +11638,37 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
                                    : !volume && !line && !msaa;
         if (!r.descriptor_image() && !r.deferrable_sample()) return refuse("the texture has no image");
         if (!type_fits) return refuse("T# type or samples do not fit the texture");
-        if (!msaa && image.first_mip + image.mip_count > d.MipLevels) return refuse("T# names mips the texture lacks");
+        std::array<bool, tr::class_count> ruled{};
+        if (!msaa && image.first_mip + image.mip_count > d.MipLevels) {
+            if (!tr::class_on(tr::mips) || !tr::under_cap(tr::mips) || !tr::clamp_mips(image, d.MipLevels)) {
+                tr::note(tr::mips, false);
+                return refuse("T# names mips the texture lacks");
+            }
+            ruled[tr::mips] = true;
+        }
         if (image.type == g::ImageType::cube && !(r.format() && layers >= 6))
             return refuse("cube T# on fewer than six layers");
-        if (!volume && image.first_layer + image.layer_count > layers)
-            return refuse("T# names layers the texture lacks");
-        const bool storage = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !msaa &&
+        if (!volume && image.first_layer + image.layer_count > layers) {
+            if (!tr::class_on(tr::layers) || !tr::under_cap(tr::layers) || !tr::clamp_layers(image, layers)) {
+                tr::note(tr::layers, false);
+                return refuse("T# names layers the texture lacks");
+            }
+            ruled[tr::layers] = true;
+        }
+        if (slice_offset) {
+            if (tr::volume_slices_inside(image, d.DepthOrArraySize)) {
+                tr::counters().volume_inside.fetch_add(1, std::memory_order_relaxed);
+                tr::note(tr::volume, false);
+                return refuse("a title-written 3D UAV slice range inside the volume needs the translator");
+            }
+            tr::whole_volume(image, d.DepthOrArraySize);
+            ruled[tr::volume] = true;
+        }
+        const auto note_ruled = [&ruled](bool bound) {
+            for (unsigned c = 0; c < tr::class_count; ++c)
+                if (ruled[c]) tr::note(tr::Class(c), bound);
+        };
+        const bool storage = !slice_offset && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !msaa &&
                              r.aspects() == VK_IMAGE_ASPECT_COLOR_BIT;
         if (!r.descriptor_image()) {
             Resource::PendingView v;
@@ -11492,13 +11683,23 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
             if (r.defer_view(v)) {
                 r.note_shader_view();
                 note_tsharp_wanted(r.title_address());
+                note_ruled(true);
                 return TitleImage::bound;
             }
         }
         if (!device.bind_image_locked(words, image, r.descriptor_image(), r.format(), r.aspects(), storage,
                                       r.has_view_format_list(), r.uint_backed())) {
             note_tsharp_view_refused(words, image, r);
-            if (!twin_wanted(r, image)) return refuse("no view for the T#'s format or range");
+            note_ruled(false);
+            if (image.format == 0) tr::counters().null_format.fetch_add(1, std::memory_order_relaxed);
+            if (!twin_wanted(r, image)) {
+                const VkFormat named = g::vulkan_format(image.format);
+                if (bc_block_bytes(named) && bc_block_bytes(named) == bc_block_bytes(r.format()) && named != r.format())
+                    tr::note(tr::format, false);
+                else if (image.format != 0)
+                    tr::counters().other_view.fetch_add(1, std::memory_order_relaxed);
+                return refuse("no view for the T#'s format or range");
+            }
             const auto key = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(r.title_address()));
             const auto [first, last] = device.twin_images.equal_range(key);
             for (auto it = first; it != last; ++it) {
@@ -11519,12 +11720,15 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
                 }
                 t.note_shader_view();
                 g_twin_binds.fetch_add(1, std::memory_order_relaxed);
+                tr::note(tr::format, true);
                 return TitleImage::bound;
             }
             g_twin_wanted.fetch_add(1, std::memory_order_relaxed);
+            tr::note(tr::format, false);
             note_tsharp_miss(key, words);
             return refuse("another BC format of the texture's block size (a format twin is wanted)");
         }
+        note_ruled(true);
         r.note_shader_view();  // Include descriptors written directly into title heaps.
         if (image.first_mip < r.mip_base()) note_tsharp_wanted(r.title_address());  // it may have more levels now
         if (r.sparse_image()) sparse = r.id();
@@ -12189,10 +12393,32 @@ public:
                     };
                     pcfg.libraries = [this](const std::string& name, const char* stage, std::function<void()> ready) {
                         gta6rt::pcache::Library out;
-                        auto lib = state_.shaders->find(name, stage, std::move(ready), &out.pending, &out.error);
+                        const std::string tag = stage;
+                        if (tag == "ms+split" || tag == "os+split") {
+                            const auto* e = state_.shaders->manifest_entry(name);
+                            if (!e || e->mesh_route != "split64" || !e->split.present) {
+                                out.error = "no split64 route in the shader store";
+                                return out;
+                            }
+                            auto lib = state_.shaders->load_relative(
+                                tag[0] == 'm' ? e->split.mesh_metallib : e->split.object_metallib, &out.error);
+                            out.library = lib.library.get();
+                            out.entry = lib.entry;
+                            return out;
+                        }
+                        const bool dual = tag == "ps+dual";
+                        auto lib = state_.shaders->find(name, dual ? "ps" : stage, std::move(ready), &out.pending,
+                                                        &out.error, dual ? "dual" : "");
                         out.library = lib.library.get();
                         out.entry = lib.entry;
                         return out;
+                    };
+                    pcfg.split_content = [this](const std::string& name) {
+                        const auto* e = state_.shaders->manifest_entry(name);
+                        if (!e || e->mesh_route != "split64" || !e->split.present || !PipelineState::split_route_enabled())
+                            return std::string();
+                        return gta6rt::pcache::split_content(e->split.chunks, e->split.vmax, e->split.pmax,
+                                                             e->split.mesh_metallib, e->split.object_metallib);
                     };
                     gta6rt::pcache::start(pcfg);
                 }
@@ -13255,7 +13481,7 @@ public:
     const VulkanDeviceInfo& info() const { return state_.info; }
     // Acceleration-structure resources work: KHR builds, or the XDXR records (which need the GPU address arena).
     bool acceleration_structures() const {
-        return false;
+        return leonida::metal_xdxr::enabled();
     }
     bool upload_in_vram() const { return false; }
     leonida::MetalContext& context() { return *state_.context; }
@@ -16127,6 +16353,10 @@ private:
                          static_cast<unsigned long long>(orphan_made_), modes.c_str(), double(orphan_bytes_) / 1048576.0,
                          static_cast<unsigned long long>(orphan_replaced_), skipped.c_str());
         }
+        if (tsharp_rules::any_counted())
+            std::fprintf(stderr, "[rt] d3d12-metal: title T# classes the layer refused (since start, calls bound by the "
+                                 "class's rule/still refused): %s\n",
+                         tsharp_rules::summary().c_str());
         if (tsharp_textures_on()) {
             // T#s refused this time are looked at again when they next name no texture (another texture may have gone).
             TsharpNotes& n = tsharp_notes();
@@ -18864,7 +19094,9 @@ public:
             *opts = {};
             opts->SRVOnlyTiledResourceTier3 = FALSE;
             opts->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
-            opts->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+            // GTA6RT_METAL_RAYTRACING=1: acceleration-structure builds (XDXR records); no DispatchRays or ray queries.
+            opts->RaytracingTier = leonida::metal_xdxr::enabled() ? D3D12_RAYTRACING_TIER_1_0
+                                                                 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
             return d3d12_trace::result(method, S_OK);
         }
         case D3D12_FEATURE_D3D12_OPTIONS7: {
@@ -20390,15 +20622,43 @@ bool acceleration_structure_dropped(const char* what) {
                              "them)\n", what);
     return false;
 }
+
+// GTA6RT_METAL_RAYTRACING=1: the list's device resolves the command's addresses (DeviceState::resolve_xdxr_*). A list
+// of no device of this layer is refused: its title addresses would be read and written at heap_base + VA.
+Device* acceleration_structure_device(IUnknown* device) {
+    Device* d = device ? Device::from<Device>(device) : nullptr;
+    if (!d && device)
+        if (ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device)) d = Device::from<Device>(real);
+    if (!d) {
+        leonida::metal_xdxr::stats().refused_resolve.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            std::fprintf(stderr, "[rt] d3d12-metal: an acceleration-structure command on a list whose device is not "
+                                 "this layer's: refused\n");
+    }
+    return d;
+}
 }  // namespace
 
-bool resolve_acceleration_structure_build(IUnknown*, leonida::BuildAccelerationStructure&) {
+bool resolve_acceleration_structure_build(IUnknown* device, leonida::BuildAccelerationStructure& build) {
+    if (leonida::metal_xdxr::enabled()) {
+        Device* d = acceleration_structure_device(device);
+        return d && d->resolve_xdxr_build(build);
+    }
     return acceleration_structure_dropped("BuildRaytracingAccelerationStructure");
 }
-bool resolve_acceleration_structure_copy(IUnknown*, leonida::CopyAccelerationStructure&) {
+bool resolve_acceleration_structure_copy(IUnknown* device, leonida::CopyAccelerationStructure& copy) {
+    if (leonida::metal_xdxr::enabled()) {
+        Device* d = acceleration_structure_device(device);
+        return d && d->resolve_xdxr_copy(copy);
+    }
     return acceleration_structure_dropped("CopyRaytracingAccelerationStructure");
 }
-bool resolve_acceleration_structure_postbuild(IUnknown*, leonida::AccelerationStructurePostbuild&) {
+bool resolve_acceleration_structure_postbuild(IUnknown* device, leonida::AccelerationStructurePostbuild& info) {
+    if (leonida::metal_xdxr::enabled()) {
+        Device* d = acceleration_structure_device(device);
+        return d && d->resolve_xdxr_postbuild(info);
+    }
     return acceleration_structure_dropped("EmitRaytracingAccelerationStructurePostbuildInfo");
 }
 

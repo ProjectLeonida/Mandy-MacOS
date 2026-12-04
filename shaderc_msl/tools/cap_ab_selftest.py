@@ -146,6 +146,7 @@ def run(cmd, **kw):
 def main():
     st, work = sys.argv[1], sys.argv[2]
     os.makedirs(work, exist_ok=True)
+    os.environ.setdefault("GTA6RT_CAPTURE_BLOBS", os.path.join(st, "blobs"))
     tex = capfile.read_tex(os.path.join(st, "selftest.tex"))
     table = bytearray(4096)
     for n, e in enumerate(tex["entries"][:16]):
@@ -203,7 +204,7 @@ def main():
 
 
 def mesh(st, work):
-    cap = [f for f in os.listdir(st) if f.endswith(".mscap")][0]
+    cap = sorted(f for f in os.listdir(st) if f.endswith(".mscap") and f.startswith("+MS_selftest"))[0]
     inp = os.path.join(work, "mcap_selftest_0")
     print(run([sys.executable, "-I", os.path.join(HERE, "mcap_input.py"), os.path.join(st, cap), inp]).strip())
     print(run([sys.executable, "-I", os.path.join(HERE, "mcap_input.py"), "--check", inp]).strip())

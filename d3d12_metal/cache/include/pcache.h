@@ -32,6 +32,9 @@ using ContentKeyFn = std::function<std::string(const std::string& name)>;
 
 // One pipeline as data: kind, shader names (stage 0: vs/ms/cs, stage 1: ps or empty) and the backend description
 // without libraries, root layout, compile mode, priority or label.
+// Variants (GTA6RT_METAL_PCACHE_DIRECT=1; encoded only when set, so a plain pipeline's text and key do not change):
+// split: a mesh pipeline of the split64 route (stage 0 is the store's split mesh library plus its object library),
+// identified by split_content(); dual: the pixel shader is the dual-source build of names[1].
 struct Spec {
     Kind kind = Kind::render;
     std::string names[2];
@@ -39,6 +42,8 @@ struct Spec {
     gpu::RenderPipelineDesc render;
     gpu::MeshPipelineDesc mesh;
     gpu::ComputePipelineDesc compute;
+    std::string split;
+    bool dual = false;
 };
 
 std::string encode(const Spec& spec);
@@ -48,6 +53,33 @@ std::string key_of(const std::string& text);  // 16 hex digits, FNV-1a 64 of the
 Spec spec_of(const gpu::RenderPipelineDesc& d, const std::string& vs, const std::string& ps, const ContentKeyFn& ck);
 Spec spec_of(const gpu::MeshPipelineDesc& d, const std::string& ms, const std::string& ps, const ContentKeyFn& ck);
 Spec spec_of(const gpu::ComputePipelineDesc& d, const std::string& cs, const ContentKeyFn& ck);
+
+struct Variant {
+    std::string split;  // split_content() of the split64 route, empty: none
+    bool dual = false;
+    bool any() const { return !split.empty() || dual; }
+};
+// "<chunks>.<vmax>.<pmax>.<mesh lib>.<object lib>": a library is its content-addressed file name (16 characters).
+std::string split_content(int chunks, int vmax, int pmax, const std::string& mesh_metallib,
+                          const std::string& object_metallib);
+// GTA6RT_METAL_PCACHE_DIRECT=1: split64 and dual-source pipelines are recorded, prebuilt and archived like the others,
+// and a pipeline Metal refused for a property of its functions is never compiled again for this archive.
+bool direct_enabled();
+
+// Refused-key memo: <archive dir>/pcache-refused-keys.txt, a header, "# version <archive key>", then
+// key<TAB>text<TAB>reason. load_refused keeps the lines of `version` whose key matches its text and whose text
+// decodes to a spec `current` accepts (the shaders' content keys now); with `rewrite` the file is rewritten without
+// the others.
+struct Refused {
+    std::string key, text, reason;
+};
+constexpr const char* kRefusedKeysFile = "pcache-refused-keys.txt";
+std::vector<Refused> load_refused(const std::string& path, const std::string& version,
+                                  const std::function<bool(const Spec&)>& current, bool rewrite,
+                                  std::size_t* dropped = nullptr);
+bool append_refused(const std::string& path, const std::string& version, const Refused& r);
+// Deterministic refusals only: Metal's limit errors after a compile, threadgroup memory in any wording.
+bool function_refusal(gpu::Status status, const gpu::PipelineLimit& limit, const std::string& error);
 
 // ---- manifest ----
 
@@ -96,6 +128,8 @@ std::string archive_version(const std::string& port_root, const std::string& cat
 // GTA6RT_METAL_ARCHIVE_TIERS is set, else all.
 gpu::Status open_archive(gpu::Device& device, const std::string& directory, const std::string& version, bool load,
                          std::string* log);
+// The key of the archive open_archive opened last (one line): the refusal memos' version.
+std::string opened_archive_key();
 
 // Writes what was added since the last flush as a new shard (port/metal: serialised with no compile lock held, to
 // .tmp, re-opened, then linked under a new name, so a file on disk is never overwritten). A failed write loses only
@@ -120,6 +154,9 @@ struct StartConfig {
     ContentKeyFn content_key;
     std::string directory;        // beside the archive: pcache-manifest.txt, pcache-bootstrap.txt
     unsigned max_in_flight = 4;   // prebuilt pipelines queued or compiling at once (port/metal runs at most its background limit)
+    // GTA6RT_METAL_PCACHE_DIRECT=1: a mesh shader's split_content() now, empty when it has no split64 route. Variant
+    // libraries are asked of `libraries` with the stages "ms+split", "os+split" (the object stage) and "ps+dual".
+    std::function<std::string(const std::string& name)> split_content;
 };
 
 bool enabled();
@@ -143,6 +180,16 @@ std::unique_ptr<gpu::MeshPipeline> make_mesh(gpu::Device& device, const gpu::Mes
                                              const std::string& ms, const std::string& ps);
 std::unique_ptr<gpu::ComputePipeline> make_compute(gpu::Device& device, const gpu::ComputePipelineDesc& desc,
                                                    const void* owner, const std::string& cs);
+// With a variant and the refused-key memo (GTA6RT_METAL_PCACHE_DIRECT=1): null with `refused` set, and no compile,
+// for a pipeline Metal refused before. Unset: a variant pipeline is created as given and not recorded (the old path).
+std::unique_ptr<gpu::RenderPipeline> make_render(gpu::Device& device, const gpu::RenderPipelineDesc& desc,
+                                                 const void* owner, const std::string& vs, const std::string& ps,
+                                                 const Variant& variant, std::string* refused);
+std::unique_ptr<gpu::MeshPipeline> make_mesh(gpu::Device& device, const gpu::MeshPipelineDesc& desc, const void* owner,
+                                             const std::string& ms, const std::string& ps, const Variant& variant,
+                                             std::string* refused);
+std::unique_ptr<gpu::ComputePipeline> make_compute(gpu::Device& device, const gpu::ComputePipelineDesc& desc,
+                                                   const void* owner, const std::string& cs, std::string* refused);
 // The owner (a PSO) is going away: its pipelines leave the stall watch.
 void forget(const void* owner);
 
@@ -157,6 +204,7 @@ void note_refused(const char* label, const char* reason);
 struct Counters {
     std::uint64_t first_uses = 0, adopted_ready = 0, adopted_compiling = 0, created = 0, prebuilt = 0,
                   prebuilt_from_archive = 0, prebuild_failed = 0, bootstrap_matched = 0, waits = 0, queued = 0;
+    std::uint64_t refused_first_uses = 0, refused_learned = 0, refused_known = 0;
     double wait_longest = 0, wait_sum = 0;
 };
 Counters counters();

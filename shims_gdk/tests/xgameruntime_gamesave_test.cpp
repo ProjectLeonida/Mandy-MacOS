@@ -10,8 +10,11 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
+#include <chrono>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <XAsync.h>
@@ -24,6 +27,7 @@
 
 namespace rt::shims {
 long xgameruntime_gamesave_open_handles();
+unsigned long long xgameruntime_gamesave_syncs();
 }
 
 namespace {
@@ -120,6 +124,27 @@ bool CALLBACK on_blob(const BlobInfo* info, void* context) {
     return true;
 }
 
+struct Gate {
+    std::atomic<bool> inside{false}, release{false}, timed_out{false};
+    void* save = nullptr;
+    Handle container = nullptr;
+    bool reentered = false;
+};
+bool CALLBACK blocking_blob(const BlobInfo*, void* context) {
+    auto* g = static_cast<Gate*>(context);
+    const char* names[] = {"a"};
+    uint32_t count = 1;
+    std::vector<uint64_t> buffer(256);
+    g->reentered = at<Read>(g->save, 20)(g->save, g->container, names, &count, buffer.size() * 8,
+                                         reinterpret_cast<Blob*>(buffer.data())) == S_OK;
+    g->inside = true;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!g->release.load() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!g->release.load()) g->timed_out = true;
+    return false;
+}
+
 }  // namespace
 
 int main() {
@@ -155,8 +180,8 @@ int main() {
     check(std::filesystem::is_directory(root / u"local-user"), "the provider's folder is <LEONIDA_SAVE_DIR>\\local-user");
 
     int64_t quota = 0;
-    check(at<Quota>(save, 7)(save, provider, &quota) == S_OK && quota == (int64_t{1} << 30),
-          "GetRemainingQuota of an empty provider is the whole 1 GiB");
+    check(at<Quota>(save, 7)(save, provider, &quota) == S_OK && quota == (int64_t{256} << 20),
+          "GetRemainingQuota of an empty provider is the whole 256 MB");
 
     // ---- containers and names ----
     Handle container = nullptr;
@@ -285,7 +310,7 @@ int main() {
     int64_t aquota = 0;
     check(at<WithAsync>(save, 8)(save, provider, &async) == S_OK && finished(&async) &&
               at<QuotaResult>(save, 9)(save, &async, &aquota) == S_OK &&
-              aquota == (int64_t{1} << 30) - static_cast<int64_t>(story.size()),
+              aquota == (int64_t{256} << 20) - static_cast<int64_t>(story.size()),
           "GetRemainingQuotaAsync subtracts what the saves hold");
 
     // ---- delete the container ----
@@ -310,7 +335,7 @@ int main() {
               std::filesystem::is_directory(std::filesystem::u8path(folder.c_str())),
           "FilesGetFolderWithUiResult returns a folder that exists");
     int64_t fquota = 0;
-    check(at<FilesQuota>(save, 32)(save, user, "SCID", &fquota) == S_OK && fquota == (int64_t{1} << 30),
+    check(at<FilesQuota>(save, 32)(save, user, "SCID", &fquota) == S_OK && fquota == (int64_t{256} << 20),
           "FilesGetRemainingQuota of an empty folder");
 
     // ---- a handle that outlives its container, after the heap hands the address out again ----
@@ -459,6 +484,80 @@ int main() {
         check(submit(rc, {{"a", "X"}, {"b", "Y"}}) == out_of_local, "an update that fails at a, before b is reached");
         gdk_test::release_file(held);
         check(read_blob(rollback_dir, u"b~b~") == "KEPT_B", "the failed update keeps the backup it did not write");
+
+        // ---- commits are synced to disk before and after the renames ----
+        const unsigned long long syncs_before = rt::shims::xgameruntime_gamesave_syncs();
+        check(submit(rc, {{"a", "SYNC_A"}, {"b", "SYNC_B"}}) == S_OK, "a two-blob update");
+        check(rt::shims::xgameruntime_gamesave_syncs() - syncs_before >= 3,
+              "each temporary file and the folder were synced (at least 3 syncs)");
+        check(read_blob(rollback_dir, u"a") == "SYNC_A" && read_blob(rollback_dir, u"b") == "SYNC_B" &&
+                  !std::filesystem::exists(rollback_dir / u"a~") && !std::filesystem::exists(rollback_dir / u"b~") &&
+                  !std::filesystem::exists(rollback_dir / u"a~b~"),
+              "synced update left no temporary or backup of its own");
+        {
+            Handle u = nullptr;
+            check(at<Create>(save, 23)(save, rc, "Shown name", &u) == S_OK &&
+                      at<Write>(save, 25)(save, u, "c", reinterpret_cast<const uint8_t*>("C"), 1) == S_OK &&
+                      at<Submit>(save, 27)(save, u) == S_OK,
+                  "an update with a display name");
+            at<Close>(save, 24)(save, u);
+            check(read_blob(rollback_dir, u".display") == "Shown name" && !std::filesystem::exists(rollback_dir / u".display~"),
+                  "the display name is written through a temporary that is renamed");
+        }
+
+        // ---- the global lock is not held across the title's callbacks ----
+        {
+            auto wait_for = [](std::atomic<bool>& flag) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!flag.load() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return flag.load();
+            };
+            Gate gate;
+            gate.container = rc;
+            gate.save = save;
+            std::thread lister([&] { at<EnumBlobs>(save, 18)(save, rc, &gate, blocking_blob); });
+            check(wait_for(gate.inside), "an enumeration callback is running");
+            const auto t0 = std::chrono::steady_clock::now();
+            const HRESULT hr = submit(rc, {{"a", "WHILE_LISTING"}});
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            check(hr == S_OK && ms < 3000, "a commit completes while another thread is inside an enumeration callback");
+            Seen seen;
+            Handle other = nullptr;
+            check(at<Create>(save, 16)(save, provider, "cbother", &other) == S_OK, "a container is created meanwhile");
+            check(at<EnumContainers>(save, 14)(save, provider, &seen, on_container) == S_OK && !seen.names.empty(),
+                  "containers can be listed meanwhile");
+            at<Close>(save, 17)(save, other);
+            gate.release = true;
+            lister.join();
+            check(gate.reentered && !gate.timed_out, "the callback could call ReadBlobData itself and was not blocked");
+            check(read_blob(rollback_dir, u"a") == "WHILE_LISTING", "the commit made while the callback ran is on disk");
+        }
+
+        // ---- the quota is 256 MB per user ----
+        {
+            Handle qc = nullptr;
+            check(at<Create>(save, 16)(save, provider, "quota", &qc) == S_OK && qc, "CreateContainer for the quota check");
+            const std::vector<uint8_t> chunk(16u << 20, 0x5a);
+            auto put = [&](const std::string& blob, size_t bytes) -> HRESULT {
+                Handle u = nullptr;
+                HRESULT hr = at<Create>(save, 23)(save, qc, nullptr, &u);
+                if (SUCCEEDED(hr)) hr = at<Write>(save, 25)(save, u, blob.c_str(), chunk.data(), bytes);
+                if (SUCCEEDED(hr)) hr = at<Submit>(save, 27)(save, u);
+                at<Close>(save, 24)(save, u);
+                return hr;
+            };
+            bool filled = true;
+            for (int i = 0; i < 15 && filled; ++i) filled = put("big" + std::to_string(i), chunk.size()) == S_OK;
+            check(filled, "fifteen 16 MB updates fit");
+            check(put("last", 15u << 20) == S_OK, "an update up to the quota fits");
+            const HRESULT over = put("over", 2u << 20);
+            check(over == static_cast<HRESULT>(0x80830006), "an update past 256 MB is refused with E_GS_QUOTA_EXCEEDED");
+            check(!std::filesystem::exists(root / u"local-user" / u"quota" / u"over"), "the refused update wrote nothing");
+            int64_t left = -1;
+            check(at<Quota>(save, 7)(save, provider, &left) == S_OK && left >= 0 && left < (1 << 20), "less than 1 MB of quota is left");
+            at<Close>(save, 17)(save, qc);
+            std::filesystem::remove_all(root / u"local-user" / u"quota", ec);
+        }
 
         at<Close>(save, 17)(save, rc);
     }

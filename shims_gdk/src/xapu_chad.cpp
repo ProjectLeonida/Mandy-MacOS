@@ -41,6 +41,12 @@
 // event is null (the reference's answer when the result-ready option is not set; the title polls the result count).
 // HYPOTHESIS: XDspActivate's outputs point at zeroed memory owned by the connection. XDspSubmitCommand leaves *id at
 // the title's 0, so the zeroed status reads as "command 0 done, no error" and the title does not wait.
+// GTA6RT_AUDIO_TAIL=1 (OFF by default; reference pages xdspsubmitcommand and xdspstatus): XDspSubmitCommand returns the
+// command sequence the reference describes (1 for the first command after XDspActivate, then +1 per submit) and the
+// status block reports it as submitted and processed with no failure at once (no convolution happens), so the
+// title's "processed == id and result == 0" wait still ends at once; and an Opus packet whose frame count after the
+// pre-skip is not a multiple of 8 is reported with its exact frame count (the remainder frames followed by zeros up to
+// the next multiple of 8) instead of being cut to a multiple of 8.
 #include <windows.h>
 #include <intrin.h>
 
@@ -129,6 +135,12 @@ struct ApuConnection {
 };
 
 std::atomic<int> g_logged_decode{0};
+std::atomic<uint64_t> g_tail_packets{0}, g_tail_frames{0};
+
+bool tail_exact() {
+    const char* v = std::getenv("GTA6RT_AUDIO_TAIL");
+    return v && *v && *v != '0';
+}
 
 void log_once(int bit, const char* text, long a = 0, long b = 0) {
     if (g_logged_decode.fetch_or(1 << bit) & (1 << bit)) return;
@@ -198,7 +210,20 @@ uint32_t decode(ApuConnection* c, const ApuDecodeCommand& cmd) {
     v.started = true;
     const uint32_t first = cmd.pre_skip > dropped ? std::min(cmd.pre_skip - dropped, frames) : 0;
     frames -= first;
-    frames &= ~7u;
+    if (const uint32_t rest = frames & 7u) {
+        g_tail_packets.fetch_add(1, std::memory_order_relaxed);
+        g_tail_frames.fetch_add(rest, std::memory_order_relaxed);
+        if (tail_exact()) {
+            std::memcpy(reinterpret_cast<void*>(out), pcm + size_t(first) * channels, size_t(frames) * channels * 4);
+            const uint32_t room = cmd.output_bytes / (channels * 4);
+            const uint32_t padded = std::min(frames + (8 - rest), room);
+            if (padded > frames)
+                std::memset(reinterpret_cast<uint8_t*>(out) + size_t(frames) * channels * 4, 0,
+                            size_t(padded - frames) * channels * 4);
+            return frames * channels * 4;
+        }
+        frames &= ~7u;
+    }
     std::memcpy(reinterpret_cast<void*>(out), pcm + size_t(first) * channels, size_t(frames) * channels * 4);
     return frames * channels * 4;
 #else
@@ -209,9 +234,13 @@ uint32_t decode(ApuConnection* c, const ApuDecodeCommand& cmd) {
 }
 
 struct DspConnection {
-    uint8_t status[256];
+    uint32_t status[64];   // XDspStatus at the start: last submitted, last processed, first failed, result
     uint8_t stream[256];
+    uint32_t sequence;
 };
+
+std::mutex g_dsp_mutex;
+std::set<const void*> g_dsp_streams;
 
 // gta6rt --trace FILE: the first call of each function and the first XApuEnqueueCommand of each command type, with
 // the caller, so the first boot shows what the title sends without a line per call.
@@ -261,11 +290,14 @@ HRESULT __stdcall XApuDisconnect(void* handle) {
     if (!c) return E_INVALIDARG;
     for (ApuVoice& v : c->voices) close_voice(v);
     std::fprintf(stderr, "[rt] xapu: disconnect: commands by type 1..5 = %llu %llu %llu %llu %llu, other %llu, results "
-                         "posted %llu, dropped %llu\n", static_cast<unsigned long long>(c->commands[1].load()),
+                         "posted %llu, dropped %llu; opus tails not a multiple of 8 frames: %llu packets, %llu frames (%s)\n",
+                 static_cast<unsigned long long>(c->commands[1].load()),
                  static_cast<unsigned long long>(c->commands[2].load()), static_cast<unsigned long long>(c->commands[3].load()),
                  static_cast<unsigned long long>(c->commands[4].load()), static_cast<unsigned long long>(c->commands[5].load()),
                  static_cast<unsigned long long>(c->commands[0].load() + c->commands[6].load()),
-                 static_cast<unsigned long long>(c->posted.load()), static_cast<unsigned long long>(c->dropped.load()));
+                 static_cast<unsigned long long>(c->posted.load()), static_cast<unsigned long long>(c->dropped.load()),
+                 static_cast<unsigned long long>(g_tail_packets.load()), static_cast<unsigned long long>(g_tail_frames.load()),
+                 tail_exact() ? "kept" : "cut");
     ::munmap(c->buffer, kApuBufferSize);
     delete c;
     return S_OK;
@@ -351,6 +383,10 @@ HRESULT __stdcall XDspConnectWithMaximumStreamLimit(void* buffer, uint32_t a, ui
 
 HRESULT __stdcall XDspDisconnect(void* handle) {
     note("XDspDisconnect", 0, _ReturnAddress());
+    if (handle) {
+        const std::lock_guard lock(g_dsp_mutex);
+        g_dsp_streams.erase(static_cast<DspConnection*>(handle)->stream);
+    }
     delete static_cast<DspConnection*>(handle);
     return S_OK;
 }
@@ -362,6 +398,12 @@ HRESULT __stdcall XDspActivate(void* handle, const void* description, void** sta
     if (!c) return E_INVALIDARG;
     if (status) *status = c->status;
     if (stream) *stream = c->stream;
+    if (tail_exact()) {
+        std::memset(c->status, 0, 4 * sizeof(uint32_t));
+        c->sequence = 0;
+        const std::lock_guard lock(g_dsp_mutex);
+        g_dsp_streams.insert(c->stream);
+    }
     return S_OK;
 }
 
@@ -371,9 +413,22 @@ HRESULT __stdcall XDspDeactivate(void* handle, uint64_t, uint64_t, uint64_t) {
     return S_OK;
 }
 
-// *id stays the 0 the title wrote, which the zeroed status block already reports as done.
-HRESULT __stdcall XDspSubmitCommand(void*, void*, uint32_t*) {
+// By default *id stays the 0 the title wrote, which the zeroed status block already reports as done. With
+// GTA6RT_AUDIO_TAIL=1 it is the reference's command sequence, reported as processed at once.
+HRESULT __stdcall XDspSubmitCommand(void* stream, void*, uint32_t* id) {
     note("XDspSubmitCommand", 0, _ReturnAddress());
+    if (!tail_exact()) return S_OK;
+    if (!stream || !id) return E_INVALIDARG;
+    DspConnection* c = nullptr;
+    {
+        const std::lock_guard lock(g_dsp_mutex);
+        if (!g_dsp_streams.count(stream)) return E_INVALIDARG;
+        c = reinterpret_cast<DspConnection*>(static_cast<uint8_t*>(stream) - offsetof(DspConnection, stream));
+        const uint32_t seq = ++c->sequence;
+        *id = seq;
+        c->status[0] = seq;
+        c->status[1] = seq;
+    }
     return S_OK;
 }
 

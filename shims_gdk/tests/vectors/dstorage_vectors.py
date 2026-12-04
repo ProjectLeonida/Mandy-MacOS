@@ -72,6 +72,18 @@ def write(out):
         assert expected[:16] * 32 == expected
         for label, data in (("profile_raw", packed), ("profile_first", expected[:16])):
             print(f"static constexpr uint8_t {label}{codec}[] = {{{', '.join(map(str, data))}}};", file=out)
+    # Block 0 seeds from history entry 254 (distance 2), the rest chain to their predecessor; the BC7 modes keep alpha
+    # in subset 0 (mode 4, rotation 0) or subset 1 (mode 7), the shapes whose alpha history a profile can lack.
+    for label, codec, config in (("missing_raw6", 6, None), ("missing_raw7a", 7, (4, 0, 0, 0)),
+                                 ("missing_raw7b", 7, (7, 0, 0, 0))):
+        lanes = [[0] * 64 for _ in range(16)]
+        cfg = enc.bptc.load_bc7()
+        for block in range(32):
+            lanes[1][2*block:2*block+2] = enc._deint4(2 if block == 0 else 1)
+            if config:
+                lanes[15][2*block:2*block+2] = divmod(cfg["rank_of"].index(cfg["config"].index(config)), 16)
+        packed = enc.encode_lanes(lanes, codec, q=10)
+        print(f"static constexpr uint8_t {label}[] = {{{', '.join(map(str, packed))}}};", file=out)
     seed = next(iter(enc.tables.BC1_HISTORY_PROVISIONAL))
     lanes = [[0] * 64 for _ in range(12)]
     distance = 256 - seed

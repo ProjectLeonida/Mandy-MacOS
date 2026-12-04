@@ -94,6 +94,7 @@ struct Decode {
 int main() {
     GDK_TEST_REGISTER();
     setenv("GTA6RT_XAPU_OPUS", "1", 1);
+    unsetenv("GTA6RT_AUDIO_TAIL");
     const auto connect = reinterpret_cast<ConnectFn>(rt::shims::find("xapu.dll", "XApuConnect"));
     const auto disconnect = reinterpret_cast<DisconnectFn>(rt::shims::find("xapu.dll", "XApuDisconnect"));
     const auto enqueue = reinterpret_cast<EnqueueFn>(rt::shims::find("xapu.dll", "XApuEnqueueCommand"));
@@ -116,6 +117,7 @@ int main() {
     const uint32_t open[16] = {1, slot, 0, 0, 0, 0, 1};
     enqueue(h, open, 0);
     uint8_t res[0x50] = {};
+    uint8_t r_scratch[0x50] = {};
     check(count(h, 0) == 1 && dequeue(h, res) == S_OK && res[0] == 1 && res[4] == slot, "open: one type 1 result");
 
     std::vector<float> out;
@@ -193,6 +195,60 @@ int main() {
     const uint32_t close[16] = {2, slot};
     enqueue(h, close, 0);
     check(count(h, 0) == 1 && dequeue(h, res) == S_OK && res[0] == 2, "close: one type 2 result");
+    // GTA6RT_AUDIO_TAIL=1: the same stream decodes to the same bytes (its packets are all multiples of 8 frames), and a
+    // packet whose frame count is not a multiple of 8 keeps its exact length with a zero pad instead of being cut.
+    auto run = [&](uint32_t s, size_t upto, uint32_t last_frames, std::vector<float>& pcm_out, uint32_t& last_bytes) {
+        pcm_out.clear();
+        for (size_t i = 0; i <= upto; ++i) {
+            std::memcpy(base + s * 0x280, packets[i].data(), packets[i].size());
+            Decode dd{};
+            dd.type = 3;
+            dd.slot = s;
+            dd.rate = 48000.0f;
+            dd.pre_skip = i == 0 ? 312 : 0;
+            dd.frames = i == upto ? last_frames : 960;
+            dd.bytes = static_cast<uint32_t>(packets[i].size());
+            dd.input = reinterpret_cast<uint64_t>(base + s * 0x280);
+            dd.output_bytes = 0xf00;
+            dd.output = reinterpret_cast<uint64_t>(base + 0x14000 + s * 0x1e00);
+            enqueue(h, reinterpret_cast<const uint32_t*>(&dd), 0);
+            uint8_t r[0x50] = {};
+            uint32_t bytes = 0;
+            if (count(h, 0) == 1 && dequeue(h, r) == S_OK) std::memcpy(&bytes, r + 0x34, 4);
+            const float* f = reinterpret_cast<const float*>(base + 0x14000 + s * 0x1e00);
+            pcm_out.insert(pcm_out.end(), f, f + bytes / 4);
+            if (i == upto) last_bytes = bytes;
+        }
+        const uint32_t cl[16] = {2, s};
+        enqueue(h, cl, 0);
+        dequeue(h, r_scratch);
+    };
+    {
+        std::vector<float> off, on;
+        uint32_t off_last = 0, on_last = 0;
+        unsetenv("GTA6RT_AUDIO_TAIL");
+        run(6, 40, 960, off, off_last);
+        setenv("GTA6RT_AUDIO_TAIL", "1", 1);
+        run(7, 40, 960, on, on_last);
+        check(off.size() == on.size() && std::memcmp(off.data(), on.data(), off.size() * 4) == 0 && off_last == on_last,
+              "GTA6RT_AUDIO_TAIL=1: a stream of 960-frame packets decodes to the same bytes as without it");
+        check(off.size() >= 40 * 400, "the comparison stream is not empty");
+
+        unsetenv("GTA6RT_AUDIO_TAIL");
+        run(6, 40, 500, off, off_last);
+        setenv("GTA6RT_AUDIO_TAIL", "1", 1);
+        run(7, 40, 500, on, on_last);
+        std::printf("xapu opus: a 500-frame last packet: %u bytes cut, %u bytes with the tail kept\n", off_last, on_last);
+        check(off_last % 32 == 0 && on_last >= off_last && on_last - off_last < 32,
+              "a packet that is not a multiple of 8 frames loses up to 7 frames by default and none with the switch");
+        const float* tail = reinterpret_cast<const float*>(base + 0x14000 + 7 * 0x1e00);
+        bool zero_pad = true;
+        for (uint32_t i = on_last / 4; i < (on_last + 31) / 32 * 8; ++i) zero_pad = zero_pad && tail[i] == 0.0f;
+        check(zero_pad, "the frames after the exact tail, up to the next multiple of 8, are zero");
+        check(on_last == 500 * 4, "the exact 500 frames are reported");
+        unsetenv("GTA6RT_AUDIO_TAIL");
+    }
+
     setenv("GTA6RT_XAPU_OPUS", "0", 1);
     Decode d{};
     d.type = 3;

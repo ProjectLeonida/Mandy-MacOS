@@ -14,17 +14,18 @@
 // can collide with (an encoded name never starts with '.'). Names ending in '~' are temporary files of an update in
 // progress; an encoded name never ends in '~' either.
 //
-// An update buffers its writes and deletes; SubmitUpdate writes every new blob to "<blob>~", then renames each over
-// its blob and removes the deleted ones, so a failed write leaves the container as it was.
+// An update buffers its writes and deletes; SubmitUpdate writes every new blob to "<blob>~" and syncs it to disk, then
+// renames each over its blob and removes the deleted ones, so a failed write or a killed process leaves the container
+// as it was; the folder is synced after the renames.
 //
-// ASSUMPTION (no executable yet): the quota is a fixed 1 GiB (the GDK says the per-user quota "is not a fixed size");
-// a blob name is at most 256 bytes (GS_MAX_BLOB_NAME_SIZE is not on the public pages); GetContainerInfo of a
+// The quota is 256 MB per user (the GDK's "Limits and quotas" page). ASSUMPTION (no executable yet): a blob name is at most 256 bytes (GS_MAX_BLOB_NAME_SIZE is not on the public pages); GetContainerInfo of a
 // container that does not exist returns S_OK without calling the callback; ReadBlobData with blobNames = nullptr
 // reads every blob of the container. syncOnDemand is accepted and ignored: nothing syncs offline.
 #include <windows.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -38,11 +39,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <shared_mutex>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <XAsync.h>
 #include <XAsyncProvider.h>
@@ -93,7 +97,7 @@ constexpr HRESULT E_GS_BLOB_NOT_FOUND = static_cast<HRESULT>(0x80830008);
 constexpr HRESULT E_GS_HANDLE_EXPIRED = static_cast<HRESULT>(0x8083000D);
 
 constexpr uint64_t kMaxUpdateBytes = 16ull * 1024 * 1024;   // GS_MAX_BLOB_SIZE, 16 MB: one blob and one update
-constexpr uint64_t kQuotaBytes = 1ull << 30;                 // ASSUMPTION, see the header
+constexpr uint64_t kQuotaBytes = 256ull << 20;               // per user, the GDK "Limits and quotas" page
 constexpr size_t kMaxContainerName = 256;
 constexpr size_t kMaxBlobName = 256;                         // ASSUMPTION, see the header
 
@@ -205,8 +209,20 @@ std::string name_list(const char* const* names, uint32_t count) {
 
 // ---- Handles ----
 
-// One mutex for the handle sets and the files: saves are small and rare, so nothing is gained by finer locking.
+// g_mutex guards the handle sets and the lock table below, and is never held across file I/O or a call into the title.
+// File consistency is per container: a commit holds its container's lock exclusively, reads and listings share it.
+// g_commit_mutex serialises the commits and container deletes, so the quota check sees stable sizes.
 std::recursive_mutex g_mutex;
+std::mutex g_commit_mutex;
+std::map<std::string, std::shared_ptr<std::shared_mutex>> g_dir_locks;
+std::atomic<uint64_t> g_syncs{0};
+
+std::shared_ptr<std::shared_mutex> dir_lock(const fs::path& dir) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    auto& l = g_dir_locks[dir.string()];
+    if (!l) l = std::make_shared<std::shared_mutex>();
+    return l;
+}
 
 struct XGameSaveProvider {
     fs::path user_dir;   // <root>\local-user
@@ -284,12 +300,36 @@ std::string read_text(const fs::path& p) {
     return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()) : std::string{};
 }
 
+bool sync_fd(int fd) {
+    g_syncs.fetch_add(1, std::memory_order_relaxed);
+    if (::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0) return true;
+    return errno == EINVAL || errno == ENOTSUP;
+}
+
+void sync_dir(const fs::path& dir) {
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    sync_fd(fd);
+    ::close(fd);
+}
+
 bool write_file(const fs::path& p, const void* data, size_t size) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-    f.close();
-    return !f.fail();
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    const auto* at = static_cast<const char*>(data);
+    bool ok = true;
+    while (size && ok) {
+        const ssize_t n = ::write(fd, at, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        at += n;
+        size -= static_cast<size_t>(n);
+    }
+    ok = ok && sync_fd(fd);
+    return ::close(fd) == 0 && ok;
 }
 
 struct ContainerRecord {
@@ -302,6 +342,8 @@ struct ContainerRecord {
 ContainerRecord describe(const std::string& name, const fs::path& dir) {
     ContainerRecord r;
     r.name = name;
+    const auto lock = dir_lock(dir);
+    std::shared_lock<std::shared_mutex> shared(*lock);
     r.display_name = read_text(dir / ".display");
     for (const BlobFile& b : list_blobs(dir)) {
         ++r.blob_count;
@@ -378,10 +420,11 @@ void pack(const std::vector<BlobRead>& blobs, void* buffer) {
     }
 }
 
-// Reads the named blobs (every blob when names is null) of a live container.
-HRESULT read_blobs(const XGameSaveContainer* c, const char* const* names, uint32_t count, std::vector<BlobRead>& out) {
+// Reads the named blobs (every blob when names is null) of a container folder, under its shared lock.
+HRESULT read_blobs(const fs::path& dir, const char* const* names, uint32_t count, std::vector<BlobRead>& out) {
     out.clear();
-    const fs::path dir = c->dir();
+    const auto lock = dir_lock(dir);
+    std::shared_lock<std::shared_mutex> shared(*lock);
     std::vector<std::string> wanted;
     if (names) {
         for (uint32_t i = 0; i < count; ++i) {
@@ -455,12 +498,20 @@ void remove_scratch(const std::vector<CommitStep>& steps) {
     }
 }
 
-HRESULT commit(XGameSaveUpdate* u) {
-    XGameSaveContainer* c = u->container;
-    const fs::path dir = c->dir();
+// What an update holds when it is submitted, copied so that no handle is touched while the files are written.
+struct CommitRequest {
+    fs::path user_dir, dir;
+    std::map<std::string, Op> ops;
+    std::string display_name;
+    bool has_display_name = false;
+};
+
+HRESULT commit(const CommitRequest& u) {
+    const fs::path& dir = u.dir;
+    std::lock_guard<std::mutex> commit_lock(g_commit_mutex);
     // The quota: what the container holds after the update, plus every other container.
-    uint64_t after = used_bytes(c->user_dir);
-    for (const auto& [name, op] : u->ops) {
+    uint64_t after = used_bytes(u.user_dir);
+    for (const auto& [name, op] : u.ops) {
         std::error_code ec;
         const fs::path p = dir / widen(encode_name(name));
         const uint64_t old = fs::is_regular_file(p, ec) ? static_cast<uint64_t>(fs::file_size(p, ec)) : 0;
@@ -468,6 +519,8 @@ HRESULT commit(XGameSaveUpdate* u) {
     }
     if (after > kQuotaBytes) return E_GS_QUOTA_EXCEEDED;
 
+    const auto dir_guard = dir_lock(dir);
+    std::unique_lock<std::shared_mutex> exclusive(*dir_guard);
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (ec) return E_GS_OUT_OF_LOCAL_STORAGE;
@@ -479,8 +532,8 @@ HRESULT commit(XGameSaveUpdate* u) {
     }
 
     std::vector<CommitStep> steps;
-    steps.reserve(u->ops.size());
-    for (const auto& [name, op] : u->ops) {
+    steps.reserve(u.ops.size());
+    for (const auto& [name, op] : u.ops) {
         CommitStep s;
         s.final_path = dir / widen(encode_name(name));
         s.temp = s.final_path;
@@ -519,8 +572,14 @@ HRESULT commit(XGameSaveUpdate* u) {
         }
         s.applied = true;
     }
+    if (u.has_display_name) {
+        const fs::path shown = dir / ".display", shown_temp = dir / ".display~";
+        std::error_code display_ec;
+        if (write_file(shown_temp, u.display_name.data(), u.display_name.size())) fs::rename(shown_temp, shown, display_ec);
+        else fs::remove(shown_temp, display_ec);
+    }
+    sync_dir(dir);
     remove_scratch(steps);
-    if (u->has_display_name) write_file(dir / ".display", u->display_name.data(), u->display_name.size());
     return S_OK;
 }
 
@@ -548,28 +607,59 @@ HRESULT open_provider(XUserHandle user, const char* config_id, XGameSaveProvider
     return S_OK;
 }
 
-HRESULT remaining_quota(XGameSaveProviderHandle p, int64_t* remaining) {
-    if (!remaining) return E_POINTER;
+// The provider's folder when the handle is live (and, with a serial, the same handle), copied out under g_mutex.
+bool provider_dir(XGameSaveProviderHandle p, uint64_t serial, fs::path& user_dir) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
-    const uint64_t used = used_bytes(p->user_dir);
+    if (!live(g_providers, p) || (serial && p->serial != serial)) return false;
+    user_dir = p->user_dir;
+    return true;
+}
+
+// The same for a container: its folder and name.
+bool container_dir(XGameSaveContainerHandle c, uint64_t serial, fs::path& dir, std::string& name) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!live(g_containers, c) || (serial && c->serial != serial)) return false;
+    dir = c->dir();
+    name = c->name;
+    return true;
+}
+
+HRESULT remaining_quota(XGameSaveProviderHandle p, uint64_t serial, int64_t* remaining) {
+    if (!remaining) return E_POINTER;
+    fs::path user_dir;
+    if (!provider_dir(p, serial, user_dir)) return E_GS_HANDLE_EXPIRED;
+    const uint64_t used = used_bytes(user_dir);
     *remaining = used >= kQuotaBytes ? 0 : static_cast<int64_t>(kQuotaBytes - used);
     return S_OK;
 }
 
-HRESULT delete_container(XGameSaveProviderHandle p, const char* name) {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
+HRESULT delete_container(XGameSaveProviderHandle p, uint64_t serial, const char* name) {
+    fs::path user_dir;
+    if (!provider_dir(p, serial, user_dir)) return E_GS_HANDLE_EXPIRED;
     if (!valid_container_name(name)) return E_GS_INVALID_CONTAINER_NAME;
+    const fs::path dir = user_dir / widen(encode_name(name));
+    std::lock_guard<std::mutex> commit_lock(g_commit_mutex);
+    const auto dir_guard = dir_lock(dir);
+    std::unique_lock<std::shared_mutex> exclusive(*dir_guard);
     std::error_code ec;
-    fs::remove_all(p->user_dir / widen(encode_name(name)), ec);
+    fs::remove_all(dir, ec);
     return ec ? E_FAIL : S_OK;
 }
 
-HRESULT submit_update(XGameSaveUpdateHandle u) {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_updates, u) || !live_as(g_containers, u->container, u->container_serial)) return E_GS_HANDLE_EXPIRED;
-    return commit(u);
+HRESULT submit_update(XGameSaveUpdateHandle u, uint64_t serial) {
+    CommitRequest r;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        if (!live(g_updates, u) || (serial && u->serial != serial) ||
+            !live_as(g_containers, u->container, u->container_serial))
+            return E_GS_HANDLE_EXPIRED;
+        r.user_dir = u->container->user_dir;
+        r.dir = u->container->dir();
+        r.ops = u->ops;
+        r.display_name = u->display_name;
+        r.has_display_name = u->has_display_name;
+    }
+    return commit(r);
 }
 
 // ---- Async: each *Async slot runs its work on the title's queue ----
@@ -609,28 +699,26 @@ HRESULT do_work(Job& job, size_t& size) {
         return S_OK;
     }
     if (job.identity == &kQuotaIdentity) {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        if (!live_as(g_providers, job.provider, job.serial)) return E_GS_HANDLE_EXPIRED;
-        const HRESULT hr = remaining_quota(job.provider, &job.quota);
+        if (!job.serial) return E_GS_HANDLE_EXPIRED;
+        const HRESULT hr = remaining_quota(job.provider, job.serial, &job.quota);
         if (SUCCEEDED(hr)) size = sizeof(int64_t);
         return hr;
     }
     if (job.identity == &kDeleteIdentity) {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        if (!live_as(g_providers, job.provider, job.serial)) return E_GS_HANDLE_EXPIRED;
-        return delete_container(job.provider, job.text.c_str());
+        if (!job.serial) return E_GS_HANDLE_EXPIRED;
+        return delete_container(job.provider, job.serial, job.text.c_str());
     }
     if (job.identity == &kSubmitIdentity) {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        if (!live_as(g_updates, job.update, job.serial)) return E_GS_HANDLE_EXPIRED;
-        return submit_update(job.update);
+        if (!job.serial) return E_GS_HANDLE_EXPIRED;
+        return submit_update(job.update, job.serial);
     }
     if (job.identity == &kReadIdentity) {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        if (!live_as(g_containers, job.container, job.serial)) return E_GS_HANDLE_EXPIRED;
+        fs::path dir;
+        std::string name;
+        if (!job.serial || !container_dir(job.container, job.serial, dir, name)) return E_GS_HANDLE_EXPIRED;
         std::vector<const char*> names;
         for (const std::string& n : job.names) names.push_back(n.c_str());
-        const HRESULT hr = read_blobs(job.container, job.all_blobs ? nullptr : names.data(),
+        const HRESULT hr = read_blobs(dir, job.all_blobs ? nullptr : names.data(),
                                       static_cast<uint32_t>(names.size()), job.blobs);
         if (SUCCEEDED(hr)) size = packed_size(job.blobs);
         return hr;
@@ -741,7 +829,7 @@ void STDMETHODCALLTYPE save_close_provider(void*, XGameSaveProviderHandle p) {
 
 // 7: HRESULT XGameSaveGetRemainingQuota(XGameSaveProviderHandle provider, int64_t* remainingQuota)
 HRESULT STDMETHODCALLTYPE save_quota(void*, XGameSaveProviderHandle p, int64_t* remaining) {
-    const HRESULT hr = remaining_quota(p, remaining);
+    const HRESULT hr = remaining_quota(p, 0, remaining);
     log_call("GetRemainingQuota -> %#lx", static_cast<unsigned long>(hr));
     return hr;
 }
@@ -763,7 +851,7 @@ HRESULT STDMETHODCALLTYPE save_quota_result(void*, XAsyncBlock* async, int64_t* 
 
 // 10: HRESULT XGameSaveDeleteContainer(XGameSaveProviderHandle provider, const char* containerName)
 HRESULT STDMETHODCALLTYPE save_delete(void*, XGameSaveProviderHandle p, const char* name) {
-    const HRESULT hr = delete_container(p, name);
+    const HRESULT hr = delete_container(p, 0, name);
     log_call("DeleteContainer(\"%s\") -> %#lx", str_or(name), static_cast<unsigned long>(hr));
     return hr;
 }
@@ -791,10 +879,10 @@ HRESULT STDMETHODCALLTYPE save_delete_result(void*, XAsyncBlock* async) {
 HRESULT STDMETHODCALLTYPE save_container_info(void*, XGameSaveProviderHandle p, const char* name, void* context,
                                               ContainerInfoCallback cb) {
     if (!cb) return E_INVALIDARG;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
+    fs::path user_dir;
+    if (!provider_dir(p, 0, user_dir)) return E_GS_HANDLE_EXPIRED;
     if (!valid_container_name(name)) return E_GS_INVALID_CONTAINER_NAME;
-    const fs::path dir = p->user_dir / widen(encode_name(name));
+    const fs::path dir = user_dir / widen(encode_name(name));
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
         log_call("GetContainerInfo(\"%s\"): no such container, S_OK without a callback", name);
@@ -812,9 +900,9 @@ HRESULT STDMETHODCALLTYPE save_container_info(void*, XGameSaveProviderHandle p, 
 // 14: HRESULT XGameSaveEnumerateContainerInfo(XGameSaveProviderHandle, void* context, XGameSaveContainerInfoCallback*)
 HRESULT STDMETHODCALLTYPE save_enum_containers(void*, XGameSaveProviderHandle p, void* context, ContainerInfoCallback cb) {
     if (!cb) return E_INVALIDARG;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
-    enumerate_containers(p->user_dir, {}, context, cb);
+    fs::path user_dir;
+    if (!provider_dir(p, 0, user_dir)) return E_GS_HANDLE_EXPIRED;
+    enumerate_containers(user_dir, {}, context, cb);
     return S_OK;
 }
 
@@ -823,9 +911,9 @@ HRESULT STDMETHODCALLTYPE save_enum_containers(void*, XGameSaveProviderHandle p,
 HRESULT STDMETHODCALLTYPE save_enum_containers_by_name(void*, XGameSaveProviderHandle p, const char* prefix,
                                                        void* context, ContainerInfoCallback cb) {
     if (!cb) return E_INVALIDARG;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
-    enumerate_containers(p->user_dir, prefix ? std::string_view(prefix) : std::string_view{}, context, cb);
+    fs::path user_dir;
+    if (!provider_dir(p, 0, user_dir)) return E_GS_HANDLE_EXPIRED;
+    enumerate_containers(user_dir, prefix ? std::string_view(prefix) : std::string_view{}, context, cb);
     return S_OK;
 }
 
@@ -857,10 +945,17 @@ void STDMETHODCALLTYPE save_close_container(void*, XGameSaveContainerHandle c) {
 
 HRESULT enumerate_blobs(XGameSaveContainerHandle c, std::string_view prefix, void* context, BlobInfoCallback cb) {
     if (!cb) return E_INVALIDARG;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_containers, c)) return E_GS_HANDLE_EXPIRED;
-    log_call("EnumerateBlobInfo(\"%s\", prefix \"%.*s\")", c->name.c_str(), static_cast<int>(prefix.size()), prefix.data());
-    for (const BlobFile& b : list_blobs(c->dir())) {
+    fs::path dir;
+    std::string name;
+    if (!container_dir(c, 0, dir, name)) return E_GS_HANDLE_EXPIRED;
+    log_call("EnumerateBlobInfo(\"%s\", prefix \"%.*s\")", name.c_str(), static_cast<int>(prefix.size()), prefix.data());
+    std::vector<BlobFile> blobs;
+    {
+        const auto lock = dir_lock(dir);
+        std::shared_lock<std::shared_mutex> shared(*lock);
+        blobs = list_blobs(dir);
+    }
+    for (const BlobFile& b : blobs) {
         if (b.name.compare(0, prefix.size(), prefix) != 0) continue;
         log_call("  blob \"%s\" %llu bytes", b.name.c_str(), static_cast<unsigned long long>(b.size));
         const XGameSaveBlobInfo info{b.name.c_str(), static_cast<uint32_t>(b.size)};
@@ -886,15 +981,16 @@ HRESULT STDMETHODCALLTYPE save_enum_blobs_by_name(void*, XGameSaveContainerHandl
 HRESULT STDMETHODCALLTYPE save_read(void*, XGameSaveContainerHandle c, const char** names, uint32_t* count,
                                     size_t size, XGameSaveBlob* out) {
     if (!count || !out) return E_POINTER;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (!live(g_containers, c)) return E_GS_HANDLE_EXPIRED;
+    fs::path dir;
+    std::string container_name;
+    if (!container_dir(c, 0, dir, container_name)) return E_GS_HANDLE_EXPIRED;
     std::vector<BlobRead> blobs;
-    HRESULT hr = read_blobs(c, names, names ? *count : 0, blobs);
+    HRESULT hr = read_blobs(dir, names, names ? *count : 0, blobs);
     size_t bytes = 0;
     for (const BlobRead& b : blobs) bytes += b.data.size();
     const size_t need = packed_size(blobs);
     if (SUCCEEDED(hr) && size < need) hr = E_GS_PROVIDED_BUFFER_TOO_SMALL;
-    log_call("ReadBlobData(\"%s\", %s, buffer %zu, needs %zu) -> %#lx, %zu blob(s), %zu bytes", c->name.c_str(),
+    log_call("ReadBlobData(\"%s\", %s, buffer %zu, needs %zu) -> %#lx, %zu blob(s), %zu bytes", container_name.c_str(),
              name_list(names, names ? *count : 0).c_str(), size, need, static_cast<unsigned long>(hr), blobs.size(),
              bytes);
     if (FAILED(hr)) return hr;
@@ -908,9 +1004,10 @@ HRESULT STDMETHODCALLTYPE save_read(void*, XGameSaveContainerHandle c, const cha
 HRESULT STDMETHODCALLTYPE save_read_async(void*, XGameSaveContainerHandle c, const char** names, uint32_t count,
                                           XAsyncBlock* async) {
     {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        log_call("ReadBlobDataAsync(\"%s\", %s)", live(g_containers, c) ? c->name.c_str() : "(expired)",
-                 name_list(names, count).c_str());
+        fs::path dir;
+        std::string container_name = "(expired)";
+        container_dir(c, 0, dir, container_name);
+        log_call("ReadBlobDataAsync(\"%s\", %s)", container_name.c_str(), name_list(names, count).c_str());
     }
     auto* job = new Job{&kReadIdentity};
     job->container = c;
@@ -991,7 +1088,7 @@ HRESULT STDMETHODCALLTYPE save_delete_blob(void*, XGameSaveUpdateHandle u, const
 
 // 27: HRESULT XGameSaveSubmitUpdate(XGameSaveUpdateHandle update)
 HRESULT STDMETHODCALLTYPE save_submit(void*, XGameSaveUpdateHandle u) {
-    const HRESULT hr = submit_update(u);
+    const HRESULT hr = submit_update(u, 0);
     log_call("SubmitUpdate -> %#lx", static_cast<unsigned long>(hr));
     return hr;
 }
@@ -1137,6 +1234,9 @@ bool xgameruntime_gamesave_query(const GUID& class_id, REFIID interface_id, void
     *hr = query(interface_id, out);
     return true;
 }
+
+// For tests: how many times a file or folder was synced to disk.
+unsigned long long xgameruntime_gamesave_syncs() { return g_syncs.load(); }
 
 // For tests: the provider, container and update handles a title holds open.
 long xgameruntime_gamesave_open_handles() {

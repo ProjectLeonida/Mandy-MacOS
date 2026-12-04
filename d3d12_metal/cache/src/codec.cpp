@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace gta6rt::pcache {
@@ -284,6 +285,7 @@ std::string encode(const Spec& s) {
         add("ra", raster(m.raster));
         add("dss", depth_stencil(m.depth_stencil));
         add("pc", m.precheck ? "1" : "0");
+        if (!s.split.empty()) add("sp", escape(s.split));
         break;
     }
     case Kind::compute:
@@ -291,6 +293,7 @@ std::string encode(const Spec& s) {
         add("th", threads(s.compute.threads));
         break;
     }
+    if (s.dual) add("dv", "1");
     return out;
 }
 
@@ -330,11 +333,17 @@ bool decode(const std::string& text, Spec& out, std::string* error) {
         else if (k == "pl") m.payload_bytes = std::uint32_t(std::strtoul(v.c_str(), nullptr, 10));
         else if (k == "pc") m.precheck = v == "1";
         else if (k == "th") ok = parse_threads(v, out.compute.threads);
-        else return fail("unknown field " + k);
+        else if (k == "sp") {
+            out.split = unescape(v);
+            ok = out.kind == Kind::mesh && !out.split.empty();
+        } else if (k == "dv") {
+            out.dual = v == "1";
+            ok = out.kind != Kind::compute && out.dual;
+        } else return fail("unknown field " + k);
         if (!ok) return fail("bad value for " + k + ": " + v);
         ++seen;
     }
-    const unsigned need = out.kind == Kind::render ? 12 : out.kind == Kind::mesh ? 12 : 2;
+    const unsigned need = (out.kind == Kind::render ? 12 : out.kind == Kind::mesh ? 12 : 2) + !out.split.empty() + out.dual;
     if (seen != need) return fail("expected " + std::to_string(need) + " fields, got " + std::to_string(seen));
     if (out.names[0].empty()) return fail("no first-stage shader");
     return true;
@@ -380,6 +389,88 @@ Spec spec_of(const gpu::ComputePipelineDesc& d, const std::string& cs, const Con
     s.content[0] = content_of(ck, cs);
     s.compute = d;
     return s;
+}
+
+std::string split_content(int chunks, int vmax, int pmax, const std::string& mesh_metallib,
+                          const std::string& object_metallib) {
+    const auto lib = [](const std::string& path) {
+        std::string n = path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1);
+        n = n.substr(0, n.find('.'));
+        return n.empty() ? std::string("-") : n.substr(0, 16);
+    };
+    return std::to_string(chunks) + "." + std::to_string(vmax) + "." + std::to_string(pmax) + "." + lib(mesh_metallib) +
+           "." + lib(object_metallib);
+}
+
+bool function_refusal(gpu::Status status, const gpu::PipelineLimit& limit, const std::string& error) {
+    if (status == gpu::Status::limit_exceeded && !limit.estimated && limit.kind != gpu::PipelineLimit::Kind::none)
+        return true;
+    return error.find("Threadgroup memory") != std::string::npos;
+}
+
+namespace {
+constexpr const char* kRefusedKeysHeader = "# gta6rt pcache refused keys 1";
+
+std::string one_line(std::string s, std::size_t max) {
+    std::replace(s.begin(), s.end(), '\n', ' ');
+    std::replace(s.begin(), s.end(), '\t', ' ');
+    std::replace(s.begin(), s.end(), '\r', ' ');
+    if (s.size() > max) s.resize(max);
+    return s;
+}
+}  // namespace
+
+std::vector<Refused> load_refused(const std::string& path, const std::string& version,
+                                  const std::function<bool(const Spec&)>& current, bool rewrite, std::size_t* dropped) {
+    std::vector<Refused> out;
+    std::size_t bad = 0;
+    std::ifstream in(path);
+    if (!in) {
+        if (dropped) *dropped = 0;
+        return out;
+    }
+    const std::string want = "# version " + one_line(version, 4096);
+    bool version_ok = false, header = false;
+    std::string line, kept;
+    while (std::getline(in, line)) {
+        if (line == kRefusedKeysHeader) header = true;
+        if (line.rfind("# version ", 0) == 0) version_ok = line == want;
+        if (line.empty() || line[0] == '#') continue;
+        const auto f = split_s(line, '\t');
+        Spec spec;
+        if (!header || !version_ok || f.size() != 3 || key_of(f[1]) != f[0] || !decode(f[1], spec) ||
+            (current && !current(spec))) {
+            ++bad;
+            continue;
+        }
+        bool seen = false;
+        for (const auto& r : out) seen = seen || r.key == f[0];
+        if (seen) continue;
+        out.push_back({f[0], f[1], f[2]});
+        kept += line + "\n";
+    }
+    in.close();
+    if (rewrite && (bad || !version_ok || !header)) {
+        const std::string tmp = path + ".tmp." + std::to_string(::getpid());
+        if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+            std::fprintf(f, "%s\n%s\n%s", kRefusedKeysHeader, want.c_str(), kept.c_str());
+            std::fclose(f);
+            if (std::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
+        }
+    }
+    if (dropped) *dropped = bad;
+    return out;
+}
+
+bool append_refused(const std::string& path, const std::string& version, const Refused& r) {
+    if (r.key.empty() || r.text.find('\t') != std::string::npos || r.text.find('\n') != std::string::npos) return false;
+    struct stat sb {};
+    const bool fresh = ::stat(path.c_str(), &sb) != 0 || sb.st_size == 0;
+    FILE* f = std::fopen(path.c_str(), "a");
+    if (!f) return false;
+    if (fresh) std::fprintf(f, "%s\n# version %s\n", kRefusedKeysHeader, one_line(version, 4096).c_str());
+    std::fprintf(f, "%s\t%s\t%s\n", r.key.c_str(), r.text.c_str(), one_line(r.reason, 300).c_str());
+    return std::fclose(f) == 0;
 }
 
 // ---- manifest ----

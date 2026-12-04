@@ -1,4 +1,5 @@
-// Captured textures (TXCAP001, d3d12_metal/src/metal_capture.h) as Metal textures for the offline probes. A config
+// Captured textures (TXCAP001 / TXCAP002, d3d12_metal/src/metal_capture.h) as Metal textures for the offline probes;
+// TXCAP002 subresources may sit in <the file's directory>/blobs (GTA6RT_CAPTURE_BLOBS: another directory). A config
 // names them with "cap_textures": {"file": TEX, "slots": {"<argument-buffer slot>": <entry of TEX>, ...}}
 // (cspeed_captex.py, mcap_input.py); without that key nothing changes.
 //   CapTextures cap; if (!cap_textures_load(dev, cfg, cap)) fail;            textures made once a setup
@@ -7,7 +8,9 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -34,14 +37,19 @@ struct CapTextures {
     NSUInteger bound = 0, type_mismatch = 0;
 };
 
-inline bool cap_tex_parse(NSData* d, std::vector<CapTexEntry>& out, std::string& err) {
+// TXCAP002 (`packed` given): every subresource's bytes, from the file or its blob, are appended to `packed` and `at`
+// is the offset there; TXCAP001: `at` is the offset in the file.
+inline bool cap_tex_parse(NSData* d, std::vector<CapTexEntry>& out, std::string& err, const std::string& blob_dir = "",
+                          NSMutableData* packed = nil) {
     const std::uint8_t* b = (const std::uint8_t*)d.bytes;
     const std::uint64_t n = d.length;
     std::uint64_t at = 0;
     auto need = [&](std::uint64_t k) { return at + k <= n; };
     auto u32 = [&]() { std::uint32_t v = 0; if (need(4)) std::memcpy(&v, b + at, 4); at += 4; return v; };
     auto u64 = [&]() { std::uint64_t v = 0; if (need(8)) std::memcpy(&v, b + at, 8); at += 8; return v; };
-    if (n < 28 || std::memcmp(b, "TXCAP001", 8)) return err = "not a TXCAP001 file", false;
+    const bool v2 = n >= 8 && !std::memcmp(b, "TXCAP002", 8);
+    if (n < 28 || (!v2 && std::memcmp(b, "TXCAP001", 8))) return err = "not a TXCAP001/002 file", false;
+    if (v2 && !packed) return err = "a TXCAP002 file needs its blob directory", false;
     at = 8;
     u64(), u32(), u32();
     const std::uint32_t count = u32();
@@ -58,18 +66,50 @@ inline bool cap_tex_parse(NSData* d, std::vector<CapTexEntry>& out, std::string&
         e.block_bytes = u32(), e.block_dim = u32(), e.depth_plane = u32() != 0;
         const std::uint32_t subs = u32();
         std::uint64_t total = 0;
+        std::vector<std::string> blob;
         for (std::uint32_t k = 0; k < subs; ++k) {
             CapTexEntry::Sub s;
             s.mip = u32(), s.slice = u32(), s.width = u32(), s.height = u32(), s.row_pitch = u32(), s.rows = u32();
             const std::uint64_t bytes = u64();
             if (bytes != std::uint64_t(s.row_pitch) * s.rows) return err = "subresource size mismatch", false;
+            std::string name;
+            if (v2) {
+                const std::uint32_t storage = u32();
+                if (storage == 1) {
+                    if (!need(16)) return err = "truncated", false;
+                    static const char* hex = "0123456789abcdef";
+                    for (int i = 0; i < 16; ++i) name += hex[b[at + i] >> 4], name += hex[b[at + i] & 15];
+                    at += 16;
+                } else if (storage != 0) {
+                    return err = "unknown subresource storage", false;
+                }
+            }
+            blob.push_back(name);
             s.at = total;
             total += bytes;
             e.subs.push_back(s);
         }
-        if (!need(total)) return err = "truncated", false;
-        for (auto& s : e.subs) s.at += at;
-        at += total;
+        if (!v2) {
+            if (!need(total)) return err = "truncated", false;
+            for (auto& s : e.subs) s.at += at;
+            at += total;
+        } else {
+            for (std::size_t k = 0; k < e.subs.size(); ++k) {
+                auto& s = e.subs[k];
+                const std::uint64_t bytes = std::uint64_t(s.row_pitch) * s.rows;
+                s.at = packed.length;
+                if (blob[k].empty()) {
+                    if (!need(bytes)) return err = "truncated", false;
+                    [packed appendBytes:b + at length:bytes];
+                    at += bytes;
+                } else {
+                    const std::string path = blob_dir + "/" + blob[k] + ".blob";
+                    NSData* bd = [NSData dataWithContentsOfFile:@(path.c_str())];
+                    if (!bd || bd.length != bytes) return err = "blob " + path + " missing or of another size", false;
+                    [packed appendData:bd];
+                }
+            }
+        }
         out.push_back(e);
     }
     if (at != n) return err = "trailing bytes or truncated", false;
@@ -117,9 +157,18 @@ inline bool cap_tex_read(id<MTLDevice> dev, const char* path, std::vector<id<MTL
                          std::vector<CapTexEntry>& entries, std::string& err) {
     NSData* file = [NSData dataWithContentsOfFile:@(path)];
     if (!file) return err = std::string("cannot read ") + path, false;
-    if (!cap_tex_parse(file, entries, err)) return false;
+    std::string blobs = std::getenv("GTA6RT_CAPTURE_BLOBS") ? std::getenv("GTA6RT_CAPTURE_BLOBS") : "";
+    if (blobs.empty()) {
+        const std::string p = path;
+        const auto slash = p.rfind('/');
+        blobs = (slash == std::string::npos ? std::string(".") : p.substr(0, slash)) + "/blobs";
+    }
+    NSMutableData* packed = file.length >= 8 && !std::memcmp(file.bytes, "TXCAP002", 8) ? [NSMutableData data] : nil;
+    if (!cap_tex_parse(file, entries, err, blobs, packed)) return false;
+    NSData* src = packed ? packed : file;
     id<MTLCommandQueue> q = [dev newCommandQueue];
-    id<MTLBuffer> up = [dev newBufferWithBytes:file.bytes length:file.length options:MTLResourceStorageModeShared];
+    id<MTLBuffer> up = [dev newBufferWithBytes:src.bytes length:std::max<NSUInteger>(src.length, 16)
+                                       options:MTLResourceStorageModeShared];
     for (const CapTexEntry& e : entries) {
         id<MTLTexture> t = nil;
         if (e.status == 0) {

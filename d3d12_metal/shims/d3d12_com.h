@@ -42,6 +42,9 @@ struct PresentPlanes;
 namespace leonida::label { struct Write; }
 namespace rt::d3d12 {
 bool record_gpu_label(ID3D12GraphicsCommandList* list, const leonida::label::Write& write);
+// Console list slot 62 (CopyMemoryToMemoryX) between addresses no resource holds: a leonida::CopyMemoryByAddress in
+// the list's order. False when the list is not this module's, is a bundle or closed, or the ranges overlap.
+bool record_copy_by_address(ID3D12GraphicsCommandList* list, std::uint64_t dst, std::uint64_t src, std::uint64_t bytes);
 
 
 // `device` (optional) is what the object's GetDevice returns; the object holds a reference to it.

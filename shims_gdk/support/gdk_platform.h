@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 
 namespace rt::gdk {
 
@@ -20,8 +21,7 @@ inline int64_t qpc_frequency() {
 
 inline int64_t qpc_now() {
     if (gta6rt_time_qpc_frequency()) return static_cast<int64_t>(gta6rt_time_qpc());
-    const auto ns = std::chrono::steady_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(ns).count() / 100;
+    return static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100);
 }
 
 }  // namespace rt::gdk

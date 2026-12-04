@@ -1183,6 +1183,18 @@ public:
     }
 
     bool xbox_label(const leonida::label::Write& op) { return list_.write_gpu_label(op); }
+    // CopyMemoryToMemoryX by address (rt::d3d12::record_copy_by_address): between full UAV barriers, as the slot-62
+    // forward orders its buffer copy. Not in a bundle; overlapping ranges are refused.
+    bool xbox_copy_memory(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes) {
+        if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE || list_.closed() || !dst || !src || !bytes) return false;
+        if (dst > UINT64_MAX - bytes || src > UINT64_MAX - bytes || (dst < src + bytes && src < dst + bytes)) return false;
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ResourceBarrier(1, &barrier);
+        const bool ok = list_.copy_memory(leonida::CopyMemoryByAddress{dst, src, bytes});
+        ResourceBarrier(1, &barrier);
+        return ok;
+    }
     static GraphicsCommandList* from(IUnknown* object) { return Child::from<GraphicsCommandList>(object); }
 
 private:
@@ -2464,6 +2476,11 @@ bool held_work(ID3D12CommandQueue* queue, std::uint64_t* out, std::size_t count)
 bool record_gpu_label(ID3D12GraphicsCommandList* list,const leonida::label::Write& write) {
     auto* own=GraphicsCommandList::from(list);
     return own && own->xbox_label(write);
+}
+
+bool record_copy_by_address(ID3D12GraphicsCommandList* list, std::uint64_t dst, std::uint64_t src, std::uint64_t bytes) {
+    auto* own = GraphicsCommandList::from(list);
+    return own && own->xbox_copy_memory(dst, src, bytes);
 }
 
 HRESULT create_command_queue(leonida::MetalContext& context, const D3D12_COMMAND_QUEUE_DESC& desc, REFIID riid,

@@ -13,6 +13,9 @@
 //   GTA6RT_METAL_CAPTURE_GIVEUP_S (15): a capture whose command buffer has not completed by then is given up loudly
 //   and its bytes leave the in-flight count. GTA6RT_METAL_CAPTURE_LIVE_S (2, 0: off): no capture is taken unless the
 //   layer presented within that many seconds (none while the world is stalled).
+//   Reach (collect_regions): user-data words and 48-bit word pairs, each address proven layer or title memory before it
+//   is read; GTA6RT_METAL_CAPTURE_REACH (reach_words), GTA6RT_METAL_CAPTURE_MB, GTA6RT_METAL_CAPTURE_RANGE_KB and
+//   GTA6RT_METAL_CAPTURE_DEDUP (the blob store) below. Files: MSCAP002, CSCAP002, TXCAP002 (version 1 still read).
 
 #include "gfx10_descriptors.h"
 
@@ -152,6 +155,31 @@ inline double env_seconds(const char* name, double fallback) {
 }
 inline double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+// GTA6RT_METAL_CAPTURE_MB (256): the buffer bytes of one capture. GTA6RT_METAL_CAPTURE_RANGE_KB (unset: a V# range over
+// 16 MiB is not taken): when set, a longer range keeps its first RANGE_KB, its full length recorded.
+// GTA6RT_METAL_CAPTURE_DEDUP (1): regions and texture subresources of 4 KiB or more go to <capture dir>/blobs once a run.
+inline std::uint64_t capture_cap_bytes() {
+    static const std::uint64_t c = env_mb("GTA6RT_METAL_CAPTURE_MB", 256);
+    return c;
+}
+inline bool range_prefix() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_CAPTURE_RANGE_KB");
+        return v && *v;
+    }();
+    return on;
+}
+inline std::uint64_t range_cap_bytes() {
+    static const std::uint64_t c = [] {
+        const char* v = std::getenv("GTA6RT_METAL_CAPTURE_RANGE_KB");
+        return v && *v ? std::max<std::uint64_t>(4, std::strtoull(v, nullptr, 10)) << 10 : 16ull << 20;
+    }();
+    return c;
+}
+inline bool dedup_on() {
+    static const bool on = env_on("GTA6RT_METAL_CAPTURE_DEDUP", true);
+    return on;
 }
 
 // ---- captures in flight ----
@@ -563,11 +591,160 @@ inline bool slurp(const std::string& path, std::vector<std::uint8_t>& out) {
     return true;
 }
 
+// ---- content store: bytes shared by captures of one run are written once ----
+
+// XXH64 with two seeds: the 128-bit name of a blob.
+inline std::uint64_t xxh64(const std::uint8_t* p, std::size_t n, std::uint64_t seed) {
+    constexpr std::uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P3 = 1609587929392839161ull,
+                            P4 = 9650029242287828579ull, P5 = 2870177450012600261ull;
+    const auto rotl = [](std::uint64_t x, int r) { return (x << r) | (x >> (64 - r)); };
+    const auto rd64 = [](const std::uint8_t* q) {
+        std::uint64_t v;
+        std::memcpy(&v, q, 8);
+        return v;
+    };
+    const auto round = [&](std::uint64_t acc, std::uint64_t in) { return rotl(acc + in * P2, 31) * P1; };
+    const auto merge = [&](std::uint64_t acc, std::uint64_t v) { return (acc ^ round(0, v)) * P1 + P4; };
+    const std::uint8_t* const end = p + n;
+    std::uint64_t h;
+    if (n >= 32) {
+        std::uint64_t v1 = seed + P1 + P2, v2 = seed + P2, v3 = seed, v4 = seed - P1;
+        for (; p + 32 <= end; p += 32)
+            v1 = round(v1, rd64(p)), v2 = round(v2, rd64(p + 8)), v3 = round(v3, rd64(p + 16)), v4 = round(v4, rd64(p + 24));
+        h = rotl(v1, 1) + rotl(v2, 7) + rotl(v3, 12) + rotl(v4, 18);
+        h = merge(merge(merge(merge(h, v1), v2), v3), v4);
+    } else {
+        h = seed + P5;
+    }
+    h += n;
+    for (; p + 8 <= end; p += 8) h = rotl(h ^ round(0, rd64(p)), 27) * P1 + P4;
+    if (p + 4 <= end) {
+        std::uint32_t v;
+        std::memcpy(&v, p, 4);
+        h = rotl(h ^ (std::uint64_t(v) * P1), 23) * P2 + P3;
+        p += 4;
+    }
+    for (; p < end; ++p) h = rotl(h ^ (*p * P5), 11) * P1;
+    h ^= h >> 33, h *= P2, h ^= h >> 29, h *= P3, h ^= h >> 32;
+    return h;
+}
+struct BlobKey {
+    std::uint8_t bytes[16] = {};
+    std::string hex() const {
+        static const char* d = "0123456789abcdef";
+        std::string s;
+        for (std::uint8_t b : bytes) s += d[b >> 4], s += d[b & 15];
+        return s;
+    }
+};
+inline BlobKey blob_key(const std::uint8_t* p, std::size_t n) {
+    BlobKey k;
+    const std::uint64_t a = xxh64(p, n, 0), b = xxh64(p, n, 0x9E3779B97F4A7C15ull);
+    std::memcpy(k.bytes, &a, 8);
+    std::memcpy(k.bytes + 8, &b, 8);
+    return k;
+}
+inline constexpr std::uint64_t kBlobMin = 4096;
+inline std::string dir_of(const std::string& path) {
+    const auto slash = path.rfind('/');
+    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+}
+inline std::string blob_path(const std::string& dir, const BlobKey& k) { return dir + "/blobs/" + k.hex() + ".blob"; }
+struct BlobStore {
+    std::mutex mutex;
+    std::set<std::string> written;  // blob paths this run wrote
+    std::uint64_t reused_bytes = 0, written_bytes = 0;
+};
+inline BlobStore& blob_store() {
+    static BlobStore* s = new BlobStore;  // detached writers may outlive static destruction
+    return *s;
+}
+// The bytes as a blob of <dir>/blobs: written unless this run wrote it already (`reused`). False: not stored.
+inline bool blob_put(const std::string& dir, const std::uint8_t* p, std::size_t n, BlobKey& key, bool& reused) {
+    key = blob_key(p, n);
+    const std::string path = blob_path(dir, key);
+    BlobStore& s = blob_store();
+    std::lock_guard lock(s.mutex);
+    if (s.written.count(path)) {
+        reused = true;
+        s.reused_bytes += n;
+        return true;
+    }
+    reused = false;
+    std::error_code ec;
+    std::filesystem::create_directories(dir + "/blobs", ec);
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(p, 1, n, f) == n;
+    if (std::fclose(f) != 0 || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    s.written.insert(path);
+    s.written_bytes += n;
+    return true;
+}
+inline bool blob_get(const std::string& dir, const BlobKey& key, std::uint64_t n, std::vector<std::uint8_t>& out) {
+    if (!slurp(blob_path(dir, key), out) || out.size() != n) return false;
+    const BlobKey again = blob_key(out.data(), out.size());
+    return std::memcmp(again.bytes, key.bytes, 16) == 0;
+}
+
 // TXCAP001: magic, u64 generation, u32 table kind, u32 hash kind, u32 entries; each entry: u32 key[8], u32 status,
 // index, dimension, sampled class, storage pixel format, u64 address, u32 pixel format, texture type, width, height,
 // depth, mips, slices, sample count, u8 swizzle[4], u32 block bytes, block dim, depth plane, subresources; each
 // subresource u32 mip, slice, width, height, row pitch, rows, u64 bytes; then the subresources' bytes in that order.
-inline bool write_textures(const std::string& path, const TexJob& job, const std::uint8_t* data) {
+// TXCAP002 (written with GTA6RT_METAL_CAPTURE_DEDUP, the default): each subresource record also has u32 storage (0 its
+// bytes follow, 1 in <dir>/blobs) and, for 1, u8 key[16]; only storage-0 bytes follow the records.
+// `version` 0: TXCAP002 when GTA6RT_METAL_CAPTURE_DEDUP is on, else TXCAP001.
+inline bool write_textures(const std::string& path, const TexJob& job, const std::uint8_t* data,
+                           std::uint64_t* reused = nullptr, int version = 0) {
+    if (version == 2 || (version == 0 && dedup_on())) {
+        Writer w{std::fopen(path.c_str(), "wb")};
+        if (!w.f) return false;
+        const std::string dir = dir_of(path);
+        w.bytes("TXCAP002", 8);
+        w.u64(job.info.generation);
+        w.u32(job.info.table_kind);
+        w.u32(job.info.hash_kind);
+        w.u32(std::uint32_t(job.entries.size()));
+        for (const TexEntry& e : job.entries) {
+            const bool has = e.status == TexStatus::captured && (data || !e.data.empty());
+            w.bytes(e.key.data(), 32);
+            w.u32(std::uint32_t(has || e.status != TexStatus::captured ? e.status : TexStatus::no_buffer));
+            w.u32(e.index), w.u32(e.dimension), w.u32(e.sampled_class), w.u32(e.storage_pixel_format);
+            w.u64(e.address);
+            w.u32(e.layout.pixel_format), w.u32(e.layout.texture_type), w.u32(e.width), w.u32(e.height), w.u32(e.depth);
+            w.u32(e.mips), w.u32(e.slices), w.u32(e.layout.sample_count);
+            w.bytes(e.layout.swizzle, 4);
+            w.u32(e.layout.block_bytes), w.u32(e.layout.block_dim), w.u32(e.depth_plane);
+            const std::uint32_t n = has ? std::uint32_t(e.subs.size()) : 0;
+            w.u32(n);
+            std::vector<std::pair<const std::uint8_t*, std::size_t>> inline_bytes;
+            std::uint64_t packed = 0;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const TexSub& s = e.subs[i];
+                const std::uint8_t* src = e.data.empty() ? data + s.offset : e.data.data() + packed;
+                packed += s.bytes();
+                w.u32(s.mip), w.u32(s.slice), w.u32(s.width), w.u32(s.height), w.u32(s.row_pitch), w.u32(s.rows);
+                w.u64(s.bytes());
+                BlobKey key;
+                bool again = false;
+                if (s.bytes() >= kBlobMin && blob_put(dir, src, std::size_t(s.bytes()), key, again)) {
+                    w.u32(1);
+                    w.bytes(key.bytes, 16);
+                    if (again && reused) *reused += s.bytes();
+                } else {
+                    w.u32(0);
+                    inline_bytes.emplace_back(src, std::size_t(s.bytes()));
+                }
+            }
+            for (const auto& [p, k] : inline_bytes) w.bytes(p, k);
+        }
+        const bool ok = w.ok;
+        return std::fclose(w.f) == 0 && ok;
+    }
     Writer w{std::fopen(path.c_str(), "wb")};
     if (!w.f) return false;
     w.bytes("TXCAP001", 8);
@@ -603,12 +780,70 @@ inline bool write_textures(const std::string& path, const TexJob& job, const std
     return std::fclose(w.f) == 0 && ok;
 }
 
+inline bool read_textures_v2(const std::string& path, const std::vector<std::uint8_t>& b, TexJob& job) {
+    Reader r{b};
+    r.at = 8;
+    const std::string dir = dir_of(path);
+    job.info.generation = r.u64();
+    job.info.table_kind = r.u32();
+    job.info.hash_kind = r.u32();
+    const std::uint32_t n = r.u32();
+    job.entries.clear();
+    for (std::uint32_t i = 0; i < n && r.ok; ++i) {
+        TexEntry e;
+        r.bytes(e.key.data(), 32);
+        e.status = TexStatus(r.u32());
+        e.index = r.u32(), e.dimension = r.u32(), e.sampled_class = r.u32(), e.storage_pixel_format = r.u32();
+        e.address = r.u64();
+        e.layout.pixel_format = r.u32(), e.layout.texture_type = r.u32();
+        e.width = r.u32(), e.height = r.u32(), e.depth = r.u32(), e.mips = r.u32(), e.slices = r.u32();
+        e.layout.sample_count = r.u32();
+        r.bytes(e.layout.swizzle, 4);
+        e.layout.block_bytes = r.u32(), e.layout.block_dim = r.u32();
+        e.depth_plane = r.u32() != 0;
+        const std::uint32_t subs = r.u32();
+        std::vector<std::pair<bool, BlobKey>> where;
+        std::uint64_t total = 0;
+        for (std::uint32_t k = 0; k < subs && r.ok; ++k) {
+            TexSub s;
+            s.mip = r.u32(), s.slice = r.u32(), s.width = r.u32(), s.height = r.u32(), s.row_pitch = r.u32();
+            s.rows = r.u32();
+            if (r.u64() != s.bytes()) r.ok = false;
+            BlobKey key;
+            const std::uint32_t storage = r.u32();
+            if (storage == 1) r.bytes(key.bytes, 16);
+            else if (storage != 0) r.ok = false;
+            where.emplace_back(storage == 1, key);
+            s.offset = total;
+            total += s.bytes();
+            e.subs.push_back(s);
+        }
+        if (!r.ok || total > (1ull << 34)) return false;
+        e.data.resize(std::size_t(total));
+        for (std::size_t k = 0; k < e.subs.size() && r.ok; ++k) {
+            const TexSub& s = e.subs[k];
+            if (where[k].first) {
+                std::vector<std::uint8_t> blob;
+                if (!blob_get(dir, where[k].second, s.bytes(), blob)) return false;
+                std::memcpy(e.data.data() + s.offset, blob.data(), blob.size());
+            } else {
+                r.bytes(e.data.data() + s.offset, std::size_t(s.bytes()));
+            }
+        }
+        if (!r.ok) break;
+        job.entries.push_back(std::move(e));
+    }
+    return r.ok && r.at == b.size();
+}
+
 inline bool read_textures(const std::string& path, TexJob& job) {
     std::vector<std::uint8_t> b;
     if (!slurp(path, b)) return false;
     Reader r{b};
     char magic[8];
-    if (!r.bytes(magic, 8) || std::memcmp(magic, "TXCAP001", 8)) return false;
+    if (!r.bytes(magic, 8)) return false;
+    if (!std::memcmp(magic, "TXCAP002", 8)) return read_textures_v2(path, b, job);
+    if (std::memcmp(magic, "TXCAP001", 8)) return false;
     job.info.generation = r.u64();
     job.info.table_kind = r.u32();
     job.info.hash_kind = r.u32();
@@ -646,13 +881,29 @@ inline bool read_textures(const std::string& path, TexJob& job) {
     return r.ok && r.at == b.size();
 }
 
-// ---- mesh draws ----
+// ---- mesh draws and dispatches: what the user data names ----
 
+// Region::named, a table: the user-data word it was read through (bits 0-7), kNamedPair when that word and the next
+// formed a 48-bit pointer; a V# range: the index of its table in the file (bits 0-15), the V#'s byte offset there / 16
+// (bits 16-31).
+inline constexpr std::uint32_t kNamedPair = 0x100;
 struct Region {
     std::uint64_t va = 0, size = 0;
-    std::uint32_t kind = 0;          // 0 a table (a user-data word read as one), 1 the range of a V# in a table
+    std::uint32_t kind = 0;          // 0 a table (a user-data word or word pair read as one), 1 the range of a V# in a table
+    std::uint32_t named = 0;
+    std::uint64_t full = 0;          // the bytes the V# names: more than size for a range kept in part
     std::int64_t staged = -1;        // offset in the capture's readback buffer: read on the GPU right before the draw
     std::vector<std::uint8_t> bytes;  // the CPU's view at encode until the staged copy replaces it
+};
+
+// Flags of a version-2 capture file.
+inline constexpr std::uint32_t kFlagReachFile = 1, kFlagNoTextureReach = 2, kFlagRangePrefix = 4, kFlagDedup = 8;
+
+struct CollectStats {
+    std::uint32_t pairs = 0;     // tables read through a 48-bit word pair
+    std::uint32_t unproven = 0;  // candidate addresses not proven layer or title memory: never read
+    std::uint32_t partial = 0;   // V# ranges kept in part (the range cap, or the end of the proven memory)
+    std::uint32_t over_cap = 0;  // regions left out at GTA6RT_METAL_CAPTURE_MB
 };
 
 struct MeshCapture {
@@ -673,21 +924,41 @@ struct MeshCapture {
     std::shared_ptr<TexJob> tex;
     std::uint64_t reserved = 0;
     std::shared_ptr<Flight> flight;
+    std::uint32_t words = ~0u, flags = 0;
+    CollectStats stats;
+    int version = 2;  // of a file read back
 };
 
-// The regions of a draw or dispatch, as GTA6RT_METAL_CS_CAPTURE takes them: each user-data word >= 0x10000 read as a
-// table (64, 16, 4, 1 KiB or 256 bytes, the first that reads), then the range of every V# in those tables (up to
-// `range_cap` each, `total_cap` in all). `gpu(va, n)`: a layer buffer holds [va, va + n), so it is copied on the GPU
-// (a table is read on the CPU as well, to find its V#s); `read(va, to, n)`: the CPU's view.
-template <class OnGpu, class Read>
-std::uint32_t collect_regions(const std::array<std::uint32_t, 32>& user_data, std::vector<Region>& regions,
-                              std::uint64_t range_cap, std::uint64_t total_cap_bytes, OnGpu&& gpu, Read&& read) {
+// The 48-bit pointer a translated program forms from user-data words lo, hi (rdna2spirv.py scalar_load and
+// global_address, then host_addr: (hi << 32 | lo) + offset, sign-extended from bit 47): only hi's low 16 bits count, so
+// only a high word of 1..0x7fff names user memory. 0: not such a pair.
+inline std::uint64_t pair_va(std::uint32_t lo, std::uint32_t hi) {
+    return hi >= 1 && hi <= 0x7fff ? (std::uint64_t(hi) << 32 | lo) & ~3ull : 0;
+}
+
+// The regions of a draw or dispatch. For each user-data word the stage reads (`words`, bit i): the table it names, read
+// as 64, 16, 4, 1 KiB or 256 bytes (the largest proven) - through the pair i, i + 1 as a 48-bit pointer when the stage
+// reads both words and the pair's address is proven memory, else through the word alone when >= 0x10000. Then the range
+// of every V# in those tables (up to `range_cap`, or with `prefix` its first `range_cap` bytes; `total_cap` in all).
+// `mapped(va, n)`: how many bytes from va on are proven layer or title memory (nothing unproven is ever read);
+// `gpu(va, n)`: a layer buffer holds [va, va + n), so it is copied on the GPU (a table is read on the CPU as well, to
+// find its V#s); `read(va, to, n)`: the CPU's view of proven bytes.
+template <class Mapped, class OnGpu, class Read>
+std::uint32_t collect_regions(const std::array<std::uint32_t, 32>& user_data, std::uint32_t words,
+                              std::vector<Region>& regions, std::uint64_t range_cap, bool prefix,
+                              std::uint64_t total_cap_bytes, CollectStats& st, Mapped&& mapped, OnGpu&& gpu,
+                              Read&& read) {
     std::set<std::uint64_t> seen;
     std::uint64_t total = 0;
-    const auto take = [&](std::uint64_t va, std::uint64_t bytes, std::uint32_t kind) {
-        if (seen.count(va) || total + bytes > total_cap_bytes) return false;
+    const auto take = [&](std::uint64_t va, std::uint64_t bytes, std::uint32_t kind, std::uint32_t named,
+                          std::uint64_t full) {
+        if (seen.count(va)) return true;
+        if (total + bytes > total_cap_bytes) {
+            ++st.over_cap;
+            return false;
+        }
         Region r;
-        r.va = va, r.size = bytes, r.kind = kind;
+        r.va = va, r.size = bytes, r.kind = kind, r.named = named, r.full = full;
         const bool on_gpu = gpu(va, bytes);
         if (kind == 0 || !on_gpu) {
             r.bytes.resize(std::size_t(bytes));
@@ -699,49 +970,174 @@ std::uint32_t collect_regions(const std::array<std::uint32_t, 32>& user_data, st
         regions.push_back(std::move(r));
         return true;
     };
+    const auto table = [&](std::uint64_t va, std::uint32_t named) {
+        const std::uint64_t ok = mapped(va, 65536);
+        for (std::uint64_t n : {65536ull, 16384ull, 4096ull, 1024ull, 256ull})
+            if (n <= ok && take(va, n, 0, named, n)) return true;
+        return false;
+    };
     for (std::uint32_t i = 0; i < 32; ++i) {
+        if (!(words >> i & 1)) continue;
+        const std::uint64_t pair = i + 1 < 32 && (words >> (i + 1) & 1) ? pair_va(user_data[i], user_data[i + 1]) : 0;
+        if (pair) {
+            if (mapped(pair, 256) >= 256 && table(pair, i | kNamedPair)) {
+                ++st.pairs;
+                continue;
+            }
+            ++st.unproven;
+        }
         const std::uint64_t t = user_data[i] & ~3ull;
         if (t < 0x10000) continue;
-        for (std::uint64_t n : {65536ull, 16384ull, 4096ull, 1024ull, 256ull})
-            if (take(t, n, 0)) break;
+        if (mapped(t, 256) < 256) {
+            ++st.unproven;
+            continue;
+        }
+        table(t, i);
     }
     const std::uint32_t tables = std::uint32_t(regions.size());
     for (std::uint32_t r = 0; r < tables; ++r) {
-        const std::vector<std::uint8_t> table = regions[r].bytes;
-        for (std::size_t at = 0; at + 16 <= table.size(); at += 16) {
+        const std::vector<std::uint8_t> bytes_of_table = regions[r].bytes;
+        for (std::size_t at = 0; at + 16 <= bytes_of_table.size(); at += 16) {
             gfx10::BufferWords bw{};
-            std::memcpy(bw.data(), table.data() + at, 16);
+            std::memcpy(bw.data(), bytes_of_table.data() + at, 16);
             gfx10::Buffer v{};
             if (!gfx10::decode(bw, v) || !v.num_records) continue;
             const std::uint64_t base = std::uint64_t(std::int64_t(v.address << 16) >> 16);
             const std::uint64_t bytes = v.stride ? std::uint64_t(v.stride) * v.num_records : v.num_records;
-            if (base < 0x10000 || !bytes || bytes > range_cap) continue;
-            take(base, (bytes + 3) & ~3ull, 1);
+            if (base < 0x10000 || !bytes) continue;
+            const std::uint64_t full = (bytes + 3) & ~3ull;
+            std::uint64_t keep = full;
+            if (full > range_cap) {
+                if (!prefix) continue;
+                keep = range_cap;
+            }
+            const std::uint64_t ok = mapped(base, keep) & ~3ull;
+            if (!ok) {
+                ++st.unproven;
+                continue;
+            }
+            keep = std::min(keep, ok);
+            if (keep < full && !seen.count(base)) ++st.partial;
+            take(base, keep, 1, r | std::uint32_t(at / 16) << 16, full);
         }
     }
     return tables;
 }
 
-// MSCAP001: CSCAP001's layout (magic, u32 label bytes, label, u32 x, y, z, indirect, u32 user data[32], u32 regions;
-// each u64 va, u64 bytes, u32 kind, bytes), then: u32 split, u64 code base, u32 stride, max count, has count, count
-// value, u32 args bytes, args, u64 generation, u32 table kind, hash kind, u32 tables, u32 staged regions.
-inline bool write_mesh(const std::string& path, const MeshCapture& c) {
-    Writer w{std::fopen(path.c_str(), "wb")};
-    if (!w.f) return false;
-    w.bytes("MSCAP001", 8);
+// GTA6RT_METAL_CAPTURE_REACH=<file>: lines "<stage>\t<hex mask>", the user-data words a stage reads (from the
+// translator's metadata: shaderc_msl/tools/capture_reach.py); a listed stage's capture follows only those words. A mesh
+// stage is named as GTA6RT_METAL_MS_CAPTURE_LIST names it, a kernel by its library name (lib_cs_01905).
+inline std::uint32_t reach_words(const std::string& stage, bool& known) {
+    static const std::map<std::string, std::uint32_t> table = [] {
+        std::map<std::string, std::uint32_t> t;
+        const char* path = std::getenv("GTA6RT_METAL_CAPTURE_REACH");
+        if (!path || !*path) return t;
+        std::ifstream in(path);
+        if (!in) {
+            std::fprintf(stderr, "[rt] d3d12-metal: capture: GTA6RT_METAL_CAPTURE_REACH (%s) cannot be read: every "
+                                 "user-data word is followed\n", path);
+            return t;
+        }
+        for (std::string line; std::getline(in, line);) {
+            const auto tab = line.find('\t');
+            if (line.empty() || line[0] == '#' || tab == std::string::npos) continue;
+            t[line.substr(0, tab)] = std::uint32_t(std::strtoul(line.c_str() + tab + 1, nullptr, 16));
+        }
+        std::fprintf(stderr, "[rt] d3d12-metal: capture: user-data reach of %zu stages from %s\n", t.size(), path);
+        return t;
+    }();
+    const auto it = table.find(stage);
+    known = it != table.end();
+    return known ? it->second : ~0u;
+}
+
+// Version-2 region records: u64 va, u64 bytes, u32 kind, u32 named, u64 full, u32 storage (0: the bytes follow; 1: in
+// <dir>/blobs, u8 key[16] follow). `reused`: bytes another capture of this run had written already.
+inline void write_regions(Writer& w, const std::string& dir, const std::vector<Region>& regions, std::uint64_t& reused) {
+    w.u32(std::uint32_t(regions.size()));
+    for (const Region& r : regions) {
+        w.u64(r.va);
+        w.u64(r.bytes.size());
+        w.u32(r.kind);
+        w.u32(r.named);
+        w.u64(std::max<std::uint64_t>(r.full, r.bytes.size()));
+        BlobKey key;
+        bool again = false;
+        if (dedup_on() && r.bytes.size() >= kBlobMin && blob_put(dir, r.bytes.data(), r.bytes.size(), key, again)) {
+            w.u32(1);
+            w.bytes(key.bytes, 16);
+            if (again) reused += r.bytes.size();
+        } else {
+            w.u32(0);
+            w.bytes(r.bytes.data(), r.bytes.size());
+        }
+    }
+}
+inline bool read_regions(Reader& r, int version, const std::string& dir, std::vector<Region>& out) {
+    const std::uint32_t n = r.u32();
+    out.clear();
+    for (std::uint32_t i = 0; i < n && r.ok; ++i) {
+        Region g;
+        g.va = r.u64();
+        g.size = r.u64();
+        g.kind = r.u32();
+        if (version >= 2) g.named = r.u32(), g.full = r.u64();
+        else g.full = g.size;
+        const std::uint32_t storage = version >= 2 ? r.u32() : 0;
+        if (!r.ok || g.size > (1ull << 34)) return false;
+        if (storage == 1) {
+            BlobKey k;
+            if (!r.bytes(k.bytes, 16) || !blob_get(dir, k, g.size, g.bytes)) return false;
+        } else if (storage == 0) {
+            if (g.size > r.b.size()) return false;
+            g.bytes.resize(std::size_t(g.size));
+            r.bytes(g.bytes.data(), g.bytes.size());
+        } else {
+            return false;
+        }
+        out.push_back(std::move(g));
+    }
+    return r.ok;
+}
+inline void write_head(Writer& w, const char* magic, const MeshCapture& c) {
+    w.bytes(magic, 8);
     w.u32(std::uint32_t(c.label.size()));
     w.bytes(c.label.data(), c.label.size());
     w.u32(c.grid[0]), w.u32(c.grid[1]), w.u32(c.grid[2]), w.u32(c.indirect);
     w.bytes(c.user_data.data(), 128);
-    w.u32(std::uint32_t(c.regions.size()));
+}
+inline int read_head(Reader& r, const char* magic6, MeshCapture& c) {
+    char magic[8];
+    if (!r.bytes(magic, 8) || std::memcmp(magic, magic6, 5) || std::memcmp(magic + 5, "00", 2)) return 0;
+    const int version = magic[7] == '1' ? 1 : magic[7] == '2' ? 2 : 0;
+    if (!version) return 0;
+    c.label.resize(r.u32());
+    if (c.label.size() > r.b.size()) return 0;
+    r.bytes(c.label.data(), c.label.size());
+    c.grid[0] = r.u32(), c.grid[1] = r.u32(), c.grid[2] = r.u32(), c.indirect = r.u32();
+    r.bytes(c.user_data.data(), 128);
+    return r.ok ? version : 0;
+}
+inline void write_tail_v2(Writer& w, const MeshCapture& c) {
+    w.u32(c.words), w.u32(c.flags), w.u32(c.stats.pairs), w.u32(c.stats.unproven), w.u32(c.stats.partial);
+}
+inline void read_tail_v2(Reader& r, MeshCapture& c) {
+    c.words = r.u32(), c.flags = r.u32();
+    c.stats.pairs = r.u32(), c.stats.unproven = r.u32(), c.stats.partial = r.u32();
+}
+
+// MSCAP002: magic, u32 label bytes, label, u32 x, y, z, indirect, u32 user data[32], u32 regions (version-2 records),
+// then: u32 split, u64 code base, u32 stride, max count, has count, count value, u32 args bytes, args, u64 generation,
+// u32 table kind, hash kind, u32 tables, u32 staged regions, u32 words followed, flags, pairs, unproven, partial.
+// MSCAP001 (read only): the same with version-1 region records (u64 va, u64 bytes, u32 kind, bytes) and no last five.
+inline bool write_mesh(const std::string& path, const MeshCapture& c, std::uint64_t* reused = nullptr) {
+    Writer w{std::fopen(path.c_str(), "wb")};
+    if (!w.f) return false;
+    std::uint64_t again = 0;
+    write_head(w, "MSCAP002", c);
+    write_regions(w, dir_of(path), c.regions, again);
     std::uint32_t staged = 0;
-    for (const Region& r : c.regions) {
-        w.u64(r.va);
-        w.u64(r.bytes.size());
-        w.u32(r.kind);
-        w.bytes(r.bytes.data(), r.bytes.size());
-        staged += r.staged >= 0;
-    }
+    for (const Region& r : c.regions) staged += r.staged >= 0;
     w.u32(c.split);
     w.u64(c.code_base);
     w.u32(c.stride), w.u32(c.max_count), w.u32(c.has_count), w.u32(c.count_value);
@@ -751,6 +1147,8 @@ inline bool write_mesh(const std::string& path, const MeshCapture& c) {
     w.u32(c.info.table_kind), w.u32(c.info.hash_kind);
     w.u32(c.tables);
     w.u32(staged);
+    write_tail_v2(w, c);
+    if (reused) *reused += again;
     const bool ok = w.ok;
     return std::fclose(w.f) == 0 && ok;
 }
@@ -759,24 +1157,8 @@ inline bool read_mesh(const std::string& path, MeshCapture& c) {
     std::vector<std::uint8_t> b;
     if (!slurp(path, b)) return false;
     Reader r{b};
-    char magic[8];
-    if (!r.bytes(magic, 8) || std::memcmp(magic, "MSCAP001", 8)) return false;
-    c.label.resize(r.u32());
-    r.bytes(c.label.data(), c.label.size());
-    c.grid[0] = r.u32(), c.grid[1] = r.u32(), c.grid[2] = r.u32(), c.indirect = r.u32();
-    r.bytes(c.user_data.data(), 128);
-    const std::uint32_t n = r.u32();
-    c.regions.clear();
-    for (std::uint32_t i = 0; i < n && r.ok; ++i) {
-        Region g;
-        g.va = r.u64();
-        g.size = r.u64();
-        g.kind = r.u32();
-        if (g.size > b.size()) return false;
-        g.bytes.resize(std::size_t(g.size));
-        r.bytes(g.bytes.data(), g.bytes.size());
-        c.regions.push_back(std::move(g));
-    }
+    c.version = read_head(r, "MSCAP", c);
+    if (!c.version || !read_regions(r, c.version, dir_of(path), c.regions)) return false;
     c.split = r.u32();
     c.code_base = r.u64();
     c.stride = r.u32(), c.max_count = r.u32(), c.has_count = r.u32(), c.count_value = r.u32();
@@ -787,6 +1169,33 @@ inline bool read_mesh(const std::string& path, MeshCapture& c) {
     c.info.table_kind = r.u32(), c.info.hash_kind = r.u32();
     c.tables = r.u32();
     r.u32();
+    if (c.version >= 2) read_tail_v2(r, c);
+    return r.ok && r.at == b.size();
+}
+
+// CSCAP002 (GTA6RT_METAL_CS_CAPTURE): magic, u32 label bytes, label, u32 x, y, z, indirect, u32 user data[32], u32
+// regions (version-2 records), u32 words followed, flags, pairs, unproven, partial. CSCAP001 (read only): version-1
+// records and nothing after them.
+inline bool write_cs(const std::string& path, const MeshCapture& c, std::uint64_t* reused = nullptr) {
+    Writer w{std::fopen(path.c_str(), "wb")};
+    if (!w.f) return false;
+    std::uint64_t again = 0;
+    write_head(w, "CSCAP002", c);
+    write_regions(w, dir_of(path), c.regions, again);
+    write_tail_v2(w, c);
+    if (reused) *reused += again;
+    const bool ok = w.ok;
+    return std::fclose(w.f) == 0 && ok;
+}
+inline bool read_cs(const std::string& path, MeshCapture& c) {
+    std::vector<std::uint8_t> b;
+    if (!slurp(path, b)) return false;
+    Reader r{b};
+    c.version = read_head(r, "CSCAP", c);
+    if (!c.version || !read_regions(r, c.version, dir_of(path), c.regions)) return false;
+    c.tables = 0;
+    for (const Region& g : c.regions) c.tables += g.kind == 0;
+    if (c.version >= 2) read_tail_v2(r, c);
     return r.ok && r.at == b.size();
 }
 
@@ -930,23 +1339,30 @@ inline void finish_mesh(const std::shared_ptr<MeshCapture>& c, bool done) {
         if (rb && c->args_staged >= 0) c->args.assign(rb + c->args_staged, rb + c->args_staged + c->args_bytes);
         if (rb && c->count_staged >= 0) std::memcpy(&c->count_value, rb + c->count_staged, 4);
         if (c->indirect && c->args.size() >= 12) std::memcpy(c->grid.data(), c->args.data(), 12);
-        const bool ok = write_mesh(c->path + ".mscap", *c);
+        std::uint64_t reused = 0, tex_reused = 0;
+        const bool ok = write_mesh(c->path + ".mscap", *c, &reused);
         bool tok = true;
         std::size_t tex_n = 0, tex_ok = 0;
         if (c->tex) {
             const auto* td = c->tex->readback ? static_cast<const std::uint8_t*>(c->tex->readback->cpu_pointer()) : nullptr;
-            tok = write_textures(c->path + ".tex", *c->tex, td);
+            tok = write_textures(c->path + ".tex", *c->tex, td, &tex_reused);
             tex_n = c->tex->entries.size();
             for (const TexEntry& e : c->tex->entries) tex_ok += e.status == TexStatus::captured;
         }
+        unreserve(reused + tex_reused);
         std::size_t staged = 0;
         for (const Region& r : c->regions) staged += r.staged >= 0;
-        std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s.mscap%s: groups %ux%ux%u%s, %u tables, %zu ranges (%zu read "
-                             "on the GPU before the draw), %.1f MiB; textures %zu of %zu T#s, %.1f MiB%s%s\n",
+        std::fprintf(stderr, "[rt] d3d12-metal: mesh capture %s.mscap%s: groups %ux%ux%u%s, %u tables (%u through a 48-bit "
+                             "word pair), %zu ranges (%zu read on the GPU before the draw, %u in part), %u candidates "
+                             "not proven memory (not read), %.1f MiB (new on disk %.1f MiB); textures %zu of %zu T#s, "
+                             "%.1f MiB (new on disk %.1f MiB)%s%s\n",
                      c->path.c_str(), ok && tok ? "" : " WRITE FAILED", c->grid[0], c->grid[1], c->grid[2],
-                     c->indirect ? " (indirect, first record)" : "", c->tables, c->regions.size() - c->tables, staged,
-                     double(c->reserved) / 1048576.0, tex_ok, tex_n, double(tex_bytes) / 1048576.0,
-                     c->split ? "; split64 route" : "", late_note(c->flight, owned).c_str());
+                     c->indirect ? " (indirect, first record)" : "", c->tables, c->stats.pairs,
+                     c->regions.size() - c->tables, staged, c->stats.partial, c->stats.unproven,
+                     double(c->reserved) / 1048576.0, double(c->reserved - std::min(reused, c->reserved)) / 1048576.0,
+                     tex_ok, tex_n, double(tex_bytes) / 1048576.0,
+                     double(tex_bytes - std::min(tex_reused, tex_bytes)) / 1048576.0, c->split ? "; split64 route" : "",
+                     late_note(c->flight, owned).c_str());
         c->readback.reset();
         if (c->tex) c->tex->readback.reset();
         if (owned) leave_flight(c->reserved + tex_bytes);
@@ -965,11 +1381,14 @@ inline void finish_textures(const std::shared_ptr<TexJob>& job, const std::strin
     }
     std::thread([job, path, owned] {
         const auto* td = job->readback ? static_cast<const std::uint8_t*>(job->readback->cpu_pointer()) : nullptr;
-        const bool ok = write_textures(path, *job, td);
+        std::uint64_t reused = 0;
+        const bool ok = write_textures(path, *job, td, &reused);
+        unreserve(reused);
         std::size_t n = 0;
         for (const TexEntry& e : job->entries) n += e.status == TexStatus::captured;
-        std::fprintf(stderr, "[rt] d3d12-metal: capture textures %s%s: %zu of %zu T#s, %.1f MiB%s\n", path.c_str(),
-                     ok ? "" : " WRITE FAILED", n, job->entries.size(), double(job->staged) / 1048576.0,
+        std::fprintf(stderr, "[rt] d3d12-metal: capture textures %s%s: %zu of %zu T#s, %.1f MiB (new on disk %.1f MiB)%s\n",
+                     path.c_str(), ok ? "" : " WRITE FAILED", n, job->entries.size(), double(job->staged) / 1048576.0,
+                     double(job->staged - std::min(reused, job->staged)) / 1048576.0,
                      late_note(job->flight, owned).c_str());
         job->readback.reset();
         if (owned) leave_flight(job->staged);

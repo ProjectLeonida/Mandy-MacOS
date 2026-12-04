@@ -347,11 +347,12 @@ BOOL WINAPI QueryPerformanceFrequency(LARGE_INTEGER* f) {
     return TRUE;
 }
 
-ULONGLONG WINAPI GetTickCount64(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000ull; }
+// One clock for QPC, tick counts and unbiased interrupt time: uptime, which stops while the Mac sleeps, so no delta jumps.
+ULONGLONG WINAPI GetTickCount64(void) { return monotonic_ns() / 1000000ull; }
 DWORD WINAPI GetTickCount(void) { return (DWORD)GetTickCount64(); }
 
 BOOL WINAPI QueryUnbiasedInterruptTime(PULONGLONG t) {
-    *t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100;
+    *t = monotonic_ns() / 100;
     return TRUE;
 }
 

@@ -585,6 +585,20 @@ const leonida::bcpack::Calibration* bcpack_history() {
     return profile.get();
 }
 
+// The profile with its unknown history fields estimated; only a request that failed on such a field is retried with it.
+const leonida::bcpack::Calibration* bcpack_history_estimated() {
+    static const auto profile = []() -> std::unique_ptr<leonida::bcpack::Calibration> {
+        const auto* base = bcpack_history();
+        if (!base) return {};
+        auto table = std::make_unique<leonida::bcpack::Calibration>(*base);
+        const unsigned fields = leonida::bcpack::estimate_unknown(*table);
+        log_once("history-estimated", "GTA6RT_BCPACK_ESTIMATE=1: " + std::to_string(fields) +
+                 " unknown BCPack history fields estimated; used only to retry requests that reference them");
+        return table;
+    }();
+    return profile.get();
+}
+
 // ---- Positional reads over the title's file handle ------------------------------------------------------------------
 //
 // The handle came from the title's own CreateFileW, so only the registered kernel32 rows know what it is (shims_core
@@ -1403,6 +1417,39 @@ private:
         }
     }
 
+    // A failed BCPack decode: retry with estimated history (GTA6RT_BCPACK_ESTIMATE=1) when the stream needs a field the
+    // profile lacks; if it still fails, publish neutral blocks and complete as the console would (GTA6RT_DSTORAGE_FAIL_FILL=1).
+    static leonida::bcpack::Quality recover_bcpack(Entry& e, unsigned bc, std::span<const uint8_t> source,
+                                                   std::vector<uint8_t>& scratch, bool allow_fitted, bool fast_entropy,
+                                                   const char*& failure) {
+        using leonida::bcpack::Quality;
+        const auto& r = e.request;
+        const std::string path = e.file ? rt::gdk::to_utf8(e.file->path()) : std::string("memory");
+        const auto offset = static_cast<unsigned long long>(e.file ? r.FileOffset : 0);
+        auto quality = Quality::failed;
+        if (bc >= 6 && failure && !std::strncmp(failure, "missing-", 8) && rt::gdk::env_or("GTA6RT_BCPACK_ESTIMATE") == "1") {
+            if (const auto* estimated = bcpack_history_estimated()) {
+                const char* first = failure;
+                quality = leonida::bcpack::decode(bc, source, scratch, allow_fitted, estimated, &failure, fast_entropy);
+                std::fprintf(stderr, "[rt] ds-estimated bc=%u file=%s offset=%llu src=%u dst=%u first=%s result=%s\n", bc,
+                             path.c_str(), offset, r.SourceSize, r.DestinationSize, first,
+                             quality == Quality::failed ? failure : "decoded");
+            }
+        }
+        if (quality == Quality::failed && rt::gdk::env_or("GTA6RT_DSTORAGE_FAIL_FILL") == "1") {
+            uint8_t block[16];
+            const unsigned size = leonida::bcpack::neutral_block(bc, block);
+            if (!size) return quality;
+            for (size_t at = 0; at + size <= scratch.size(); at += size) std::memcpy(scratch.data() + at, block, size);
+            log_once("fail-fill " + path, "GTA6RT_DSTORAGE_FAIL_FILL=1: BCPack bc=" + std::to_string(bc) + " request in " + path +
+                     " offset=" + std::to_string(offset) + " dst=" + std::to_string(r.DestinationSize) + " failed (" +
+                     (failure ? failure : "?") + "): published neutral blocks, completed S_OK (first for this file)");
+            e.reason = "fail-fill";
+            quality = Quality::fitted;
+        }
+        return quality;
+    }
+
     static HRESULT decode_stages(Entry& e, unsigned bc, unsigned sw, std::vector<uint8_t>& data) {
         const auto& r = e.request;
         if (options::zlib(r.Options.AsUINT64)) {
@@ -1425,7 +1472,8 @@ private:
                 return rt::gdk::env_or("LEONIDA_DSTORAGE_FAST_BCPACK") != "0";
             }();
             const char* failure = nullptr;
-            const auto quality = leonida::bcpack::decode(bc, data, scratch, allow_fitted, bc >= 6 ? bcpack_history() : nullptr, &failure, fast_entropy);
+            auto quality = leonida::bcpack::decode(bc, data, scratch, allow_fitted, bc >= 6 ? bcpack_history() : nullptr, &failure, fast_entropy);
+            if (quality == leonida::bcpack::Quality::failed) quality = recover_bcpack(e, bc, data, scratch, allow_fitted, fast_entropy, failure);
             e.timing.bcpack = Timing::elapsed(begin);
             if (quality == leonida::bcpack::Quality::failed) { e.reason = failure; return E_DSTORAGE_DECOMPRESSION_ERROR; }
             if (quality == leonida::bcpack::Quality::fitted) {

@@ -430,6 +430,7 @@ bool MetalPresenter::ensure_swapchain() {
     d.height = h;
     d.buffer_count = 2;
     d.keep_last_frame = dump_->writer.enabled() || !dump_->world_dir.empty();
+    d.srgb_colour_space = Order::env_on("GTA6RT_METAL_PRESENT_SRGB");
     if (swapchain_) queue_.idle(2'000'000'000ull);
     swapchain_ = context_.gpu().create_swapchain(d);
     width_ = w;
@@ -480,6 +481,7 @@ std::int32_t MetalPresenter::submit(const gpu::PresentDesc& desc) {
             if (desc.planes[i].source) o.last_read[desc.planes[i].source] = o.composed;
     }
     ++presented_;
+    if (!o.on && o.timeouts.load(std::memory_order_relaxed)) o.report();
     check_plane(desc.planes[0].source);
     if (SceneProbe* scene = context_.scene()) scene->end_frame();
     context_.stats().presents.fetch_add(1, std::memory_order_relaxed);
@@ -655,7 +657,8 @@ std::int32_t MetalPresenter::present_planes_now(const PresentPlanes& planes, std
         const auto px = [](float f, std::uint32_t n) { return std::int32_t(std::clamp(f, 0.0f, 1.0f) * float(n) + 0.5f); };
         const bool whole = p.dest[0] <= 0 && p.dest[1] <= 0 && p.dest[2] >= 1 && p.dest[3] >= 1;
         if (!whole) out.dst = {px(p.dest[0], width_), px(p.dest[1], height_), px(p.dest[2], width_), px(p.dest[3], height_)};
-        out.filter = p.point_filter ? gpu::Filter::point : gpu::Filter::linear;
+        static const bool series = Order::env_on("GTA6RT_METAL_PRESENT_SRGB");
+        out.filter = p.point_filter && !series ? gpu::Filter::point : gpu::Filter::linear;
         out.blend = i == 0 ? gpu::PlaneBlend::opaque
                     : p.straight_alpha ? gpu::PlaneBlend::straight
                                        : gpu::PlaneBlend::premultiplied;

@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
 
     std::vector<Item> items;
     std::set<std::string> seen;
-    std::size_t undecodable = 0;
+    std::size_t undecodable = 0, variants_off = 0;
     const auto add = [&](const std::string& key, const std::string& text, pc::Phase phase, double t) {
         if (!phases.empty() && !phases.count(phase)) return;
         if (!seen.insert(key).second) return;
@@ -174,6 +174,10 @@ int main(int argc, char** argv) {
         if (!pc::decode(text, it.spec, &why)) {
             ++undecodable;
             if (undecodable <= 3) std::fprintf(stderr, "undecodable pipeline (%s): %.120s\n", why.c_str(), text.c_str());
+            return;
+        }
+        if ((it.spec.dual || !it.spec.split.empty()) && !pc::direct_enabled()) {
+            ++variants_off;
             return;
         }
         items.push_back(std::move(it));
@@ -249,6 +253,32 @@ int main(int argc, char** argv) {
     std::printf("%zu pipelines to build (%zu undecodable), %u compile threads; a pipeline the loaded archive holds is "
                 "a hit (about 1 ms), so a rerun resumes where the last flushed archive ended\n",
                 items.size(), undecodable, jobs);
+    const auto split_now = [&](const std::string& name) {
+        const sc::ShaderEntry* e = catalog.find(name);
+        return e && e->mesh_route == "split64" && e->split.present
+                   ? pc::split_content(e->split.chunks, e->split.vmax, e->split.pmax, e->split.mesh_metallib,
+                                       e->split.object_metallib)
+                   : std::string();
+    };
+    if (variants_off)
+        std::printf("%zu split64 / dual-source pipelines skipped (GTA6RT_METAL_PCACHE_DIRECT unset)\n", variants_off);
+    const std::string refused_path = archive_dir + "/" + pc::kRefusedKeysFile;
+    std::map<std::string, std::string> refused;
+    if (pc::direct_enabled()) {
+        std::size_t dropped = 0;
+        const auto current = [&](const pc::Spec& spec) {
+            for (int k = 0; k < 2; ++k) {
+                if (spec.names[k].empty()) continue;
+                const sc::ShaderEntry* e = catalog.find(spec.names[k]);
+                if ((e ? e->key.substr(0, 16) : std::string("-")) != spec.content[k]) return false;
+            }
+            return spec.split.empty() || split_now(spec.names[0]) == spec.split;
+        };
+        for (const auto& r : pc::load_refused(refused_path, pc::opened_archive_key(), current, !dry, &dropped))
+            refused.emplace(r.key, r.reason);
+        std::printf("refused-key memo %s: %zu pipelines Metal refused for this archive are skipped (%zu stale lines)\n",
+                    refused_path.c_str(), refused.size(), dropped);
+    }
     if (dry) return 0;
 
     gpu::RootLayoutDesc rd;
@@ -290,6 +320,27 @@ int main(int argc, char** argv) {
         lib_seconds += now_s() - t0;
         return &(libs[e->key] = std::move(lib));
     };
+    const auto lib_at = [&](const std::string& path, std::string& why) -> const Lib* {
+        auto it = libs.find("path:" + path);
+        if (it != libs.end()) return &it->second;
+        const double t0 = now_s();
+        std::ifstream in(path, std::ios::binary);
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (bytes.empty()) {
+            why = "metallib missing: " + path;
+            return nullptr;
+        }
+        Lib lib;
+        lib.library = device->create_library_metallib(bytes, &why);
+        if (!lib.library) return nullptr;
+        const auto names = lib.library->function_names();
+        lib.entry = names.empty() ? "main0" : names.front();
+        for (const auto& n : names)
+            if (n == "main0") lib.entry = n;
+        lib_seconds += now_s() - t0;
+        return &(libs["path:" + path] = std::move(lib));
+    };
+    std::size_t skipped_refused = 0;
 
     FILE* report = report_path.empty() ? nullptr : std::fopen(report_path.c_str(), "w");
     if (report) std::fprintf(report, "key\tphase\tstatus\tseconds\tfrom_archive\tlabel\terror\tbuild_seconds\n");
@@ -364,6 +415,10 @@ int main(int argc, char** argv) {
         } else {
             ++failed;
             ++failures[p->error().substr(0, 90)];
+            if (pc::direct_enabled() && pc::function_refusal(p->status(), p->limit(), p->error()) &&
+                refused.emplace(f.item->key, p->error()).second &&
+                !pc::append_refused(refused_path, pc::opened_archive_key(), {f.item->key, f.item->text, p->error()}))
+                std::fprintf(stderr, "refused-key memo not written: %s\n", refused_path.c_str());
         }
         if (report)
             std::fprintf(report, "%s\t%s\t%s\t%.4f\t%d\t%s\t%s\t%.4f\n", f.item->key.c_str(), pc::phase_name(f.item->phase),
@@ -465,10 +520,37 @@ int main(int argc, char** argv) {
         if (now_s() - last_progress > 10) progress(false);
         if (now_s() - last_flush > flush_every) flush("periodic");
 
-        gpu::ShaderRef refs[2];
+        if (refused.count(item.key)) {
+            ++skipped_refused;
+            if (report) std::fprintf(report, "%s\t%s\trefused-earlier\t0\t0\t%s\t%s\n", item.key.c_str(),
+                                     pc::phase_name(item.phase), item.spec.names[0].c_str(),
+                                     refused[item.key].substr(0, 200).c_str());
+            continue;
+        }
+        gpu::ShaderRef refs[3];
         std::string why;
         bool have = true;
-        for (int i = 0; i < 2 && have; ++i) {
+        if (item.spec.dual) {
+            have = false;
+            why = item.spec.names[1] + ": the dual-source pixel shader is built at run time, not in the store";
+        } else if (!item.spec.split.empty()) {
+            const sc::ShaderEntry* e = catalog.find(item.spec.names[0]);
+            if (split_now(item.spec.names[0]) != item.spec.split) {
+                have = false;
+                why = item.spec.names[0] + ": the store's split64 libraries are not the recorded ones";
+            } else {
+                for (int i = 0; i < 3 && have; i += 2) {
+                    const Lib* lib = lib_at(catalog.path(i == 0 ? e->split.mesh_metallib : e->split.object_metallib), why);
+                    if (!lib) {
+                        have = false;
+                        why = item.spec.names[0] + " (split64): " + why;
+                    } else {
+                        refs[i] = {lib->library.get(), lib->entry};
+                    }
+                }
+            }
+        }
+        for (int i = item.spec.split.empty() ? 0 : 1; i < 2 && have; ++i) {
             if (item.spec.names[i].empty()) continue;
             const Lib* lib = lib_of(item.spec.names[i], why);
             if (!lib) {
@@ -504,6 +586,7 @@ int main(int argc, char** argv) {
             gpu::MeshPipelineDesc d = item.spec.mesh;
             d.mesh = refs[0];
             d.ps = refs[1];
+            d.object = refs[2];
             d.root = root.get();
             d.mode = gpu::CompileMode::async;
             d.priority = gpu::Priority::background;
@@ -549,6 +632,9 @@ int main(int argc, char** argv) {
                 "own MTLCompilerService processes at most %u, their RSS at most %.0f MiB\n",
                 fp0 / 1048576.0, fp_loaded / 1048576.0, fp_built / 1048576.0, std::max(max_fp, fp_built) / 1048576.0,
                 hold ? "pipelines held" : "pipelines released after build", max_compilers, max_compiler_rss / 1024.0);
+    if (skipped_refused)
+        std::printf("%zu pipelines skipped: Metal refused them for this archive before (%s)\n", skipped_refused,
+                    refused_path.c_str());
     for (const auto& [why, n] : failures) std::printf("  failure x%zu: %s\n", n, why.c_str());
     if (report) std::fclose(report);
     kept.clear();

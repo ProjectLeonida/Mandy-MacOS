@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <gta6rt/shims.h>
@@ -121,7 +122,26 @@ int main() {
     check(dsp_submit(stream, dsp_buffer, &id) == 0, "XDspSubmitCommand returns 0");
     // What the title's wait reads: no error at +0xc and the submitted id at +4.
     check(status && status[3] == 0 && status[1] == id, "the status block reports the submitted command as done");
+    check(id == 0, "by default the command sequence is left as the title wrote it");
     check(dsp_deactivate(dsp, 0, 0, 0) == 0, "XDspDeactivate returns 0");
+
+    // GTA6RT_AUDIO_TAIL=1: the sequence is 1 for the first command after XDspActivate and grows by one, and the status
+    // block reports it processed with no failure (the title's wait: result 0 and processed == its id).
+    setenv("GTA6RT_AUDIO_TAIL", "1", 1);
+    check(dsp_activate(dsp, description, reinterpret_cast<void**>(&status), &stream) == 0, "XDspActivate again");
+    check(status[0] == 0 && status[1] == 0 && status[2] == 0 && status[3] == 0, "a fresh status block is all zero");
+    uint32_t first = 0, second = 0;
+    check(dsp_submit(stream, dsp_buffer, &first) == 0 && first == 1, "the first command after XDspActivate has sequence 1");
+    check(status[0] == 1 && status[1] == 1 && status[2] == 0 && status[3] == 0, "status: submitted 1, processed 1, no failure");
+    check(dsp_submit(stream, dsp_buffer, &second) == 0 && second == 2, "the next command has sequence 2");
+    check(status[0] == 2 && status[1] == second && status[3] == 0, "status follows the sequence");
+    check(dsp_submit(nullptr, dsp_buffer, &second) == E_INVALIDARG && dsp_submit(stream, dsp_buffer, nullptr) == E_INVALIDARG,
+          "a null stream or sequence pointer is E_INVALIDARG");
+    uint8_t not_a_stream[8] = {};
+    check(dsp_submit(not_a_stream, dsp_buffer, &second) == E_INVALIDARG, "a stream XDspActivate never gave out is refused");
+    check(dsp_activate(dsp, description, reinterpret_cast<void**>(&status), &stream) == 0 && status[0] == 0, "XDspActivate restarts the sequence");
+    check(dsp_submit(stream, dsp_buffer, &first) == 0 && first == 1, "and the next command is 1 again");
+    unsetenv("GTA6RT_AUDIO_TAIL");
     check(dsp_disconnect(dsp) == 0, "XDspDisconnect returns 0");
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

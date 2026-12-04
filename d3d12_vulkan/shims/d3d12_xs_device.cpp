@@ -3726,6 +3726,14 @@ bool forward_console_slot(ListProxy* self, unsigned slot, std::uint64_t a1, std:
             self->real->CopyBufferRegion(dst, a1 - dst_start, src, a2 - src_start, a3);
             record_full_barrier(self);
             slot_forwarded(slot);
+#if GTA6RT_D3D12_METAL
+        } else if (rt::d3d12::record_copy_by_address(reinterpret_cast<ID3D12GraphicsCommandList*>(self->real), a1, a2, a3)) {
+            self->part_has_work = true;
+            slot_forwarded(slot);
+            if (dst) dst->Release();
+            if (src) src->Release();
+            return true;
+#endif
         } else {
             slot_refused(slot, !src ? "no buffer holds the source (as Write64BitValueBottomOfPipe2X the second word is "
                                       "a value: that reading is not modelled)"

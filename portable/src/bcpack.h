@@ -30,4 +30,14 @@ Quality decode(unsigned codec, std::span<const std::uint8_t> source,
                std::span<std::uint8_t> output, bool allow_fitted = false,
                const Calibration *history = nullptr, const char** failure = nullptr,
                bool fast_entropy = true);
+
+// Gives every history field the profile does not know (BC7 endpoint/index fields
+// with fewer than 4 known bits, BC6H rows of class 0) an estimate from the
+// profile's own known entries, keeping known leading bits. Estimates stay
+// unconfirmed, so blocks using them decode as fitted. Returns the fields changed.
+unsigned estimate_unknown(Calibration &profile);
+
+// A valid block of the codec's BC format (1..7): mid grey, opaque; BC6H black.
+// Writes 8 bytes for BC1/BC4 and 16 otherwise; returns the size, 0 for codec 0 or >7.
+unsigned neutral_block(unsigned codec, std::uint8_t *dst);
 } // namespace leonida::bcpack

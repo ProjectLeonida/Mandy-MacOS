@@ -20,6 +20,12 @@ output); "at_first_size" reports the losses of the first size.
 NAME.meta.json: heap_bytes, grid (the draw's groups; an indirect draw's first record), textures (K for the probe's
 argument arrays), owner (the mesh stage the input belongs to: only that shader may run it), split, generation,
 cap_textures, and what was rebased. --all-tsharps: every T#-looking window gets an index (no .tex: always).
+
+Version-2 captures (MSCAP002) name each table's user-data word: a table a word pair named (a 48-bit pointer) gets
+both words rebased, the high word's low 16 bits as the program reads them ("user_data_pairs_rebased"). A V# range
+kept in part (its "full" length past the captured bytes) is laid out with zeros after the captured prefix up to 16
+MiB; a V# longer than that gets its record count cut to what is laid out ("vsharps_clamped"). Blobs are read from
+<capture dir>/blobs (capfile.py; GTA6RT_CAPTURE_BLOBS when they moved).
 """
 import argparse
 import json
@@ -64,14 +70,22 @@ def vsharp(words):
     return addr, (stride * w2 if stride else w2)
 
 
+ROOM_MAX = 16 << 20
+
+
+def room(r):
+    """Heap bytes a region is laid out with: its bytes, or for a range kept in part its full length up to 16 MiB."""
+    return max(len(r["data"]), min(r.get("full", 0), ROOM_MAX))
+
+
 def build(cap, tex, hash_kind, all_tsharps):
     regions = cap["regions"]
     layout, at = {}, VA0 + PAD
     for r in regions:
         layout[r["va"]] = at
-        at += (len(r["data"]) + PAD + 4095) & ~4095
+        at += (room(r) + PAD + 4095) & ~4095
     heap_bytes = at
-    patched = uncaptured = 0
+    patched = uncaptured = clamped = 0
     for r in regions:
         if r["kind"] != 0:
             continue
@@ -82,15 +96,21 @@ def build(cap, tex, hash_kind, all_tsharps):
             if not v or v[0] < 0x10000:
                 continue
             new = None
+            stride = (w[1] >> 16) & 0x3FFF
             for q in regions:
-                if q["kind"] == 1 and q["va"] == v[0] and len(q["data"]) >= ((v[1] + 3) & ~3):
+                if q["kind"] != 1 or q["va"] != v[0]:
+                    continue
+                if room(q) >= ((v[1] + 3) & ~3):
                     new = layout[q["va"]]
-                    break
+                elif q.get("full", 0) > len(q["data"]):
+                    new = layout[q["va"]]
+                    w[2] = min(w[2], (room(q) // stride) if stride else room(q))
+                    clamped += 1
+                break
             if new is None:
                 if v[1] > (1 << 32):
                     continue
                 new = VA0
-                stride = (w[1] >> 16) & 0x3FFF
                 w[2] = min(w[2], (PAD // stride) if stride else PAD)
                 uncaptured += 1
             else:
@@ -101,10 +121,20 @@ def build(cap, tex, hash_kind, all_tsharps):
     ud = list(cap["user_data"])
     tables = {r["va"]: r for r in regions if r["kind"] == 0}
     rebased_ud = []
+    pairs_rebased = []
     hi_pairs = []
+    for r in tables.values():
+        if not r.get("pair"):
+            continue
+        i = r["word"]
+        new = layout[r["va"]]
+        ud[i] = (new & M32 & ~3) | (ud[i] & 3)
+        ud[i + 1] = (ud[i + 1] & 0xFFFF0000) | ((new >> 32) & 0xFFFF)
+        pairs_rebased.append([i, i + 1])
+    paired = {w for p in pairs_rebased for w in p}
     for i in range(32):
         t = ud[i] & ~3
-        if t in tables:
+        if i not in paired and t in tables and not tables[t].get("pair"):
             ud[i] = layout[t] | (ud[i] & 3)
             rebased_ud.append(i)
             if i < 31 and 0 < cap["user_data"][i + 1] <= 0xFFFF:
@@ -177,7 +207,9 @@ def build(cap, tex, hash_kind, all_tsharps):
     for r in regions:
         heap += struct.pack("<QI", layout[r["va"]], len(r["data"])) + bytes(r["data"])
     return {"heap": heap, "heap_bytes": heap_bytes, "user_data": ud, "table": table, "slots": slots, "ntex": ntex,
-            "stats": {"vsharps_rebased": patched, "vsharps_uncaptured": uncaptured, "user_data_rebased": rebased_ud,
+            "stats": {"vsharps_rebased": patched, "vsharps_uncaptured": uncaptured, "vsharps_clamped": clamped,
+                      "user_data_rebased": rebased_ud, "user_data_pairs_rebased": pairs_rebased,
+                      "ranges_in_part": sum(1 for r in regions if r["kind"] == 1 and r.get("full", 0) > len(r["data"])),
                       "tsharps_indexed": len(index_of), "tsharps_captured": len(slots),
                       "tsharps_synthetic": synthetic, "tsharps_fallback": fallback, "keys": len(keys),
                       "keys_lost": lost, "tsharps_lost": len(lost_t), "sharp16_windows_unplaced": len(lost_s),
@@ -212,19 +244,25 @@ def check(prefix):
     ranges = {r["va"]: bytes(r["data"]) for r in cap["regions"] if r["kind"] == 1}
     tables = [r for r in cap["regions"] if r["kind"] == 0]
     bad, vs, ts = [], 0, 0
-    for i in meta["user_data_rebased"]:
-        t = next(r for r in tables if r["va"] == cap["user_data"][i] & ~3)
-        new = push[i] & ~3
+    named = [(i, False) for i in meta["user_data_rebased"]] + [(p[0], True) for p in meta.get("user_data_pairs_rebased", [])]
+    for i, pair in named:
+        if pair:
+            t = next(r for r in tables if r.get("pair") and r["word"] == i)
+            new = (push[i] & ~3) | ((push[i + 1] & 0xFFFF) << 32)
+        else:
+            t = next(r for r in tables if r["va"] == cap["user_data"][i] & ~3)
+            new = push[i] & ~3
         if heap[new:new + 64] != bytes(t["data"][:64]) and not any(
                 vsharp(struct.unpack_from("<4I", t["data"], o)) for o in range(0, 64, 16)):
-            bad.append("s%d: table not at its rebased address" % i)
+            bad.append("s%d%s: table not at its rebased address" % (i, " (pair)" if pair else ""))
         for o in range(0, len(t["data"]) - 15, 16):
             v0 = vsharp(struct.unpack_from("<4I", t["data"], o))
-            if not v0 or v0[0] < 0x10000 or v0[0] not in ranges or len(ranges[v0[0]]) < ((v0[1] + 3) & ~3):
+            if not v0 or v0[0] < 0x10000 or v0[0] not in ranges:
                 continue
+            n = min(len(ranges[v0[0]]), v0[1])
             v1 = vsharp(struct.unpack_from("<4I", heap, new + o))
             vs += 1
-            if not v1 or heap[v1[0]:v1[0] + v0[1]] != ranges[v0[0]][:v0[1]]:
+            if not v1 or heap[v1[0]:v1[0] + n] != ranges[v0[0]][:n]:
                 bad.append("s%d+0x%x: V# does not name the captured range" % (i, o))
     for idx in meta.get("cap_textures", {}).get("slots", {}):
         ts += 1
@@ -264,7 +302,10 @@ def main():
             "table_kind_in_title": ["hash", "slots"][cap["table_kind"]] if cap["table_kind"] < 2 else "?",
             "stride": cap["stride"], "max_count": cap["max_count"], "count_value": cap["count_value"],
             "args_words": list(struct.unpack("<%dI" % (len(cap["args"]) // 4), cap["args"])),
-            "source": os.path.abspath(a.cap)}
+            "source": os.path.abspath(a.cap), "capture_version": cap["version"]}
+    for k in ("words", "flags", "pairs", "unproven", "partial"):
+        if k in cap:
+            meta["capture_" + k] = cap[k]
     if tex:
         meta["cap_textures"] = {"file": os.path.abspath(tp), "slots": b["slots"]}
     meta.update(b["stats"])
@@ -273,7 +314,9 @@ def main():
     for i in meta["user_data_hi_pairs"]:
         print("WARNING: s%d named a captured table but s%d = %#x looks like its high half: if the program forms a 48-bit "
               "pointer from the pair, the capture read the table at the wrong address and every read through it is "
-              "outside the heap offline (reads 0)" % (i, i + 1, cap["user_data"][i + 1]))
+              "outside the heap offline (reads 0)%s" % (i, i + 1, cap["user_data"][i + 1],
+                                                       " (a version-2 capture found no memory at the pair's address)"
+                                                       if cap["version"] >= 2 else ""))
     print("owners line (input_owners.tsv): %s\t%s" % (os.path.basename(a.out), meta["owner"]))
 
 

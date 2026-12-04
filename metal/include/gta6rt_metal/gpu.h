@@ -920,6 +920,7 @@ struct SwapchainDesc {
     std::uint32_t format = format::r8g8b8a8_unorm;  // the title's back buffers; the layer stays BGRA8
     bool keep_last_frame = false;  // copy each presented frame for read_last_frame (tests, screenshots)
     bool frame_events = false;     // v2: run a display link that ticks wait_frame_event (console frame events)
+    bool srgb_colour_space = false;  // tag the layer as sRGB so the system converts to the display's profile
 };
 
 struct FrameStats {

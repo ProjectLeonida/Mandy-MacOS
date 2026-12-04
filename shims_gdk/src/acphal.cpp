@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <ctime>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -846,13 +847,9 @@ struct AcpHalImpl final : IAcpHal {
     std::deque<AcpMessage> messages_;
     std::size_t capacity_ = 0;
     uint32_t dropped_ = 0;
-    std::chrono::steady_clock::time_point since_ = std::chrono::steady_clock::now();
+    uint64_t since_ns_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);  // the uptime clock QPC uses: no jump over a sleep
 
-    uint64_t elapsed_usec_locked() const {
-        const auto dt = std::chrono::steady_clock::now() - since_;
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
-    }
+    uint64_t elapsed_usec_locked() const { return (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since_ns_) / 1000; }
 
     uint32_t audio_frame_locked() const {
         return static_cast<uint32_t>((elapsed_usec_locked() * kAudioFramesPerSecond) / 1000000ull);

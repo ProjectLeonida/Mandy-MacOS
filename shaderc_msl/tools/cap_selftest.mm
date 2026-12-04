@@ -7,11 +7,15 @@
 // the commit gate (a wait the CPU signals late) while the compute and copy queues have work in flight: it must be given
 // up after GTA6RT_METAL_CAPTURE_GIVEUP_S with its bytes released, a capture on another queue must still complete and be
 // written meanwhile, the late completion must write the same file without releasing the bytes twice, and a dropped
-// submission must release everything.
+// submission must release everything. Reach and files (r21): a table named by a 48-bit user-data word pair, a false
+// pair that falls back to its low word, a reach mask, a range prefix, no read at an address not proven memory; named
+// regions through MSCAP002 / CSCAP002 / TXCAP002 with the blob store (a second capture of the same memory stores
+// nothing again); MSCAP001 and TXCAP001 still read (and loaded by cap_textures.h).
 //   cap_selftest OUTDIR          (run through tmem_slot.sh; prints PASS/FAIL lines, exit 0 when all pass)
 #include "metal_capture.h"
 #include "cap_textures.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <unistd.h>
@@ -326,10 +330,37 @@ int main(int argc, char** argv) {
         }
 
         const std::string tex2 = out + "/selftest_rewritten.tex";
-        EXPECT(C::write_textures(tex2, back, nullptr), "rewrite");
+        std::uint64_t tex_reused = 0;
+        EXPECT(C::write_textures(tex2, back, nullptr, &tex_reused), "rewrite");
         std::vector<std::uint8_t> a, b;
         C::slurp(tex_path, a), C::slurp(tex2, b);
-        EXPECT(a == b, "TXCAP001 read -> write is byte-identical");
+        EXPECT(a == b && std::memcmp(a.data(), "TXCAP002", 8) == 0, "TXCAP002 read -> write is byte-identical");
+        std::uint64_t blob_bytes = 0;
+        for (const C::TexEntry& e : back.entries)
+            for (const C::TexSub& sub : e.subs) blob_bytes += sub.bytes() >= C::kBlobMin ? sub.bytes() : 0;
+        EXPECT(tex_reused == blob_bytes && blob_bytes, "the rewrite stored no subresource again: %llu of %llu bytes reused",
+               (unsigned long long)tex_reused, (unsigned long long)blob_bytes);
+        {
+            const std::string v1 = out + "/selftest_v1.tex";
+            EXPECT(C::write_textures(v1, back, nullptr, nullptr, 1), "TXCAP001 write");
+            C::TexJob b1;
+            std::vector<std::uint8_t> raw;
+            C::slurp(v1, raw);
+            EXPECT(raw.size() > 8 && std::memcmp(raw.data(), "TXCAP001", 8) == 0 && C::read_textures(v1, b1) &&
+                       b1.entries.size() == back.entries.size(),
+                   "TXCAP001 still read");
+            std::size_t diff = 0;
+            for (std::size_t i = 0; i < b1.entries.size() && i < back.entries.size(); ++i)
+                diff += b1.entries[i].data != back.entries[i].data || b1.entries[i].status != back.entries[i].status;
+            EXPECT(!diff, "%zu entries differ between TXCAP001 and TXCAP002", diff);
+            std::vector<id<MTLTexture>> made1;
+            std::vector<CapTexEntry> loaded1;
+            std::string err1;
+            EXPECT(cap_tex_read(mdev, v1.c_str(), made1, loaded1, err1) && made1.size() == made.size(),
+                   "loader reads TXCAP001: %s", err1.c_str());
+            if (!diff) std::printf("PASS TXCAP002 (blobs, rewrite reuses %llu bytes) and TXCAP001 read and loaded\n",
+                                   (unsigned long long)tex_reused);
+        }
 
         // A mesh capture: user data -> a table -> V#s; one range in a "layer buffer" staged on the GPU.
         std::map<std::uint64_t, std::vector<std::uint8_t>> memory;
@@ -346,8 +377,26 @@ int main(int argc, char** argv) {
         }
         std::memcpy(mtable.data() + 512, cases[0].key.data(), 32);
         memory[0x100000] = mtable;
+        // A table named by the word pair s12:s13 (a 48-bit pointer, as the programs form it), holding a V# of a 48-bit
+        // range; the 32-bit truncation of the pair (0x500000) is memory nothing proves and must never be read. s20:s21
+        // looks like a pair (s21 = 3, a count) whose 48-bit address is no memory: s20 alone names a table then.
+        const std::uint64_t pair_table = 0x5'00500000ull, pair_range = 0x5'00600000ull;
+        {
+            std::vector<std::uint8_t> t2(1024, 0);
+            gfx10::Buffer v{};
+            v.address = pair_range, v.num_records = 512;
+            const gfx10::BufferWords w = gfx10::encode(v);
+            std::memcpy(t2.data() + 32, w.data(), 16);
+            memory[pair_table] = t2;
+            std::vector<std::uint8_t> m(512);
+            for (std::size_t k = 0; k < m.size(); ++k) m[k] = pat(60, 0, 0, k);
+            memory[pair_range] = m;
+            memory[0x700000] = std::vector<std::uint8_t>(256, 0x77);
+        }
         std::array<std::uint32_t, 32> ud{};
         ud[8] = 0x100000, ud[3] = 7;
+        ud[12] = std::uint32_t(pair_table), ud[13] = std::uint32_t(pair_table >> 32);
+        ud[20] = 0x700000, ud[21] = 3;
         auto c = std::make_shared<C::MeshCapture>();
         c->label = "+MS_selftest~1,PS_selftest";
         c->path = C::file_stem(out, C::mesh_stage(c->label.c_str()), 0);
@@ -355,15 +404,60 @@ int main(int argc, char** argv) {
         c->grid = {0, 0, 0}, c->indirect = 1, c->split = 1, c->code_base = 0x4000;
         auto gpu_mem = dev->create_buffer({4096, gpu::MemoryKind::upload, gpu::usage::copy, "layer buffer"});
         std::memcpy(gpu_mem->cpu_pointer(), memory[0x300000].data(), 4096);
+        std::size_t unproven_reads = 0;
+        const auto mapped = [&](std::uint64_t va, std::uint64_t want) -> std::uint64_t {
+            for (const auto& [base, bytes] : memory)
+                if (va >= base && va < base + bytes.size()) return std::min<std::uint64_t>(want, base + bytes.size() - va);
+            return 0;
+        };
+        const auto read = [&](std::uint64_t va, std::uint8_t* to, std::uint64_t n) {
+            auto it = memory.find(va);
+            if (mapped(va, n) < n) ++unproven_reads;
+            if (it == memory.end() || it->second.size() < n) return false;
+            std::memcpy(to, it->second.data(), std::size_t(n));
+            return true;
+        };
+        {
+            std::vector<C::Region> part;
+            C::CollectStats pst;
+            C::collect_regions(ud, 0x0000ff00u, part, 16ull << 20, false, 256ull << 20, pst, mapped,
+                               [](std::uint64_t, std::uint64_t) { return false; }, read);
+            EXPECT(part.size() == 6 && pst.pairs == 1 && !std::count_if(part.begin(), part.end(), [](const C::Region& r) {
+                       return r.va == 0x700000;
+                   }),
+                   "words 8-15 only: %zu regions, %u pairs (s20 must not be followed)", part.size(), pst.pairs);
+            std::vector<C::Region> pre;
+            C::CollectStats prs;
+            C::collect_regions(ud, ~0u, pre, 1024, true, 256ull << 20, prs, mapped,
+                               [](std::uint64_t, std::uint64_t) { return false; }, read);
+            const auto big = std::find_if(pre.begin(), pre.end(), [](const C::Region& r) { return r.va == 0x300000; });
+            EXPECT(big != pre.end() && big->size == 1024 && big->full == 4096 && prs.partial == 1,
+                   "range prefix: the 4 KiB range kept as its first 1 KiB, full length recorded");
+        }
         c->tables = C::collect_regions(
-            ud, c->regions, 16ull << 20, 256ull << 20, [](std::uint64_t va, std::uint64_t) { return va == 0x300000; },
-            [&](std::uint64_t va, std::uint8_t* to, std::uint64_t n) {
-                auto it = memory.find(va);
-                if (it == memory.end() || it->second.size() < n) return false;
-                std::memcpy(to, it->second.data(), std::size_t(n));
-                return true;
-            });
-        EXPECT(c->tables == 1 && c->regions.size() == 4, "regions: %u tables, %zu regions", c->tables, c->regions.size());
+            ud, ~0u, c->regions, 16ull << 20, false, 256ull << 20, c->stats, mapped,
+            [](std::uint64_t va, std::uint64_t) { return va == 0x300000; }, read);
+        EXPECT(c->tables == 3 && c->regions.size() == 7, "regions: %u tables, %zu regions", c->tables, c->regions.size());
+        EXPECT(!unproven_reads, "%zu reads at addresses not proven memory", unproven_reads);
+        {
+            const auto find = [&](std::uint64_t va) {
+                return std::find_if(c->regions.begin(), c->regions.end(), [&](const C::Region& r) { return r.va == va; });
+            };
+            const auto t1 = find(0x100000), t2 = find(pair_table), t3 = find(0x700000), r2 = find(pair_range);
+            EXPECT(t1 != c->regions.end() && t1->named == 8 && t1->kind == 0, "s8 names the first table");
+            EXPECT(t2 != c->regions.end() && t2->named == (12 | C::kNamedPair) && t2->kind == 0,
+                   "s12:s13 name the 48-bit table");
+            EXPECT(t3 != c->regions.end() && t3->named == 20, "s20 alone names its table (s20:s21 is no memory)");
+            EXPECT(find(0x500000) == c->regions.end(), "nothing at the pair's 32-bit truncation");
+            EXPECT(r2 != c->regions.end() && r2->kind == 1 && (r2->named & 0xffff) == std::uint32_t(t2 - c->regions.begin()) &&
+                       (r2->named >> 16) == 2 && r2->full == 512,
+                   "the 48-bit range is named by its table and offset");
+            EXPECT(c->stats.pairs == 1 && c->stats.unproven >= 2, "pairs %u unproven %u", c->stats.pairs,
+                   c->stats.unproven);
+            if (!failures)
+                std::printf("PASS collect_regions: 48-bit pair s12:s13 followed, false pair s20:s21 falls back to s20, "
+                            "reach mask, range prefix, no read of unproven memory\n");
+        }
         std::uint64_t at = 0;
         for (C::Region& r : c->regions)
             if (r.staged >= 0) r.staged = std::int64_t(at), at += (r.size + 255) & ~255ull;
@@ -395,12 +489,55 @@ int main(int argc, char** argv) {
         EXPECT(C::read_mesh(c->path + ".mscap", m), "read_mesh");
         EXPECT(m.label == c->label && m.grid == (std::array<std::uint32_t, 3>{5, 3, 1}) && m.indirect == 1 && m.split == 1 &&
                    m.code_base == 0x4000 && m.stride == 12 && m.max_count == 2 && m.args.size() == 24 &&
-                   m.info.generation == 7 && m.tables == 1 && m.user_data == ud,
+                   m.info.generation == 7 && m.tables == 3 && m.user_data == ud && m.version == 2 &&
+                   m.stats.pairs == 1 && m.words == ~0u,
                "mesh header");
         std::size_t rw = 0;
-        for (const C::Region& r : m.regions) rw += !memory.count(r.va) || r.bytes.size() != r.size ||
-                                                   std::memcmp(r.bytes.data(), memory[r.va].data(), r.bytes.size()) != 0;
-        EXPECT(!rw && m.regions.size() == 4, "%zu of %zu regions differ", rw, m.regions.size());
+        for (std::size_t i = 0; i < m.regions.size(); ++i) {
+            const C::Region& r = m.regions[i];
+            rw += !memory.count(r.va) || r.bytes.size() != r.size || i >= c->regions.size() ||
+                  r.named != c->regions[i].named || r.full != c->regions[i].full ||
+                  std::memcmp(r.bytes.data(), memory[r.va].data(), r.bytes.size()) != 0;
+        }
+        EXPECT(!rw && m.regions.size() == 7, "%zu of %zu regions differ", rw, m.regions.size());
+        {
+            // The same capture written again (another capture of the run naming the same memory): every region of 4 KiB
+            // or more is the run's blob already; a version-1 file of it is still read.
+            std::uint64_t reused = 0, want = 0;
+            for (const C::Region& r : m.regions) want += r.bytes.size() >= C::kBlobMin ? r.bytes.size() : 0;
+            const std::string again = out + "/selftest_again.mscap";
+            EXPECT(C::write_mesh(again, m, &reused) && reused == want && want, "dedup: %llu of %llu bytes reused",
+                   (unsigned long long)reused, (unsigned long long)want);
+            std::vector<std::uint8_t> f1, f2;
+            C::slurp(c->path + ".mscap", f1), C::slurp(again, f2);
+            EXPECT(f1.size() == f2.size() && f2.size() < 8192, "both files name the same blobs (%zu, %zu bytes)", f1.size(),
+                   f2.size());
+            C::Writer w{std::fopen((out + "/selftest_v1.mscap").c_str(), "wb")};
+            C::write_head(w, "MSCAP001", m);
+            w.u32(std::uint32_t(m.regions.size()));
+            for (const C::Region& r : m.regions) w.u64(r.va), w.u64(r.bytes.size()), w.u32(r.kind), w.bytes(r.bytes.data(), r.bytes.size());
+            w.u32(m.split), w.u64(m.code_base), w.u32(m.stride), w.u32(m.max_count), w.u32(m.has_count), w.u32(m.count_value);
+            w.u32(std::uint32_t(m.args.size())), w.bytes(m.args.data(), m.args.size());
+            w.u64(m.info.generation), w.u32(m.info.table_kind), w.u32(m.info.hash_kind), w.u32(m.tables), w.u32(1);
+            std::fclose(w.f);
+            C::MeshCapture m1;
+            EXPECT(C::read_mesh(out + "/selftest_v1.mscap", m1) && m1.version == 1 && m1.regions.size() == m.regions.size() &&
+                       m1.regions[1].bytes == m.regions[1].bytes && m1.user_data == m.user_data,
+                   "MSCAP001 still read");
+            C::MeshCapture cs = m;
+            cs.label = "library/lib_cs_selftest";
+            const std::string csp = out + "/selftest_0.cap";
+            std::uint64_t cs_reused = 0;
+            C::MeshCapture cb;
+            EXPECT(C::write_cs(csp, cs, &cs_reused) && cs_reused == want && C::read_cs(csp, cb) && cb.version == 2 &&
+                       cb.label == cs.label && cb.regions.size() == cs.regions.size() && cb.tables == 3 &&
+                       cb.regions[2].bytes == cs.regions[2].bytes && cb.regions[2].named == cs.regions[2].named &&
+                       cb.stats.pairs == 1,
+                   "CSCAP002 round trip");
+            if (!failures)
+                std::printf("PASS MSCAP002 / CSCAP002 (named regions, blobs reused across captures: %llu bytes), MSCAP001 "
+                            "still read\n", (unsigned long long)reused);
+        }
         C::TexJob mt;
         EXPECT(C::read_textures(c->path + ".tex", mt) && mt.entries.size() == 1 &&
                    mt.entries[0].status == C::TexStatus::captured,
