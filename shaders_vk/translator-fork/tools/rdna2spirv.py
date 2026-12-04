@@ -46,6 +46,7 @@ import speckle_fix  # noqa: E402  (translator-fork)
 import wround_halves  # noqa: E402  (translator-fork)
 import lanes_in_thread  # noqa: E402  (translator-fork)
 import lanes_cs  # noqa: E402  (translator-fork)
+import draw_index  # noqa: E402  (translator-fork)
 import wave64_halves  # noqa: E402
 import spirv_loop_guard  # noqa: E402
 
@@ -449,6 +450,10 @@ class Gen:
         self._scan = (None, 0, [])   # (body list, lines already seen, open merge labels): see desc_cache_ok
         self.block_label = "%entry"   # label of the SPIR-V block the current instruction starts in
         self.build_meta = {}          # runtime build metadata from tools/shader_meta.py
+        self.di = None                # --draw-index: draw_index.analyse result; di_slots: word tuple -> slot
+        self.di_slots = {}
+        self.di_kept = 0
+        self.di_sites = 0
 
     def tmp(self):
         self.n += 1
@@ -13457,7 +13462,7 @@ class Gen:
             words = self.sgpr_words(a, n)
             if n < 8:
                 words = words + [self.cu(0xFFFFFFFF)] * (8 - n)
-            return self.desc_lookup(words)
+            return self.desc_lookup_at(a, n, words)
         if a["k"] != "sgpr" or a.get("n", 1) < n:
             raise Unsupported("descriptor operand")
         key = (a["r"], n)
@@ -13468,10 +13473,51 @@ class Gen:
         words = self.sgpr_words(a, n)
         if n < 8:
             words = words + [self.cu(0xFFFFFFFF)] * (8 - n)
-        idx = self.desc_lookup(words)
+        idx = self.desc_lookup_at(a, n, words)
         if top:
             self.desc_cache[key] = idx
         return idx
+
+    def desc_lookup_at(self, a, n, words):
+        slot = self.di_slot(a, n) if self.di is not None else None
+        return self.desc_lookup(words) if slot is None else self.desc_direct(words, slot)
+
+    def di_slot(self, a, n):
+        """--draw-index: the slot of this image operand when draw_index proved its words draw-constant, else None."""
+        ins = self.cur_ins
+        args = ins.get("args") if ins else None
+        ai = next((i for i in (2, 3) if args and i < len(args) and args[i] is a), None)
+        words = self.di["sites"].get((id(ins), ai)) if ai is not None and (ai == 2) == (n == 8) else None
+        if words is None or len(self.di_slots) >= draw_index.MAX_SLOTS and words not in self.di_slots:
+            self.di_kept += 1
+            return None
+        self.di_sites += 1
+        return self.di_slots.setdefault(words, len(self.di_slots))
+
+    def desc_direct(self, words, slot):
+        """--draw-index: push word 37 + slot is this draw's bindless index when push word 36 holds the module's layout
+        hash and the slot is not 0xFFFFFFFF; otherwise the hash lookup, as without the flag (a uniform branch)."""
+        member = self.cu(5)
+        ph, h, pv, v, okh, okv, ok = (self.tmp() for _ in range(7))
+        self.emit(f"{ph} = OpAccessChain %_ptr_PC_uint %user_data {member} {self.cu(0)}")
+        self.emit(f"{h} = OpLoad %uint {ph}")
+        self.emit(f"{pv} = OpAccessChain %_ptr_PC_uint %user_data {member} {self.cu(1 + slot)}")
+        self.emit(f"{v} = OpLoad %uint {pv}")
+        self.emit(f"{okh} = OpIEqual %bool {h} %di_hash")
+        self.emit(f"{okv} = OpINotEqual %bool {v} {self.cu(0xFFFFFFFF)}")
+        self.emit(f"{ok} = OpLogicalAnd %bool {okh} {okv}")
+        pre = self.current_label_placeholder()
+        lbl_fb, lbl_end = self.tmp() + "_dfb", self.tmp() + "_dend"
+        self.emit(f"OpSelectionMerge {lbl_end} None")
+        self.emit(f"OpBranchConditional {ok} {lbl_end} {lbl_fb}")
+        self.emit(f"{lbl_fb} = OpLabel")
+        r = self.desc_lookup(words)
+        last = self.current_label_placeholder()
+        self.emit(f"OpBranch {lbl_end}")
+        self.emit(f"{lbl_end} = OpLabel")
+        res = self.tmp()
+        self.emit(f"{res} = OpPhi %uint {v} {pre} {r} {last}")
+        return res
 
     def sgpr_word(self, a, i):
         if a["k"] == "sgpr":
@@ -15779,6 +15825,23 @@ def mesh_compute_epilogue(gen):
     return "".join(("         " + l if " = OpLabel" not in l else l) + "\n" for l in L)
 
 
+def draw_index_layout(gen):
+    """--draw-index: the module's slot list (word expressions as runtime programs) and its layout hash, also kept in
+    gen.di_export for the shader meta; None when no lookup site became direct."""
+    if gen.di is None:
+        return None
+    by_slot = sorted(gen.di_slots.items(), key=lambda kv: kv[1])
+    texts = [draw_index.slot_text(words) for words, _ in by_slot]
+    gen.di_export = {"version": 1, "sites": gen.di_sites, "kept": gen.di_kept, "image_ops": gen.di["image_ops"],
+                     "slots": texts, "classes": [draw_index.site_class(w) for w, _ in by_slot],
+                     "push_word": USER_SGPRS + 4}
+    if not texts:
+        gen.di_export["hash"] = None
+        return None
+    gen.di_export["hash"] = draw_index.layout_hash(None, texts)
+    return gen.di_export
+
+
 def insert_late_constants(gen, out, written):
     """Define the uint constants assemble asked gen.cu for after it wrote the others (the format tables' lengths and
     entries, prologue indices, ...), right after the last written one, so before any type or instruction that uses
@@ -16206,13 +16269,19 @@ def assemble(gen):
     # Push constants: s0..s31 user data, then the tail: the 64-bit host address of the Xbox GPU VA window (heap
     # base), the code base and, with --mesh-compute, the output address. --pc-tail-ubo moves the tail to %pc_tail.
     tail = ["%uint"] * (6 if msc else 4)
+    di = draw_index_layout(gen)
     types += [f"%n_ud = OpConstant %uint {USER_SGPRS}", "%arr_ud = OpTypeArray %uint %n_ud",
-              " ".join(["%UserData = OpTypeStruct %arr_ud"] + ([] if PC_TAIL_UBO else tail)),
+              *([f"%di_len = OpConstant %uint {len(di['slots']) + 1}", "%arr_di = OpTypeArray %uint %di_len",
+                 f"%di_hash = OpConstant %uint {di['hash']}"] if di else []),
+              " ".join(["%UserData = OpTypeStruct %arr_ud"] + ([] if PC_TAIL_UBO else tail) + (["%arr_di"] if di else [])),
               "%_ptr_PC_UserData = OpTypePointer PushConstant %UserData",
               "%_ptr_PC_uint = OpTypePointer PushConstant %uint"]
     dec += ["OpDecorate %arr_ud ArrayStride 4", "OpDecorate %UserData Block", "OpMemberDecorate %UserData 0 Offset 0"]
     if not PC_TAIL_UBO:
         dec += [f"OpMemberDecorate %UserData {k + 1} Offset {4 * USER_SGPRS + 4 * k}" for k in range(len(tail))]
+    if di:
+        dec += ["OpDecorate %arr_di ArrayStride 4",
+                f"OpMemberDecorate %UserData {1 + len(tail)} Offset {4 * USER_SGPRS + 4 * len(tail)}"]
     gvars += ["%user_data = OpVariable %_ptr_PC_UserData PushConstant"]
     if gen.uses_pc_tail:
         types += [" ".join(["%PcTail = OpTypeStruct"] + tail),
@@ -18441,6 +18510,8 @@ def translate(path):
         halves_analysis(g, [insns], [[]])
         g.build_meta = _shader_meta.collect(path, info["name"], [insns], [[]],
                                             user_sgpr_limit=user_limit, system_sgprs=sys_sgprs)
+        if draw_index.ON["draw_index"] and not PC_TAIL_UBO and not (stage == "ms" and MESH_COMPUTE):
+            g.di = draw_index.analyse([insns], [[]], stage, g.cs, user_data_dword, g.lane_masks, g.wave64)
         g.fit_shared_memory()
         end = next((k for k, ins in enumerate(insns) if base_op(ins["op"]) == "s_endpgm"), len(insns))
         g.exec_changes = any(g.may_write_exec(ins) for ins in insns[:end])
@@ -18518,6 +18589,8 @@ def translate(path):
     wave64_emulate_opt.UNIFORM_IDS |= wround_halves.apply(g, blocks, succ, raw_edges)
     g.build_meta = _shader_meta.collect(path, info["name"], blocks, succ,
                                         user_sgpr_limit=user_limit, system_sgprs=sys_sgprs)
+    if draw_index.ON["draw_index"] and not PC_TAIL_UBO and not (stage == "ms" and MESH_COMPUTE):
+        g.di = draw_index.analyse(blocks, succ, stage, g.cs, user_data_dword, g.lane_masks, g.wave64)
 
     g.bar_rounds = needs_barrier_rounds(g, blocks, succ)
     folds, fold_chain, absorbed = {}, {}, set()
@@ -19433,6 +19506,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
                 m["mesh_compute"] = dict(m["mesh_compute"], f16_halves=m["f16_halves"])
     if g.build_meta:
         m.update(g.build_meta)
+    if getattr(g, "di_export", None) is not None:
+        m["draw_index"] = g.di_export
     return m
 
 
@@ -19751,6 +19826,7 @@ def main():
     wround_halves.add_arguments(ap)
     lanes_in_thread.add_arguments(ap)
     lanes_cs.add_arguments(ap)
+    draw_index.add_arguments(ap)
     ap.add_argument("--uniform-votes", action="store_true",
                     help="translator-fork: under --wave64-emulate, in workgroups of whole waves, a vote over a lane mask "
                          "whose bit is the same in all 64 lanes and a v_readfirstlane/v_readlane of a VGPR that is the "
@@ -19844,6 +19920,7 @@ def main():
     wround_halves.configure(a)
     lanes_in_thread.configure(a)
     lanes_cs.configure(a)
+    draw_index.configure(a)
     wave64_emulate_opt.BARRIER_TAIL = a.barrier_tail
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback

@@ -592,7 +592,7 @@ const leonida::bcpack::Calibration* bcpack_history_estimated() {
         if (!base) return {};
         auto table = std::make_unique<leonida::bcpack::Calibration>(*base);
         const unsigned fields = leonida::bcpack::estimate_unknown(*table);
-        log_once("history-estimated", "GTA6RT_BCPACK_ESTIMATE=1: " + std::to_string(fields) +
+        log_once("history-estimated", "BCPack history estimated: " + std::to_string(fields) +
                  " unknown BCPack history fields estimated; used only to retry requests that reference them");
         return table;
     }();
@@ -1417,7 +1417,7 @@ private:
         }
     }
 
-    // A failed BCPack decode: retry with estimated history (GTA6RT_BCPACK_ESTIMATE=1) when the stream needs a field the
+    // A failed BCPack decode: retry with estimated history (default; GTA6RT_BCPACK_ESTIMATE=0 turns it off) when the stream needs a field the
     // profile lacks; if it still fails, publish neutral blocks and complete as the console would (GTA6RT_DSTORAGE_FAIL_FILL=1).
     static leonida::bcpack::Quality recover_bcpack(Entry& e, unsigned bc, std::span<const uint8_t> source,
                                                    std::vector<uint8_t>& scratch, bool allow_fitted, bool fast_entropy,
@@ -1427,7 +1427,7 @@ private:
         const std::string path = e.file ? rt::gdk::to_utf8(e.file->path()) : std::string("memory");
         const auto offset = static_cast<unsigned long long>(e.file ? r.FileOffset : 0);
         auto quality = Quality::failed;
-        if (bc >= 6 && failure && !std::strncmp(failure, "missing-", 8) && rt::gdk::env_or("GTA6RT_BCPACK_ESTIMATE") == "1") {
+        if (bc >= 6 && failure && !std::strncmp(failure, "missing-", 8) && rt::gdk::env_or("GTA6RT_BCPACK_ESTIMATE") != "0") {
             if (const auto* estimated = bcpack_history_estimated()) {
                 const char* first = failure;
                 quality = leonida::bcpack::decode(bc, source, scratch, allow_fitted, estimated, &failure, fast_entropy);
