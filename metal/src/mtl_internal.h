@@ -291,6 +291,7 @@ private:
 
 struct StagePlan {
     int push_index = -1;
+    std::uint32_t push_size = 0;  // > the root's push bytes: the push struct carries draw-index words after it
     std::vector<std::pair<std::uint32_t, std::uint32_t>> tables;  // (contract binding, buffer index)
 };
 
@@ -487,6 +488,7 @@ struct DrawState {
     bool separate_stencil_refs = false;
     MetalComputePipeline* compute = nullptr;
     MetalMeshPipeline* mesh = nullptr;
+    std::array<std::shared_ptr<const std::vector<std::uint32_t>>, 5> draw_index{};  // by stage, set_draw_index
 };
 
 struct CmdBeginPass { RenderPassDesc desc; };
@@ -582,6 +584,7 @@ public:
     void resolve_queries(gpu::QueryHeap* heap, std::uint32_t first, std::uint32_t count, gpu::Buffer* dst,
                          std::uint64_t offset) override;
     void write_timestamp(gpu::Buffer* buffer, std::uint64_t offset) override;
+    void set_draw_index(std::uint32_t stage, std::span<const std::uint32_t> words) override;
 
     const std::vector<Cmd>& commands() const { return commands_; }
     bool closed() const { return closed_; }

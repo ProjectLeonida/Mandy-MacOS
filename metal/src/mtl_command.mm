@@ -87,6 +87,13 @@ void MetalCommandList::set_user_data(std::uint32_t first, std::span<const std::u
 void MetalCommandList::set_heap_base(std::uint64_t value) { edit_state().heap_base = value; }
 void MetalCommandList::set_code_base(std::uint64_t value) { edit_state().code_base = value; }
 
+void MetalCommandList::set_draw_index(std::uint32_t stage, std::span<const std::uint32_t> words) {
+    if (stage >= 5) return;
+    if (words.empty() && !state_->draw_index[stage]) return;
+    edit_state().draw_index[stage] =
+        words.empty() ? nullptr : std::make_shared<const std::vector<std::uint32_t>>(words.begin(), words.end());
+}
+
 void MetalCommandList::set_descriptor_table(std::uint32_t binding, gpu::DescriptorHeap* heap) {
     if (binding >= 32) {
         error_ = "table binding above 31";

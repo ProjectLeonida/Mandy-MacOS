@@ -74,6 +74,7 @@ inline bool stage_table(MetalContext& context, std::vector<std::unique_ptr<gta6r
                         XdxrBlasTable& table) {
     std::vector<TitleVaAliases::Mapping> ranges;
     title_va_aliases().mappings(ranges);
+    unbuilt().subtract(ranges);
     if (ranges.empty()) return true;
     if (!temps || ranges.size() > 0xffffffffull / 24) return false;
     gta6rt::gpu::BufferDesc d;

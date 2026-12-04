@@ -1832,6 +1832,8 @@ private:
     bool bind_common(const DrawState& s, MetalRenderPipeline* p, bool rect);
     bool bind_tables(const DrawState& s, const StagePlan& plan, int stage);
     std::vector<std::uint8_t> push_block(const DrawState& s, const RootLayout* fallback) const;
+    const std::uint8_t* stage_block(const std::vector<std::uint8_t>& block, const DrawState& s, const StagePlan& plan,
+                                    std::uint32_t stage, std::size_t& bytes);
     bool discard_follows(const gpu::Resource* r) const;
     void forget_discards(bool compute);
     void dispatch(const CmdDispatch& c);
@@ -1935,6 +1937,7 @@ private:
     id<MTLFence> prepass_fence_ = nil;
     std::vector<const void*> rp_targets_;
     std::vector<MetalDescriptorHeap*> cb_tables_;
+    std::vector<std::uint8_t> stage_block_;
     std::vector<id<MTLResource>> named_;
     std::uint64_t named_version_ = UINT64_MAX;
     bool refresh_named() {
@@ -2925,6 +2928,21 @@ std::vector<std::uint8_t> Encoder::push_block(const DrawState& s, const RootLayo
     return block;
 }
 
+// A push struct longer than the root's block (a --draw-index library): the stage's draw-index words follow the block,
+// 0xFFFFFFFF where none were set (the library then takes its hash lookups).
+const std::uint8_t* Encoder::stage_block(const std::vector<std::uint8_t>& block, const DrawState& s, const StagePlan& plan,
+                                         std::uint32_t stage, std::size_t& bytes) {
+    bytes = block.size();
+    if (plan.push_size <= block.size()) return block.data();
+    stage_block_.assign(plan.push_size, 0xFF);
+    std::memcpy(stage_block_.data(), block.data(), block.size());
+    if (const auto& w = s.draw_index[stage])
+        std::memcpy(stage_block_.data() + block.size(), w->data(),
+                    std::min<std::size_t>(w->size() * 4, plan.push_size - block.size()));
+    bytes = plan.push_size;
+    return stage_block_.data();
+}
+
 bool Encoder::bind_tables(const DrawState& s, const StagePlan& plan, int stage) {
     for (auto [binding, index] : plan.tables) {
         MetalDescriptorHeap* h = s.tables[binding];
@@ -2992,10 +3010,15 @@ bool Encoder::bind_common(const DrawState& s, MetalRenderPipeline* p, bool rect)
     }
     const std::vector<std::uint8_t> block = push_block(s, p->desc().root);
     if (!block.empty()) {
-        if (p->vertex_plan().push_index >= 0)
-            [render_ setVertexBytes:block.data() length:block.size() atIndex:p->vertex_plan().push_index];
-        if (p->fragment_plan().push_index >= 0)
-            [render_ setFragmentBytes:block.data() length:block.size() atIndex:p->fragment_plan().push_index];
+        std::size_t n = 0;
+        if (p->vertex_plan().push_index >= 0) {
+            const std::uint8_t* b = stage_block(block, s, p->vertex_plan(), 0, n);
+            [render_ setVertexBytes:b length:n atIndex:p->vertex_plan().push_index];
+        }
+        if (p->fragment_plan().push_index >= 0) {
+            const std::uint8_t* b = stage_block(block, s, p->fragment_plan(), 1, n);
+            [render_ setFragmentBytes:b length:n atIndex:p->fragment_plan().push_index];
+        }
     }
     if (id<MTLBuffer> dbg = d_->debug_buffer()) [render_ setFragmentBuffer:dbg offset:0 atIndex:30];
     return bind_tables(s, p->vertex_plan(), 0) && bind_tables(s, p->fragment_plan(), 1);
@@ -3511,8 +3534,11 @@ bool Encoder::bind_compute(const DrawState& s, MetalComputePipeline* p) {
     [compute_ setComputePipelineState:p->pso()];
     note_work(p, p->pso());
     const std::vector<std::uint8_t> block = push_block(s, p->root());
-    if (!block.empty() && p->plan().push_index >= 0)
-        [compute_ setBytes:block.data() length:block.size() atIndex:p->plan().push_index];
+    if (!block.empty() && p->plan().push_index >= 0) {
+        std::size_t n = 0;
+        const std::uint8_t* b = stage_block(block, s, p->plan(), 2, n);
+        [compute_ setBytes:b length:n atIndex:p->plan().push_index];
+    }
     return bind_tables(s, p->plan(), 2);
 }
 
@@ -3567,12 +3593,19 @@ bool Encoder::bind_mesh(const DrawState& s, MetalMeshPipeline* p) {
     set_fixed_state(s, p->desc().raster, p->depth_state(), false);
     const std::vector<std::uint8_t> block = push_block(s, p->desc().root);
     if (!block.empty()) {
-        if (p->object_plan().push_index >= 0)
-            [render_ setObjectBytes:block.data() length:block.size() atIndex:p->object_plan().push_index];
-        if (p->mesh_plan().push_index >= 0)
-            [render_ setMeshBytes:block.data() length:block.size() atIndex:p->mesh_plan().push_index];
-        if (p->fragment_plan().push_index >= 0)
-            [render_ setFragmentBytes:block.data() length:block.size() atIndex:p->fragment_plan().push_index];
+        std::size_t n = 0;
+        if (p->object_plan().push_index >= 0) {
+            const std::uint8_t* b = stage_block(block, s, p->object_plan(), 3, n);
+            [render_ setObjectBytes:b length:n atIndex:p->object_plan().push_index];
+        }
+        if (p->mesh_plan().push_index >= 0) {
+            const std::uint8_t* b = stage_block(block, s, p->mesh_plan(), 4, n);
+            [render_ setMeshBytes:b length:n atIndex:p->mesh_plan().push_index];
+        }
+        if (p->fragment_plan().push_index >= 0) {
+            const std::uint8_t* b = stage_block(block, s, p->fragment_plan(), 1, n);
+            [render_ setFragmentBytes:b length:n atIndex:p->fragment_plan().push_index];
+        }
     }
     if (id<MTLBuffer> dbg = d_->debug_buffer()) {
         [render_ setObjectBuffer:dbg offset:0 atIndex:30];

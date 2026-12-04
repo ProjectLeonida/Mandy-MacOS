@@ -215,6 +215,16 @@ struct PlanContext {
     PipelineReflection* refl = nullptr;
 };
 
+// A library translated with --draw-index (translator-fork draw_index.py) extends its push struct: one member starts
+// right where the root's push block ends, and those words (a layout hash, then one bindless index a slot) are the
+// stage's draw-index words.
+bool draw_index_push(const ReflectedBinding& b, const RootLayoutDesc& root) {
+    if (b.data_size <= root.push_bytes || b.data_size > 4096 || (b.data_size - root.push_bytes) % 4) return false;
+    for (const ReflectedMember& m : b.members)
+        if (m.offset == root.push_bytes) return true;
+    return false;
+}
+
 // How the root contract lands on one stage's [[buffer(n)]] slots, from Metal's reflection (DESIGN.md 2.2).
 void plan_stage(const std::vector<ReflectedBinding>& bindings, std::uint32_t stage, const PlanContext& c, StagePlan& sp) {
     PipelineReflection& r = *c.refl;
@@ -288,6 +298,15 @@ void plan_stage(const std::vector<ReflectedBinding>& bindings, std::uint32_t sta
             e.what = BindingPlanEntry::What::push_block;
             sp.push_index = int(b.index);
             e.note = b.name + " (" + std::to_string(b.data_size) + " B push block)";
+            r.plan.push_back(e);
+            continue;
+        }
+        if (c.root && !b.argument_buffer && sp.push_index < 0 && draw_index_push(b, *c.root) &&
+            !(stage == 0 && c.rect_params_index >= 0 && int(b.index) == c.rect_params_index)) {
+            e.what = BindingPlanEntry::What::push_block;
+            sp.push_index = int(b.index);
+            sp.push_size = std::uint32_t(b.data_size);
+            e.note = b.name + " (" + std::to_string(b.data_size) + " B push block with draw-index words)";
             r.plan.push_back(e);
             continue;
         }

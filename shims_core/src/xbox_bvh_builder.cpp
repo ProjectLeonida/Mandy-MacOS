@@ -213,6 +213,23 @@ UINT64 rehydrate_scratch(void* self, ID3D12Device5* device, ID3D12GraphicsComman
     return va;
 }
 
+// GTA6RT_METAL_RAYTRACING=1 only (the Metal layer bounds rehydrate builds by it): the bytes the title gave a
+// rehydrate destination, (size word + 1) * 64 from the dehydrated header at `header` (the CPU address the title
+// passes and has itself read byte 3 of; the 8 aligned bytes around it are on that page). 0: not asked for.
+UINT64 rehydrate_capacity_of(const UINT64* source_data, UINT i) {
+    static const bool on = [] {
+        const char* v = gta6rt_env_get("GTA6RT_METAL_RAYTRACING");
+        return v && v[0] == '1' && !v[1];
+    }();
+    if (!on) return 0;
+    const UINT64 header = source_data ? source_data[i] : 0;
+    if (!header || (header & 7)) return rt::xbox_bvh::kUnknownCapacity;
+    uint32_t words[2];
+    std::memcpy(words, reinterpret_cast<const void*>(static_cast<uintptr_t>(header)), sizeof words);
+    if (!(words[0] & 0x01000000u)) return rt::xbox_bvh::kUnknownCapacity;
+    return (UINT64(words[1]) + 1) * 64;
+}
+
 bool has_geometry(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inputs) {
     return inputs.NumDescs > 0 && (inputs.pGeometryDescs || inputs.InstanceDescs);
 }
@@ -380,7 +397,9 @@ HRESULT WINAPI builder_rehydrate_batched2x(void* self, void* list, UINT count,
                          "and could not be allocated; skipping build to avoid command list rejection");
                 continue;
             }
+            rt::xbox_bvh::rehydrate_capacity() = rehydrate_capacity_of(source_data, UINT(i));
             list4->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+            rt::xbox_bvh::rehydrate_capacity() = 0;
         } else {
             static std::atomic<bool> s_empty_logged{false};
             log_once(s_empty_logged,

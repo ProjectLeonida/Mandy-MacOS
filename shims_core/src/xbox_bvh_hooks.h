@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 struct IUnknown;
 struct ID3D12Device;
@@ -22,5 +23,14 @@ void set_hooks(const Hooks& hooks);
 
 // Builders constructed and not destroyed (tests).
 size_t live_count();
+
+// Bytes the title gave the destination of the rehydrate element being built on this thread (its dehydrated
+// header's size, the console rehydrates in place); 0 outside a rehydrate, kUnknownCapacity when the header was not
+// readable. Set by the shim around the element's BuildRaytracingAccelerationStructure; a layer may bound the build.
+inline constexpr std::uint64_t kUnknownCapacity = 1;
+inline std::uint64_t& rehydrate_capacity() {
+    thread_local std::uint64_t capacity = 0;
+    return capacity;
+}
 
 }  // namespace rt::xbox_bvh

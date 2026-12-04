@@ -1685,6 +1685,72 @@ struct DeviceState {
     std::atomic<std::uint64_t> uploads{0}, upload_bytes{0}, zeroed_textures{0};
     leonida::metal_rt_alias::Pool rt_alias;  // slot-133 render targets on shared title pages
 
+    std::mutex rt_window_pool_mutex;  // leaf
+    // slot-133 window base -> (bytes, the pool host ranges behind it), for rt_in_place_wired
+    std::map<std::uintptr_t, std::pair<std::uint64_t, std::vector<std::pair<std::uint64_t, std::uint64_t>>>> rt_window_pool;
+    std::uint64_t rt_in_place_align() const {
+        return std::max<std::uint64_t>(16, gpu ? gpu->caps().linear_texture_alignment : 0);
+    }
+    // metal_rt_alias in place: marks the pages of the pool host range [lo, hi) that chunks or slot-133 windows already
+    // wire. title_window_mutex is only tried (the caller may be the replay): `unknown` when it was busy.
+    bool rt_in_place_wired(std::uint64_t lo, std::uint64_t hi, std::uint64_t page, std::vector<std::uint8_t>& pages,
+                           bool& unknown) {
+        void* pool = nullptr;
+        std::uint64_t size = 0;
+        if (!rt::xmem::title_pool_range(&pool, &size) || !pool || !page) return false;
+        const std::uint64_t base = reinterpret_cast<std::uintptr_t>(pool);
+        if (lo >= hi || lo < base || hi > base + size) return false;
+        const auto mark = [&](std::uint64_t a, std::uint64_t b) {
+            a = std::max(a, lo), b = std::min(b, hi);
+            for (std::uint64_t at = a / page * page; at < b; at += page) pages[std::size_t((at - lo) / page)] = 1;
+        };
+        std::map<std::uintptr_t, std::uint64_t> windows;
+        {
+            std::lock_guard lock(host_window_mutex);
+            for (const auto& [b, w] : host_window_ranges) windows.emplace(b, w.first);
+        }
+        // A window's pool pages are looked up once, when first seen (its buffer keeps the pages it was made over).
+        std::unique_lock cache_lock(rt_window_pool_mutex);
+        std::erase_if(rt_window_pool, [&](const auto& e) {
+            const auto it = windows.find(e.first);
+            return it == windows.end() || it->second != e.second.first;
+        });
+        for (const auto& [from, bytes] : windows) {
+            auto [it, made] = rt_window_pool.try_emplace(from);
+            if (made) {
+                it->second.first = bytes;
+                for (std::uint64_t at = from, end = from + bytes; at < end;) {
+                    void* host = nullptr;
+                    std::uint64_t run = 0;
+                    if (!rt::xmem::title_pool_view(at, &host, &run) || !run) {
+                        at = std::min<std::uint64_t>(end, (at + 16384) & ~std::uint64_t(16383));
+                        continue;
+                    }
+                    const std::uint64_t n = std::min<std::uint64_t>(run, end - at);
+                    const std::uint64_t h = reinterpret_cast<std::uintptr_t>(host);
+                    auto& ranges = it->second.second;
+                    if (!ranges.empty() && ranges.back().second == h) ranges.back().second = h + n;
+                    else ranges.emplace_back(h, h + n);
+                    at += n;
+                }
+            }
+            for (const auto& [a, b] : it->second.second)
+                if (a < hi && lo < b) mark(a, b);
+        }
+        cache_lock.unlock();
+        std::unique_lock lock(title_window_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            unknown = true;
+            return true;
+        }
+        if (reinterpret_cast<std::uintptr_t>(title_pool_base) == base && title_pool_chunk_bytes) {
+            const std::uint64_t grain = title_pool_chunk_bytes;
+            for (std::uint64_t b = (lo - base) / grain; b < title_pool_covered.size() && b * grain < hi - base; ++b)
+                if (title_pool_covered[b]) mark(base + b * grain, base + (b + 1) * grain);
+        }
+        return true;
+    }
+
     // Waits for every upload the device queued (a window over title pages may be released by the title next).
     void idle_uploads() {
         std::lock_guard lock(upload_mutex);
@@ -4098,20 +4164,106 @@ struct DeviceState {
     }
 
     // d3d12_vulkan_device.cpp resolve_xdxr_build, on Metal: false (logged) when an address has no copy.
+    void xdxr_note_block(const char* what, std::uint64_t va, std::uint64_t bytes, std::uint64_t out) {
+        static std::mutex mutex;
+        static std::set<std::pair<std::string, std::uint64_t>> seen;
+        {
+            std::lock_guard lock(mutex);
+            if (seen.size() > 4096 || !seen.emplace(what, va >> 32).second) return;
+        }
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: raytracing: first %s in the 4 GiB block 0x%llx: 0x%llx (%llu bytes) -> shader "
+                     "VA 0x%llx (capacity %llu)\n",
+                     what, static_cast<unsigned long long>(va >> 32 << 32), static_cast<unsigned long long>(va),
+                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(out),
+                     static_cast<unsigned long long>(rt::xbox_bvh::rehydrate_capacity()));
+    }
+
     bool resolve_xdxr_build_metal(leonida::BuildAccelerationStructure& b) {
         if (!context) return false;
         leonida::XdxrLayout layout;
         // A count the format cannot hold: left as it was, and refused at replay (metal_xdxr_replay.h).
         if (!layout.compute(leonida::metal_xdxr::elements(b), b.is_tlas, leonida::metal_xdxr::box16(b))) return true;
         const std::uint64_t title_dst = b.dst_va;
+        // A rehydrate (XboxBvhBuilder shim) writes where the console rehydrates in place: the title gave the
+        // destination the dehydrated structure's size, which the XDXR layout outgrows (the overflow corrupted the
+        // title's heap at world entry). Such a build is left out and its BLAS unreachable from TLAS instances.
+        // A plain build over a dehydrated structure the title streamed in (its header at the destination) is held to
+        // that structure's size the same way.
+        std::uint64_t capacity = rt::xbox_bvh::rehydrate_capacity();
+        std::uint64_t title_lo = 0, title_hi = 0;
+        if (!capacity && !b.is_tlas && !b.update && title_dst && !(title_dst & 7) &&
+            leonida::title_va_aliases().title_memory(title_dst, title_lo, title_hi) && title_dst + 8 <= title_hi) {
+            std::uint32_t words[2] = {};
+            if (copy_guarded(reinterpret_cast<std::uint8_t*>(words),
+                             reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(title_dst)),
+                             sizeof words, false) &&
+                (words[0] & 0x01000000u) && words[1] != 0xffffffffu)
+                capacity = (std::uint64_t(words[1]) + 1) * 64;
+        }
+        if (capacity && !b.is_tlas) {
+            auto& s = leonida::metal_xdxr::stats();
+            s.rehydrates.fetch_add(1, std::memory_order_relaxed);
+            if (layout.size > capacity) {
+                s.rehydrates_refused.fetch_add(1, std::memory_order_relaxed);
+                s.rehydrate_layout_bytes.fetch_add(layout.size, std::memory_order_relaxed);
+                if (capacity != rt::xbox_bvh::kUnknownCapacity)
+                    s.rehydrate_title_bytes.fetch_add(capacity, std::memory_order_relaxed);
+                leonida::metal_xdxr::unbuilt().add(title_dst, 256);
+                const std::uint64_t n = s.rehydrates_refused.load(std::memory_order_relaxed);
+                if (n <= 8 || !(n & (n - 1)))
+                    std::fprintf(stderr,
+                                 "[rt] d3d12-metal: raytracing: a rehydrate at 0x%llx needs %u bytes in the XDXR "
+                                 "layout (%u elements%s), the title gave %s%llu; not built (%llu so far)\n",
+                                 static_cast<unsigned long long>(title_dst), layout.size, layout.elements,
+                                 layout.box16 ? ", BOX16" : "",
+                                 capacity == rt::xbox_bvh::kUnknownCapacity ? "an unreadable header, " : "",
+                                 static_cast<unsigned long long>(
+                                     capacity == rt::xbox_bvh::kUnknownCapacity ? 0 : capacity),
+                                 static_cast<unsigned long long>(n));
+                return false;
+            }
+            if (s.rehydrates.load(std::memory_order_relaxed) - s.rehydrates_refused.load(std::memory_order_relaxed) <= 4)
+                std::fprintf(stderr,
+                             "[rt] d3d12-metal: raytracing: a rehydrate at 0x%llx fits: %u bytes in the XDXR layout, "
+                             "the title gave %llu\n",
+                             static_cast<unsigned long long>(title_dst), layout.size,
+                             static_cast<unsigned long long>(capacity));
+        } else {
+            // Any other build: the title sized its destination by a prebuild answer, or by the console's own sizes
+            // (streamed BOX16 BLASes placed 0x100 into an asset, whose overflow corrupted the CPU view of the same
+            // pages). One no answer of its kind could cover is left out like an oversized rehydrate.
+            auto& s = leonida::metal_xdxr::stats();
+            const std::uint64_t larger = leonida::metal_xdxr::prebuilds().check(layout.size, b.is_tlas, layout.box16);
+            if (!larger) {
+                s.sized_by_prebuild.fetch_add(1, std::memory_order_relaxed);
+            } else if (larger != UINT64_MAX) {
+                s.not_sized_by_prebuild.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                const std::uint64_t n = s.unsized_refused.fetch_add(1, std::memory_order_relaxed) + 1;
+                s.unsized_refused_bytes.fetch_add(layout.size, std::memory_order_relaxed);
+                leonida::metal_xdxr::unbuilt().add(title_dst, 256);
+                if (n <= 8 || !(n & (n - 1)))
+                    std::fprintf(stderr,
+                                 "[rt] d3d12-metal: raytracing: a %s build at 0x%llx of %u elements (flags 0x%x%s) "
+                                 "needs %u bytes, more than any prebuild answer of its kind gave; not built (%llu so "
+                                 "far)\n",
+                                 b.is_tlas ? "TLAS" : "BLAS", static_cast<unsigned long long>(title_dst),
+                                 layout.elements, unsigned(b.build_flags), b.update ? ", update" : "", layout.size,
+                                 static_cast<unsigned long long>(n));
+                return false;
+            }
+        }
         std::uint64_t out = 0;
         // The destination holds the records the traversal shaders find by a 256-byte-unit address (an INSTANCE
         // record's BLAS, a BVH descriptor's base), so its copy must keep that alignment.
         if (!bvh_va(b.dst_va, layout.size, true, out) || (out & 255))
             return bvh_refuse(bvh_dst, b.dst_va, layout.size), false;
+        xdxr_note_block(b.is_tlas ? "TLAS destination" : "BLAS destination", b.dst_va, layout.size, out);
         b.dst_va = out;
         if (!bvh_va(b.scratch_va, layout.scratch, true, out) || (out & 255))
             return bvh_refuse(bvh_scratch, b.scratch_va, layout.scratch), false;
+        xdxr_note_block("build scratch", b.scratch_va, layout.scratch, out);
         b.scratch_va = out;
         if (b.update && b.src_va) {
             if (b.src_va == title_dst) {
@@ -4155,6 +4307,7 @@ struct DeviceState {
             }
         }
         bvh_note_size(title_dst, layout.size);
+        leonida::metal_xdxr::unbuilt().built(title_dst);
         bvh_resolved_builds.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -4171,6 +4324,7 @@ struct DeviceState {
         c.src_room = room;
         if (!bvh_va(c.dst_va, want, true, out, &room) || (out & 255))
             return bvh_refuse(bvh_copy_dst, c.dst_va, want), false;
+        xdxr_note_block("copy destination", c.dst_va, room, out);
         c.dst_va = out;
         c.dst_room = room;
         if (known) bvh_note_size(title_dst, known);
@@ -4183,6 +4337,7 @@ struct DeviceState {
         const std::uint64_t bytes = 8ull * info.sources.size();
         if (!bvh_va(info.dest_va, bytes, true, out, &room) || (out & 7))
             return bvh_refuse(bvh_postbuild_dst, info.dest_va, bytes), false;
+        xdxr_note_block("postbuild destination", info.dest_va, room, out);
         info.dest_va = out;
         info.dest_room = room;
         for (auto& source : info.sources) {
@@ -8497,6 +8652,18 @@ public:
         c.msaa = binding_.samples > 1;
         c.width = binding_.width, c.height = binding_.height, c.layers = binding_.array_layers;
         c.mips = binding_.mip_levels, c.format = binding_.format;
+        if (leonida::metal_rt_alias::in_place_mode()) {
+            const leonida::gpu::TextureDesc& d = texture_ ? texture_->desc() : deferred_desc_;
+            c.tex2d = d.dimension == leonida::gpu::TextureDimension::tex2d;
+            void* host = nullptr;
+            std::uint64_t run = 0;
+            if (rt::xmem::title_pool_view(cpu, &host, &run) && host)
+                c.host = reinterpret_cast<std::uintptr_t>(host), c.pool_run = run;
+            leonida::gpu::FormatInfo f{};
+            if (!rgb96_ && !a8_as_alpha_ && device_.gpu->describe_format(d.format, f) && f.block_dim == 1 &&
+                f.block_bytes && !f.depth && !f.stencil && !f.emulated)
+                c.pitch = align_up(std::uint64_t(d.width) * f.block_bytes, device_.rt_in_place_align());
+        }
         device_.rt_alias.add(this, std::move(c));
     }
 
@@ -8959,6 +9126,25 @@ private:
                 return device_.gpu->create_heap(hd);
             },
             offset);
+        if (extent && extent->buffer) {
+            const std::uint64_t pitch = device_.rt_alias.pitch_of(this);
+            std::string error;
+            if (auto t = pitch ? device_.gpu->create_buffer_texture(extent->buffer.get(), offset, std::uint32_t(pitch),
+                                                                    deferred_desc_, &error)
+                               : nullptr) {
+                texture_ = std::shared_ptr<gpu::Texture>(std::move(t));
+                alias_extent_ = std::move(extent);
+                return true;
+            }
+            device_.rt_alias.unplace(this);
+            extent.reset();
+            if (first_diagnostic("in-place render target refused", int(desc_.Format)))
+                std::fprintf(stderr, "[rt] d3d12-metal: rt-alias: Metal refused an in-place render target DXGI %d %llux%u "
+                                     "at +0x%llx pitch %llu (%s); a private texture instead\n",
+                             int(desc_.Format), static_cast<unsigned long long>(desc_.Width), desc_.Height,
+                             static_cast<unsigned long long>(offset), static_cast<unsigned long long>(pitch),
+                             error.c_str());
+        }
         if (extent) {
             if (auto t = device_.gpu->create_placed_texture(extent->heap.get(), offset, deferred_desc_)) {
                 texture_ = std::shared_ptr<gpu::Texture>(std::move(t));
@@ -12125,6 +12311,33 @@ public:
                      caps.name.c_str(), caps.process_arch.c_str(), caps.argument_buffers_tier, int(caps.residency_sets),
                      caps.max_threadgroup_memory, static_cast<unsigned long long>(caps.max_buffer_length >> 20),
                      static_cast<unsigned long long>(caps.recommended_working_set >> 20));
+        if (const int in_place = leonida::metal_rt_alias::in_place_mode()) {
+            leonida::metal_rt_alias::Pool::InPlaceHooks h;
+            h.page = caps.host_page_size ? caps.host_page_size : 4096;
+            h.align = state_.rt_in_place_align();
+            DeviceState* st = &state_;
+            h.wired = [st](std::uint64_t lo, std::uint64_t hi, std::uint64_t page, std::vector<std::uint8_t>& pages,
+                           bool& unknown) { return st->rt_in_place_wired(lo, hi, page, pages, unknown); };
+            h.buffer = [st](std::uint64_t lo, std::uint64_t bytes) {
+                leonida::gpu::HostBufferDesc d;
+                d.cpu = reinterpret_cast<void*>(static_cast<std::uintptr_t>(lo));
+                d.size = bytes;
+                d.label = "render targets in place (title pool)";
+                std::string error;
+                auto b = st->gpu->create_host_buffer(d, &error);
+                if (!b && first_diagnostic("in-place render-target buffer refused", 0))
+                    std::fprintf(stderr, "[rt] d3d12-metal: rt-alias in place: pool range 0x%llx +%llu KiB not wrapped (%s)\n",
+                                 static_cast<unsigned long long>(lo), static_cast<unsigned long long>(bytes >> 10),
+                                 error.c_str());
+                return b;
+            };
+            state_.rt_alias.set_in_place(std::move(h));
+            std::fprintf(stderr, "[rt] d3d12-metal: render targets in place over the title pool: %s (page %llu, pitch "
+                                 "alignment %llu)\n",
+                         in_place == 2 ? "on" : "census",
+                         static_cast<unsigned long long>(caps.host_page_size ? caps.host_page_size : 4096),
+                         static_cast<unsigned long long>(state_.rt_in_place_align()));
+        }
         state_.max_sampler_lod_bias = 15.99f;
         state_.context->set_before_execute([this] {
             namespace phases = leonida::submit_phases;
@@ -13285,6 +13498,33 @@ public:
                      m(a.refused_bytes), u(a.moved), u(a.tombstones), n(c.uses[0]), n(c.uses[1]), n(c.uses[2]),
                      n(c.uses[3]), n(c.uses[4]), n(c.reads_after_handover), n(c.reads_before_write), n(c.loads_after_handover),
                      n(c.loads_before_write), n(c.fresh_handovers), n(c.poisoned), n(c.zeroed));
+        if (const int in_place = A::in_place_mode()) {
+            std::string cands, groups;
+            for (int w = 0; w < A::why_count; ++w) {
+                char text[96];
+                if (a.cand_why[w]) {
+                    std::snprintf(text, sizeof text, "%s%s %llu %.0f MiB", cands.empty() ? "" : ", ", A::why_name(w),
+                                  u(a.cand_why[w]), m(a.cand_why_bytes[w]));
+                    cands += text;
+                }
+                if (a.ext_why[w]) {
+                    std::snprintf(text, sizeof text, "%s%s %llu %.0f MiB", groups.empty() ? "" : ", ", A::why_name(w),
+                                  u(a.ext_why[w]), m(a.ext_why_bytes[w]));
+                    groups += text;
+                }
+            }
+            std::fprintf(stderr,
+                         "[rt] gpu-memory aliases in place t=%.0fs (%s): candidates by linear form: %s | live groups by "
+                         "decision (extent MiB): %s | qualifying groups %llu: extents E %.1f MiB, pool ranges T %.1f MiB, "
+                         "already wired A %.1f MiB, wired saving E-(T-A) %.1f MiB | in place %llu groups: extents avoided "
+                         "%.1f MiB, title pages newly wired %.1f MiB, already wired %.1f MiB, buffers %.1f MiB; late members "
+                         "%llu, zero/poison left out %llu; decisions %llu (A not looked at %llu, %.1f ms)\n",
+                         seconds, in_place == 2 ? "on" : "census", cands.c_str(), groups.c_str(), u(a.ok), m(a.ok_extent),
+                         m(a.ok_title), m(a.ok_wired), m(a.ok_extent) - (m(a.ok_title) - m(a.ok_wired)), u(a.applied),
+                         m(a.applied_extent), m(a.applied_title - a.applied_wired), m(a.applied_wired), m(a.applied_title),
+                         u(a.in_place_late), n(c.in_place_untouched), u(a.decisions), u(a.wired_unknown),
+                         double(a.hook_ns) / 1e6);
+        }
     }
 
     // The registry by what Metal can do with each texture in place, as the Vulkan path's line: a buffer-backed
@@ -16930,6 +17170,10 @@ public:
         out->ResultDataMaxSizeInBytes = layout.size;
         out->ScratchDataSizeInBytes = layout.scratch;
         out->UpdateScratchDataSizeInBytes = layout.scratch;
+        if (leonida::metal_xdxr::enabled()) {
+            leonida::metal_xdxr::prebuilds().answered(layout.size, is_tlas, box16);
+            leonida::metal_xdxr::stats().prebuild_answers.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid,

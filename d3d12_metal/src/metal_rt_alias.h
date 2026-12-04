@@ -32,8 +32,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -51,6 +53,40 @@ inline int mode() {
     return m;
 }
 inline bool enabled() { return mode() == 2; }
+// GTA6RT_METAL_RT_IN_PLACE (off; needs the extents): an alias group whose members are all colour 2D one-mip one-sample
+// targets on one pool run each, with 16-byte aligned address and pitch, becomes linear textures over the title's own
+// pool pages (one bytesNoCopy buffer over the page range they span) instead of a placement heap, when that wires
+// strictly less than the heap: range bytes minus the bytes chunks, windows or other in-place groups already wire.
+// =census decides and counts only; =1 applies.
+inline int in_place_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("GTA6RT_METAL_RT_IN_PLACE");
+        if (!v) return 0;
+        if (!std::strcmp(v, "1")) return 2;
+        return std::strcmp(v, "census") ? 0 : 1;
+    }();
+    return enabled() ? m : 0;
+}
+
+enum Why : int {
+    why_ok,
+    why_depth,
+    why_msaa,
+    why_shape,
+    why_format,
+    why_runs,
+    why_pool,
+    why_pitch,
+    why_range,
+    why_wired,
+    why_buffer,
+    why_count
+};
+inline const char* why_name(int w) {
+    static const char* names[why_count] = {"ok",      "depth",   "MSAA",  "mips/layers/3D", "format", "multi-run",
+                                           "no pool run", "pitch", "range", "T-A>=E",        "buffer refused"};
+    return w >= 0 && w < why_count ? names[w] : "?";
+}
 inline bool watching() { return mode() != 0; }
 // GTA6RT_METAL_RT_TABLE=1 (off): targets stamp their first and last use, for the census's per-target table.
 inline bool table_on() {
@@ -166,7 +202,7 @@ struct Watch {
 struct Counters {
     std::atomic<std::uint64_t> uses[5]{};
     std::atomic<std::uint64_t> reads_after_handover{0}, reads_before_write{0}, loads_after_handover{0},
-        loads_before_write{0}, poisoned{0}, zeroed{0}, fresh_handovers{0};
+        loads_before_write{0}, poisoned{0}, zeroed{0}, fresh_handovers{0}, in_place_untouched{0};
 };
 inline Counters& counters() {
     static Counters c;
@@ -186,8 +222,14 @@ struct Extent {
     std::vector<Member> members;
     std::mutex mutex;
     std::vector<Watch*> watches;
+    // In place: a buffer over the pool host range [host_lo, host_lo + bytes); member offsets are their own pool offsets.
+    std::unique_ptr<gpu::Buffer> buffer;
+    std::uint64_t host_lo = 0, imported = 0;
+    int why = -1;  // the in-place decision (-1: none taken)
+    std::uint64_t decided_extent = 0, decided_title = 0, decided_wired = 0;
     ~Extent() {
         if (heap) metal_ledger::remove(metal_ledger::render_target, bytes);
+        if (buffer) metal_ledger::remove_imported(imported);
     }
 };
 
@@ -236,6 +278,10 @@ inline int note_use(const void* opaque, int use) {
                              handover ? "after " : "before any write", handover ? w->clobbered_by->shape : "");
         }
         action = poison() ? act_poison : !w->ever ? act_zero : act_none;
+        if (action != act_none && x->buffer) {
+            c.in_place_untouched.fetch_add(1, std::memory_order_relaxed);
+            action = act_none;
+        }
         if (action == act_poison) c.poisoned.fetch_add(1, std::memory_order_relaxed);
         if (action == act_zero) c.zeroed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -255,6 +301,11 @@ struct Stats {
                   refused = 0, refused_bytes = 0, moved = 0, tombstones = 0, depth = 0, depth_bytes = 0, msaa = 0,
                   msaa_bytes = 0, twins = 0, twin_bytes = 0, unread_depth_msaa = 0, unread_depth_msaa_bytes = 0,
                   groups = 0, estimate_bytes = 0, used = 0, used_bytes = 0;
+    // In place: candidates by linear_why; live extents by their decision; of the ok ones E (heap bytes), T (pool
+    // range bytes), A (already wired); of the applied ones the same; cumulative late members, hook time.
+    std::uint64_t cand_why[why_count]{}, cand_why_bytes[why_count]{}, ext_why[why_count]{}, ext_why_bytes[why_count]{};
+    std::uint64_t ok = 0, ok_extent = 0, ok_title = 0, ok_wired = 0, applied = 0, applied_extent = 0, applied_title = 0,
+                  applied_wired = 0, in_place_late = 0, decisions = 0, wired_unknown = 0, hook_ns = 0;
 };
 
 class Pool {
@@ -269,7 +320,79 @@ public:
         std::uint64_t offset = 0;
         bool reserved = false, placed = false;
         std::int64_t created_ns = 0;
+        // In place: pool host address of `cpu`, contiguous pool bytes from it, linear row pitch (0: no linear form).
+        std::uint64_t host = 0, pool_run = 0, pitch = 0;
+        bool tex2d = false;
     };
+
+    struct InPlaceHooks {
+        std::uint64_t page = 4096, align = 16;
+        // Marks the pages of the pool host range [lo, hi) something else already wires; false when the range is not
+        // inside the pool. `unknown` set: the caller could not look (counted, the pages taken as not wired).
+        std::function<bool(std::uint64_t lo, std::uint64_t hi, std::uint64_t page, std::vector<std::uint8_t>& pages,
+                           bool& unknown)>
+            wired;
+        std::function<std::unique_ptr<gpu::Buffer>(std::uint64_t lo, std::uint64_t bytes)> buffer;
+    };
+    void set_in_place(InPlaceHooks hooks) {
+        std::lock_guard lock(mutex_);
+        hooks_ = std::move(hooks);
+    }
+
+    static std::uint64_t linear_bytes(const Candidate& c) { return c.pitch * c.height; }
+    static int linear_why(const Candidate& c, std::uint64_t pitch_align) {
+        if (c.depth) return why_depth;
+        if (c.msaa) return why_msaa;
+        if (!c.tex2d || c.mips != 1 || c.layers != 1) return why_shape;
+        if (!c.pitch) return why_format;
+        if (c.runs.size() != 1) return why_runs;
+        const std::uint64_t need = linear_bytes(c);
+        if (!c.host || c.pool_run < need) return why_pool;
+        if (need > c.span || (pitch_align > 1 && (c.host % pitch_align || c.pitch % pitch_align))) return why_pitch;
+        return why_ok;
+    }
+
+    struct Decision {
+        int why = why_ok;
+        std::uint64_t lo = 0, hi = 0, extent = 0, title = 0, wired = 0;
+        bool unknown = false;
+    };
+    // A group goes in place iff every member qualifies and the page range over their linear bytes, less what is already
+    // wired, is strictly smaller than the extent it would get.
+    template <class Wired>
+    static Decision decide(const std::vector<const Candidate*>& members, std::uint64_t extent, std::uint64_t page,
+                           std::uint64_t pitch_align, Wired&& wired) {
+        Decision d;
+        d.extent = extent;
+        if (members.empty() || !page) {
+            d.why = why_range;
+            return d;
+        }
+        std::uint64_t lo = ~0ull, hi = 0;
+        for (const Candidate* c : members) {
+            if (const int w = linear_why(*c, pitch_align); w != why_ok) {
+                d.why = w;
+                return d;
+            }
+            lo = std::min(lo, c->host);
+            hi = std::max(hi, c->host + linear_bytes(*c));
+        }
+        d.lo = lo / page * page;
+        d.hi = align(hi, page);
+        d.title = d.hi - d.lo;
+        if (d.title > (1ull << 30)) {
+            d.why = why_range;
+            return d;
+        }
+        std::vector<std::uint8_t> pages(std::size_t(d.title / page), 0);
+        if (!wired(d.lo, d.hi, page, pages, d.unknown)) {
+            d.why = why_range;
+            return d;
+        }
+        for (const std::uint8_t p : pages) d.wired += p ? page : 0;
+        if (d.title - d.wired >= extent) d.why = why_wired;
+        return d;
+    }
 
     void add(const void* owner, Candidate c) {
         // GTA6RT_METAL_RT_ALIAS_MIN_KB=<n> (256 when unset; 0: every target aliases): a target under n KiB stays private. fit() puts aliases at the lowest
@@ -322,6 +445,7 @@ public:
         if (runs != c.runs) {
             ++moved_;
             c.runs = std::move(runs);
+            c.host = 0;
             if (auto x = c.extent.lock(); x && c.reserved)
                 std::erase_if(x->members, [&](const Member& m) { return m.owner == owner; });
             c.extent.reset();
@@ -343,8 +467,15 @@ public:
             }
         }
         c.placed = true;
-        if (c.watch) link(*x, *c.watch, offset, offset + c.size);
+        if (c.watch) link(*x, *c.watch, offset, offset + (x->buffer ? linear_bytes(c) : c.size));
         return x;
+    }
+
+    // The row pitch of `owner`'s linear texture in an in-place extent.
+    std::uint64_t pitch_of(const void* owner) {
+        std::lock_guard lock(mutex_);
+        const auto it = candidates_.find(owner);
+        return it == candidates_.end() ? 0 : it->second.pitch;
     }
 
     // The placed texture could not be made: forget the placement (the reservation stays as a tombstone).
@@ -387,6 +518,10 @@ public:
             if (c.watch && (c.watch->reads.load(std::memory_order_relaxed) || c.watch->writes.load(std::memory_order_relaxed)))
                 ++s.used, s.used_bytes += c.size;
             if (c.mapped && !c.runs.empty()) live.push_back(&c);
+            if (in_place_mode()) {
+                const int w = linear_why(c, hooks_.align);
+                ++s.cand_why[w], s.cand_why_bytes[w] += c.size;
+            }
         }
         for (std::size_t i = 0; i < live.size(); ++i)
             for (std::size_t j = 0; j < i; ++j)
@@ -399,11 +534,23 @@ public:
         estimate(live, s);
         for (const auto& weak : extents_)
             if (auto x = weak.lock()) {
+                for (const Member& m : x->members) s.tombstones += !m.live;
+                if (x->why >= 0 && x->why < why_count) {
+                    ++s.ext_why[x->why], s.ext_why_bytes[x->why] += x->decided_extent;
+                    if (x->why == why_ok)
+                        ++s.ok, s.ok_extent += x->decided_extent, s.ok_title += x->decided_title,
+                            s.ok_wired += x->decided_wired;
+                }
+                if (x->buffer) {
+                    ++s.applied, s.applied_extent += x->decided_extent, s.applied_title += x->bytes,
+                        s.applied_wired += x->decided_wired;
+                    continue;
+                }
                 ++s.extents;
                 s.extent_bytes += x->bytes;
                 s.extent_title_bytes += x->title_bytes;
-                for (const Member& m : x->members) s.tombstones += !m.live;
             }
+        s.in_place_late = in_place_late_, s.decisions = decisions_, s.wired_unknown = wired_unknown_, s.hook_ns = hook_ns_;
         s.split = split_, s.late = late_, s.no_room = no_room_, s.no_room_bytes = no_room_bytes_;
         s.refused = refused_, s.refused_bytes = refused_bytes_, s.moved = moved_;
         return s;
@@ -444,9 +591,19 @@ private:
         if (related.empty()) return {};
         std::sort(related.begin(), related.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (auto& [shared, x] : related) {
-            const std::uint64_t at = fit(x->members, c, x->bytes);
-            if (at == ~0ull) continue;
-            x->members.push_back({owner, c.runs, at, at + c.size, true});
+            std::uint64_t at = 0;
+            if (x->buffer) {
+                if (linear_why(c, hooks_.align) != why_ok || c.host < x->host_lo ||
+                    c.host + linear_bytes(c) > x->host_lo + x->bytes)
+                    continue;
+                at = c.host - x->host_lo;
+                x->members.push_back({owner, c.runs, at, at + linear_bytes(c), true});
+                ++in_place_late_;
+            } else {
+                at = fit(x->members, c, x->bytes);
+                if (at == ~0ull) continue;
+                x->members.push_back({owner, c.runs, at, at + c.size, true});
+            }
             c.extent = x;
             c.offset = offset = at;
             c.reserved = true;
@@ -486,12 +643,12 @@ private:
         }
         x->bytes = align(x->bytes, std::max<std::uint64_t>(alignment, 65536));
         x->title_bytes = distinct(all);
-        x->heap = allocate(x->bytes);
-        if (!x->heap) {
+        if (!(in_place_mode() && in_place(*x, group))) x->heap = allocate(x->bytes);
+        if (!x->heap && !x->buffer) {
             for (const auto& [owner, c] : group) c->offset = 0;
             return {};
         }
-        metal_ledger::add(metal_ledger::render_target, x->bytes);
+        if (x->heap) metal_ledger::add(metal_ledger::render_target, x->bytes);
         for (const auto& [owner, c] : group) {
             c->extent = x;
             c->reserved = true;
@@ -504,6 +661,80 @@ private:
                          group.size(), double(own) / 1048576.0, double(x->title_bytes) / 1048576.0,
                          double(x->bytes) / 1048576.0);
         return x;
+    }
+
+    // The in-place decision for a group just laid out in `x` (E = x.bytes). Applied (=1): `x` gets the buffer over the
+    // pool range instead of a heap and the members their own pool offsets; true then.
+    bool in_place(Extent& x, const std::vector<std::pair<const void*, Candidate*>>& group) {
+        std::vector<const Candidate*> members;
+        for (const auto& [owner, c] : group) members.push_back(c);
+        const std::int64_t t0 = now_ns();
+        const Decision d = decide(members, x.bytes, hooks_.page, hooks_.align,
+                                  [&](std::uint64_t lo, std::uint64_t hi, std::uint64_t page, std::vector<std::uint8_t>& pages,
+                                      bool& unknown) { return wired_pages(lo, hi, page, pages, unknown); });
+        hook_ns_ += std::uint64_t(now_ns() - t0);
+        ++decisions_;
+        wired_unknown_ += d.unknown;
+        x.why = d.why;
+        x.decided_extent = d.extent, x.decided_title = d.title, x.decided_wired = d.wired;
+        bool applied = false;
+        if (d.why == why_ok && in_place_mode() == 2 && hooks_.buffer) {
+            x.buffer = hooks_.buffer(d.lo, d.title);
+            if (!x.buffer) {
+                x.why = why_buffer;
+            } else {
+                x.host_lo = d.lo;
+                x.bytes = d.title;
+                x.imported = d.title - d.wired;
+                metal_ledger::add_imported(x.imported);
+                x.members.clear();
+                for (const auto& [owner, c] : group) {
+                    c->offset = c->host - d.lo;
+                    x.members.push_back({owner, c->runs, c->offset, c->offset + linear_bytes(*c), true});
+                }
+                applied = true;
+            }
+        }
+        if (d.why != why_ok && d.why != why_wired && d.extent >= (16u << 20) && large_logged_ < 8) {
+            ++large_logged_;
+            std::uint64_t n[why_count]{}, b[why_count]{};
+            for (const Candidate* c : members) {
+                const int w = linear_why(*c, hooks_.align);
+                ++n[w], b[w] += c->size;
+            }
+            std::string text;
+            for (int w = 0; w < why_count; ++w)
+                if (n[w]) {
+                    char one[64];
+                    std::snprintf(one, sizeof one, "%s%s %llu (%.1f MiB)", text.empty() ? "" : ", ", why_name(w),
+                                  static_cast<unsigned long long>(n[w]), double(b[w]) / 1048576.0);
+                    text += one;
+                }
+            std::fprintf(stderr, "[rt] rt-alias in place: group of %zu (extent %.2f MiB) stays an extent (%s); members: %s\n",
+                         members.size(), double(d.extent) / 1048576.0, why_name(d.why), text.c_str());
+        }
+        if (in_place_logged_ < 32 && (d.why == why_ok || d.why == why_wired)) {
+            ++in_place_logged_;
+            std::fprintf(stderr,
+                         "[rt] rt-alias in place: group of %zu (extent %.2f MiB) over pool +%.2f MiB (%s%.2f MiB already "
+                         "wired): %s\n",
+                         group.size(), double(d.extent) / 1048576.0, double(d.title) / 1048576.0,
+                         d.unknown ? "not looked, " : "", double(d.wired) / 1048576.0,
+                         applied ? "in place" : d.why == why_ok ? (in_place_mode() == 2 ? "buffer refused, extent" : "would go in place (census)")
+                                                                : "extent (T-A>=E)");
+        }
+        return applied;
+    }
+
+    bool wired_pages(std::uint64_t lo, std::uint64_t hi, std::uint64_t page, std::vector<std::uint8_t>& pages, bool& unknown) {
+        if (!hooks_.wired || !hooks_.wired(lo, hi, page, pages, unknown)) return false;
+        for (const auto& weak : extents_) {
+            const auto x = weak.lock();
+            if (!x || !x->buffer) continue;
+            const std::uint64_t a = std::max(lo, x->host_lo), b = std::min(hi, x->host_lo + x->bytes);
+            for (std::uint64_t at = a; at < b; at += page) pages[std::size_t((at - lo) / page)] = 1;
+        }
+        return true;
     }
 
     // What the census would hold if every live candidate were laid out now, group by group.
@@ -602,6 +833,9 @@ private:
     std::vector<std::weak_ptr<Extent>> extents_;
     std::uint64_t split_ = 0, late_ = 0, no_room_ = 0, no_room_bytes_ = 0, refused_ = 0, refused_bytes_ = 0,
                   moved_ = 0, logged_ = 0;
+    InPlaceHooks hooks_;
+    std::uint64_t in_place_late_ = 0, decisions_ = 0, wired_unknown_ = 0, hook_ns_ = 0, in_place_logged_ = 0,
+                  large_logged_ = 0;
 };
 
 }  // namespace leonida::metal_rt_alias

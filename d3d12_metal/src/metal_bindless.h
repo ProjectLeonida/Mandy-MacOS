@@ -584,6 +584,10 @@ public:
     void remove_sampler(std::uint32_t index);
     bool insert_key(const DescriptorKey& key, std::uint32_t index);
     bool erase_key(const DescriptorKey& key);
+    // GTA6RT_METAL_DRAW_INDEX: the index each key has in the table now (0: not there), one lock for all; the static
+    // form asks the device's table (none yet: all 0).
+    void lookup_keys(const DescriptorKey* keys, std::size_t n, std::uint32_t* out) const;
+    static void lookup_current(const DescriptorKey* keys, std::size_t n, std::uint32_t* out);
     const DescriptorTable& table() const { return table_; }
     // GTA6RT_METAL_TABLE_KIND=slots: the table binding 2 holds is a bindless::SlotTable (table() then stays empty).
     bool slot_kind() const { return slots_ != nullptr; }

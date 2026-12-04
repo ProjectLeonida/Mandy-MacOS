@@ -853,6 +853,10 @@ public:
                                  std::uint64_t offset) = 0;  // 8 bytes per query (pipeline statistics: 88, zeros)
     // Console write64 with the timestamp flag: the GPU time (1 GHz ticks) once every earlier command finished.
     virtual void write_timestamp(Buffer* buffer, std::uint64_t offset) = 0;
+    // The words after the root's push block for one stage (0 vertex, 1 fragment, 2 kernel, 3 object, 4 mesh) of the
+    // draws and dispatches that follow, for a library whose push struct is longer than the root's (translator-fork
+    // --draw-index); empty: none (such a library then reads 0xFFFFFFFF there). Other libraries never see them.
+    virtual void set_draw_index(std::uint32_t stage, std::span<const std::uint32_t> words) { (void)stage, (void)words; }
 };
 
 // ---- queues, fences, present ----

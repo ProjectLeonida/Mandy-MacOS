@@ -7,6 +7,8 @@
 #include "metal_capture.h"
 #include "metal_rt_alias.h"
 #include "metal_xdxr_replay.h"
+#include "metal_bindless.h"
+#include "metal_draw_index.h"
 #include "pcache.h"
 #include "present_dump.h"
 #include "gfx10_descriptors.h"
@@ -153,6 +155,7 @@ public:
             if (gpu::DescriptorHeap* t = context_.table(b)) out_.set_descriptor_table(b, t);
         auto& st = context_.stats();
         const bool alias_watch = metal_rt_alias::watching();
+        if (mesh_nowait()) mesh_prestart();
         for (const Command& command : list_.commands()) {
             st.commands.fetch_add(1, std::memory_order_relaxed);
             if (alias_watch) note_alias_uses(command);
@@ -1164,7 +1167,21 @@ private:
         }
         out_.set_user_data(0, user_data);
         out_.set_code_base(p.code_base);
+        draw_index_words(p.name, true, false, false, user_data, p.code_base);
     }
+    // GTA6RT_METAL_DRAW_INDEX=1 (metal_draw_index.h): the bound pipeline's draw-index words from its user data.
+    void draw_index_words(const char* name, bool compute, bool mesh, bool split,
+                          const std::array<std::uint32_t, 32>& user, std::uint64_t code_base) {
+        if (!draw_index::Table::get().on()) return;
+        CaptureTitles titles;
+        draw_index_.encode(
+            out_, name, compute, mesh, split, user.data(), code_base,
+            [&](std::uint64_t va, std::uint32_t* to, std::uint32_t n) {
+                return capture_read(va, reinterpret_cast<std::uint8_t*>(to), 4ull * n, titles);
+            },
+            [](const DescriptorKey* keys, std::size_t n, std::uint32_t* out) { MetalBindless::lookup_current(keys, n, out); });
+    }
+    draw_index::Encoder draw_index_;
     // The producer guard (MetalContext::guard_mode): a compute pass not recorded marks the buffer ranges its
     // descriptor tables (any user-data word as a 32-bit table address, its first 1 KiB decoded as V#s) and
     // root pointers (a word pair resolving to a known buffer: from there to the buffer's end) name; when none, the
@@ -1806,7 +1823,7 @@ private:
         return true;
     }
 
-    Fate graphics(const Draw& draw, MetalGraphicsPipeline& p, const char*& why) {
+    Fate graphics(const Draw& draw, MetalGraphicsPipeline& p, const char*& why, bool may_wait = true) {
         if (!context_.graphics_pipeline(draw.pipeline, p)) {
             unsupported("draw with an unknown graphics pipeline");
             return Fate::pso_unknown;
@@ -1827,19 +1844,87 @@ private:
             return Fate::pso_refused;
         }
         gpu::Pipeline* pl = p.mesh ? static_cast<gpu::Pipeline*>(p.mesh) : static_cast<gpu::Pipeline*>(p.render);
-        const Fate f = draw_fate(pl, p.name, why);
+        const Fate f = draw_fate(pl, p.name, why, may_wait);
         if (f == Fate::metal_refused && why) gta6rt::pcache::note_refused(p.name, why);
         return f;
     }
+    // GTA6RT_METAL_MESH_NOWAIT=1 (off by default): direct mesh draws (DispatchMesh, as GTA6RT_XS_SLOT_129 forwards
+    // them) never hold the submission thread for a compile. Before a list replays, every pipeline its direct mesh
+    // draws name that has no Metal pipeline yet gets its compile started (in parallel on the backend's compile
+    // threads instead of one at a time behind each draw's wait); such a draw whose pipeline is still compiling is
+    // skipped (fate "pipeline compiling") instead of waited for.
+    static bool mesh_nowait() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_MESH_NOWAIT");
+            return v && *v == '1';
+        }();
+        return on;
+    }
+    void mesh_prestart() {
+        static std::atomic<std::uint64_t> started{0}, lists{0};
+        std::uintptr_t seen[32];
+        std::size_t n = 0;
+        std::uint64_t now = 0;
+        for (const Command& command : list_.commands()) {
+            const auto* d = std::get_if<Draw>(&command);
+            if (!d || !d->mesh || !d->pipeline) continue;
+            if (std::find(seen, seen + n, d->pipeline) != seen + n) continue;
+            if (n < std::size(seen)) seen[n++] = d->pipeline;
+            MetalGraphicsPipeline p;
+            if (!context_.graphics_pipeline(d->pipeline, p) || p.refused || p.render || p.mesh || !p.ensure) continue;
+            if (gta6rt::pcache::refused_reason(p.name)) continue;
+            if (p.ensure(p.owner)) ++now;
+        }
+        if (!now) return;
+        const std::uint64_t total = started.fetch_add(now) + now;
+        const std::uint64_t k = lists.fetch_add(1) + 1;
+        if (k <= 8 || !(k & (k - 1)))
+            std::fprintf(stderr, "[rt] d3d12-metal: mesh nowait: %llu direct mesh pipelines started before their list "
+                                 "replays (%llu in %llu lists so far)\n",
+                         static_cast<unsigned long long>(now), static_cast<unsigned long long>(total),
+                         static_cast<unsigned long long>(k));
+    }
+    // GTA6RT_METAL_MESH_LOG=N (off by default): the first N direct mesh draws, one line each.
+    static bool mesh_log_take() {
+        static const std::int64_t limit = [] {
+            const char* v = std::getenv("GTA6RT_METAL_MESH_LOG");
+            return v && *v ? std::int64_t(std::strtoll(v, nullptr, 10)) : std::int64_t(0);
+        }();
+        static std::atomic<std::int64_t> n{0};
+        return limit > 0 && n.load(std::memory_order_relaxed) < limit && n.fetch_add(1) < limit;
+    }
+    const char* mesh_state(std::uintptr_t id) const {
+        MetalGraphicsPipeline q;
+        if (!context_.graphics_pipeline(id, q)) return "unknown";
+        if (q.refused) return "refused";
+        const gpu::Pipeline* pl = q.mesh ? static_cast<const gpu::Pipeline*>(q.mesh) : q.render;
+        if (!pl) return "not built";
+        switch (pl->state()) {
+        case gpu::PipelineState::ready: return "ready";
+        case gpu::PipelineState::compiling: return "compiling";
+        case gpu::PipelineState::queued: return "queued";
+        case gpu::PipelineState::failed: return "failed";
+        default: return "deferred";
+        }
+    }
+    void mesh_log(const Draw& draw, const MetalGraphicsPipeline& p, const char* before, Fate f, const char* why,
+                  double ms) const {
+        std::fprintf(stderr, "[rt] d3d12-metal: mesh draw %s groups %u x%u x%u: pipeline %s before, %s after %.1f ms "
+                             "(%s%s%s); viewport %.0fx%.0f, %u targets, depth %s\n",
+                     p.name && *p.name ? p.name : "?", draw.count, draw.instances, draw.first, before,
+                     mesh_state(draw.pipeline), ms, MetalContext::fate_name(f), why ? ": " : "",
+                     why ? std::string(why).substr(0, 160).c_str() : "", draw.viewport.width, draw.viewport.height,
+                     draw.views ? draw.views->render_target_count : 0u, draw.depth.resource ? "yes" : "no");
+    }
     // GTA6RT_METAL_DRAW_WAIT (default on, 0: off): a draw whose pipeline is still compiling waits for it instead of
     // being skipped (as GTA6RT_METAL_COMPUTE_WAIT for compute passes).
-    static Fate draw_fate(gpu::Pipeline* pl, const char* name, const char*& why) {
+    static Fate draw_fate(gpu::Pipeline* pl, const char* name, const char*& why, bool may_wait = true) {
         static const bool on = [] {
             const char* v = std::getenv("GTA6RT_METAL_DRAW_WAIT");
             return !v || std::strcmp(v, "0") != 0;
         }();
         Fate f = pipeline_fate(pl, why);
-        if (f == Fate::compiling && on) {
+        if (f == Fate::compiling && on && may_wait) {
             if (const char* known = name ? gta6rt::pcache::refused_reason(name) : nullptr) {
                 why = known;
                 return Fate::metal_refused;
@@ -2013,6 +2098,7 @@ private:
         }
         out_.set_user_data(0, draw.user_data);
         out_.set_code_base(p.code_base);
+        draw_index_words(p.name, false, p.mesh != nullptr, p.split, draw.user_data, p.code_base);
         const Viewport& v = draw.viewport;
         out_.set_viewport({v.x, v.y, v.width, v.height, v.min_depth, v.max_depth});
         out_.set_scissor({draw.scissor.left, draw.scissor.top, draw.scissor.right, draw.scissor.bottom});
@@ -2042,9 +2128,15 @@ private:
         auto& st = context_.stats();
         MetalGraphicsPipeline p;
         const char* why = nullptr;
-        Fate f = graphics(draw, p, why);
+        const bool logged = draw.mesh && mesh_log_take();
+        const char* before = logged ? mesh_state(draw.pipeline) : nullptr;
+        const auto t0 = logged ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        Fate f = graphics(draw, p, why, !(draw.mesh && mesh_nowait()));
         if (f == Fate::recorded && skipped_by_name(p.name)) f = Fate::not_implemented, why = "GTA6RT_METAL_SKIP_DRAWS";
         if (f == Fate::recorded) f = bind_draw_state(draw, p, why);
+        if (logged)
+            mesh_log(draw, p, before, f, why,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         context_.note_work(work_of(draw, p, false), f, why);
         scene_draw(draw, p.name, work_of(draw, p, false), f == Fate::recorded);
         if (f != Fate::recorded) {

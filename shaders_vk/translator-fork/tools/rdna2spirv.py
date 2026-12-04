@@ -13480,10 +13480,11 @@ class Gen:
 
     def desc_lookup_at(self, a, n, words):
         slot = self.di_slot(a, n) if self.di is not None else None
-        return self.desc_lookup(words) if slot is None else self.desc_direct(words, slot)
+        return self.desc_lookup(words) if slot is None else self.desc_direct(slot[1], slot[0])
 
     def di_slot(self, a, n):
-        """--draw-index: the slot of this image operand when draw_index proved its words draw-constant, else None."""
+        """--draw-index: (slot, word expressions) of this image operand when draw_index proved its words draw-constant,
+        else None."""
         ins = self.cur_ins
         args = ins.get("args") if ins else None
         ai = next((i for i in (2, 3) if args and i < len(args) and args[i] is a), None)
@@ -13492,11 +13493,138 @@ class Gen:
             self.di_kept += 1
             return None
         self.di_sites += 1
-        return self.di_slots.setdefault(words, len(self.di_slots))
+        return self.di_slots.setdefault(words, len(self.di_slots)), words
 
-    def desc_direct(self, words, slot):
+    def di_expr(self, e, memo):
+        """--draw-index fallback: one draw_index expression evaluated from the push constants and memory (never from the
+        %sgpr array, so the descriptor's s_load results stay dead when nothing else reads them)."""
+        if e in memo:
+            return memo[e]
+        k = e[0]
+        if k == "c":
+            r = self.cu(e[1])
+        elif k == "ud":
+            p, r = self.tmp(), self.tmp()
+            self.emit(f"{p} = OpAccessChain %_ptr_PC_uint %user_data %c0 {self.cu(e[1])}")
+            self.emit(f"{r} = OpLoad %uint {p}")
+        elif k == "cb":
+            lo, hi, c, t, r = (self.tmp() for _ in range(5))
+            self.emit(f"{lo} = OpLoad %uint %ud_code_lo_p")
+            self.emit(f"{hi} = OpLoad %uint %ud_code_hi_p")
+            s = self.tmp()
+            self.emit(f"{s} = OpIAdd %uint {lo} {self.cu(e[1])}")
+            self.emit(f"{c} = OpULessThan %bool {s} {lo}")
+            self.emit(f"{t} = OpSelect %uint {c} {self.cu(1)} {self.cu(0)}")
+            if e[2] == 0:
+                r = s
+            else:
+                self.emit(f"{r} = OpIAdd %uint {hi} {t}")
+            self.uses_codebase = True
+            self.cu(3), self.cu(4)
+        elif k in ("ld", "bld"):
+            if k == "ld":
+                lo, hi, off = (self.di_expr(x, memo) for x in e[1:4])
+            else:
+                lo, w1, w2, off = (self.di_expr(x, memo) for x in e[1:5])
+                hi = self.tmp()
+                self.emit(f"{hi} = OpBitwiseAnd %uint {w1} {self.cu(0xFFFF)}")
+            imm = e[-1][1]
+            lo4, l64, h64, sh, addr, o4, o64, ob, full = (self.tmp() for _ in range(9))
+            self.emit(f"{lo4} = OpBitwiseAnd %uint {lo} {self.cu(0xFFFFFFFC)}")
+            self.emit(f"{l64} = OpUConvert %ulong {lo4}")
+            self.emit(f"{h64} = OpUConvert %ulong {hi}")
+            self.emit(f"{sh} = OpShiftLeftLogical %ulong {h64} %c64_32")
+            self.emit(f"{addr} = OpBitwiseOr %ulong {sh} {l64}")
+            self.emit(f"{o4} = OpBitwiseAnd %uint {off} {self.cu(0xFFFFFFFC)}")
+            self.emit(f"{o64} = OpUConvert %ulong {o4}")
+            self.emit(f"{ob} = OpIAdd %ulong {o64} {self.cl(imm)}")
+            self.emit(f"{full} = OpIAdd %ulong {addr} {ob}")
+
+            def load():
+                ptr, p, v = self.tmp(), self.tmp(), self.tmp()
+                self.emit(f"{ptr} = OpConvertUToPtr %_ptr_PSB_arr {self.host_addr(full)}")
+                self.emit(f"{p} = OpAccessChain %_ptr_PSB_uint {ptr} {self.cu(0)}")
+                self.emit(f"{v} = OpLoad %uint {p} Aligned 4")
+                self.uses_psb = True
+                memo[("ptr",) + e[1:]] = ptr
+                return v
+            if k == "ld":
+                r = load()
+            else:
+                st, nr64, st64, prod, raw, lim, end, ok = (self.tmp() for _ in range(8))
+                self.emit(f"{st} = OpBitFieldUExtract %uint {w1} {self.cu(16)} {self.cu(14)}")
+                self.emit(f"{nr64} = OpUConvert %ulong {w2}")
+                self.emit(f"{st64} = OpUConvert %ulong {st}")
+                self.emit(f"{prod} = OpIMul %ulong {nr64} {st64}")
+                self.emit(f"{raw} = OpIEqual %bool {st} {self.cu(0)}")
+                self.emit(f"{lim} = OpSelect %ulong {raw} {nr64} {prod}")
+                self.emit(f"{end} = OpIAdd %ulong {ob} {self.cl(4)}")
+                self.emit(f"{ok} = OpUGreaterThanEqual %bool {lim} {end}")
+                pre = self.current_label_placeholder()
+                do, done = self.tmp() + "_dbl", self.tmp() + "_dbe"
+                self.emit(f"OpSelectionMerge {done} None")
+                self.emit(f"OpBranchConditional {ok} {do} {done}")
+                self.emit(f"{do} = OpLabel")
+                v = load()
+                self.emit(f"OpBranch {done}")
+                self.emit(f"{done} = OpLabel")
+                r = self.tmp()
+                self.emit(f"{r} = OpPhi %uint {v} {do} {self.cu(0)} {pre}")
+        else:
+            x = self.di_expr(e[1], memo)
+            y = self.di_expr(e[2], memo)
+            r = self.tmp()
+            if k in ("addc", "subb"):
+                z, t = self.di_expr(e[3], memo), self.tmp()
+                op = "OpIAdd" if k == "addc" else "OpISub"
+                self.emit(f"{t} = {op} %uint {x} {y}")
+                self.emit(f"{r} = {op} %uint {t} {z}")
+            elif k in ("add", "sub", "and", "or", "xor", "mul"):
+                op = {"add": "OpIAdd", "sub": "OpISub", "and": "OpBitwiseAnd", "or": "OpBitwiseOr",
+                      "xor": "OpBitwiseXor", "mul": "OpIMul"}[k]
+                self.emit(f"{r} = {op} %uint {x} {y}")
+            elif k in ("andn2", "orn2"):
+                n = self.tmp()
+                self.emit(f"{n} = OpNot %uint {y}")
+                self.emit(f"{r} = {'OpBitwiseAnd' if k == 'andn2' else 'OpBitwiseOr'} %uint {x} {n}")
+            elif k in ("shl", "shr", "ashr"):
+                m = self.tmp()
+                self.emit(f"{m} = OpBitwiseAnd %uint {y} {self.cu(31)}")
+                op = {"shl": "OpShiftLeftLogical", "shr": "OpShiftRightLogical", "ashr": "OpShiftRightArithmetic"}[k]
+                self.emit(f"{r} = {op} %uint {x} {m}")
+            elif k == "bfe":
+                o, w0, room, w = (self.tmp() for _ in range(4))
+                self.emit(f"{o} = OpBitwiseAnd %uint {y} {self.cu(31)}")
+                self.emit(f"{w0} = OpBitFieldUExtract %uint {y} {self.cu(16)} {self.cu(7)}")
+                self.emit(f"{room} = OpISub %uint {self.cu(32)} {o}")
+                self.emit(f"{w} = OpExtInst %uint %glsl UMin {w0} {room}")
+                self.emit(f"{r} = OpBitFieldUExtract %uint {x} {o} {w}")
+            elif k == "bfm":
+                a5, b5, one, m1 = (self.tmp() for _ in range(4))
+                self.emit(f"{a5} = OpBitwiseAnd %uint {x} {self.cu(31)}")
+                self.emit(f"{b5} = OpBitwiseAnd %uint {y} {self.cu(31)}")
+                self.emit(f"{one} = OpShiftLeftLogical %uint {self.cu(1)} {a5}")
+                self.emit(f"{m1} = OpISub %uint {one} {self.cu(1)}")
+                self.emit(f"{r} = OpShiftLeftLogical %uint {m1} {b5}")
+            elif k in ("minu", "maxu"):
+                self.emit(f"{r} = OpExtInst %uint %glsl {'UMin' if k == 'minu' else 'UMax'} {x} {y}")
+            elif k in ("carry", "borrow"):
+                s, c = self.tmp(), self.tmp()
+                if k == "carry":
+                    self.emit(f"{s} = OpIAdd %uint {x} {y}")
+                    self.emit(f"{c} = OpULessThan %bool {s} {x}")
+                else:
+                    self.emit(f"{c} = OpULessThan %bool {x} {y}")
+                self.emit(f"{r} = OpSelect %uint {c} {self.cu(1)} {self.cu(0)}")
+            else:
+                raise Unsupported("draw_index expression " + k)
+        memo[e] = r
+        return r
+
+    def desc_direct(self, exprs, slot):
         """--draw-index: push word 37 + slot is this draw's bindless index when push word 36 holds the module's layout
-        hash and the slot is not 0xFFFFFFFF; otherwise the hash lookup, as without the flag (a uniform branch)."""
+        hash and the slot is not 0xFFFFFFFF; otherwise the hash lookup of the words evaluated again from the push
+        constants and memory (a uniform branch)."""
         member = self.cu(5)
         ph, h, pv, v, okh, okv, ok = (self.tmp() for _ in range(7))
         self.emit(f"{ph} = OpAccessChain %_ptr_PC_uint %user_data {member} {self.cu(0)}")
@@ -13511,7 +13639,23 @@ class Gen:
         self.emit(f"OpSelectionMerge {lbl_end} None")
         self.emit(f"OpBranchConditional {ok} {lbl_end} {lbl_fb}")
         self.emit(f"{lbl_fb} = OpLabel")
-        r = self.desc_lookup(words)
+        memo = {}
+        n = 4 if list(exprs[4:]) == [draw_index.PAD] * 4 else 8
+        bf = draw_index.block_form(exprs, n)
+        if bf is not None:
+            # One s_load's words: the address once, then n dwords from it.
+            first = self.di_expr(exprs[0], memo)
+            ptr = memo[("ptr",) + exprs[0][1:]]
+            fw = [first]
+            for i in range(1, n):
+                p, v = self.tmp(), self.tmp()
+                self.emit(f"{p} = OpAccessChain %_ptr_PSB_uint {ptr} {self.cu(i)}")
+                self.emit(f"{v} = OpLoad %uint {p} Aligned 4")
+                fw.append(v)
+            fw += [self.cu(0xFFFFFFFF)] * (8 - n)
+        else:
+            fw = [self.di_expr(e, memo) for e in exprs]
+        r = self.desc_lookup(fw)
         last = self.current_label_placeholder()
         self.emit(f"OpBranch {lbl_end}")
         self.emit(f"{lbl_end} = OpLabel")

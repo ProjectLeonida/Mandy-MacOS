@@ -2,6 +2,7 @@
 #include "metal_ledger.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -127,8 +128,11 @@ bool table_kind_slots() {
 
 }  // namespace
 
+static std::atomic<MetalBindless*> current_bindless{nullptr};
+
 MetalBindless::MetalBindless(gpu::Device& device, MetalContext& context)
     : device_(device), context_(context), table_(16, table_hash_kind()) {
+    current_bindless.store(this, std::memory_order_release);
     const bool slot_kind = table_kind_slots();
     stamps_ = desc_stamp_on(table_.hash_kind(), slot_kind);
     if (slot_kind) slots_ = std::make_unique<bindless::SlotTable>(16);
@@ -422,6 +426,16 @@ bool tombstones_on() {
     return on;
 }
 }  // namespace
+
+void MetalBindless::lookup_keys(const DescriptorKey* keys, std::size_t n, std::uint32_t* out) const {
+    std::lock_guard lock(mutex_);
+    for (std::size_t i = 0; i < n; ++i) out[i] = slots_ ? slots_->lookup(keys[i].data()) : table_.lookup(keys[i]);
+}
+
+void MetalBindless::lookup_current(const DescriptorKey* keys, std::size_t n, std::uint32_t* out) {
+    if (const MetalBindless* b = current_bindless.load(std::memory_order_acquire)) return b->lookup_keys(keys, n, out);
+    for (std::size_t i = 0; i < n; ++i) out[i] = 0;
+}
 
 bool MetalBindless::erase_key(const DescriptorKey& key) {
     std::lock_guard lock(mutex_);

@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -42,6 +44,9 @@ struct Stats {
     std::atomic<std::uint64_t> blas{0}, tlas{0}, updates{0}, elements{0}, result_bytes{0}, scratch_bytes{0};
     std::atomic<std::uint64_t> copies{0}, copy_bytes{0}, postbuilds{0}, dispatches{0}, tables{0};
     std::atomic<std::uint64_t> resolved{0}, refused_resolve{0}, refused_replay{0};
+    std::atomic<std::uint64_t> rehydrates{0}, rehydrates_refused{0}, rehydrate_layout_bytes{0}, rehydrate_title_bytes{0};
+    std::atomic<std::uint64_t> prebuild_answers{0}, sized_by_prebuild{0}, not_sized_by_prebuild{0};
+    std::atomic<std::uint64_t> unsized_refused{0}, unsized_refused_bytes{0};
     std::atomic<const char*> last_refusal{nullptr};
     std::atomic<std::int64_t> next_ns{0};
 };
@@ -71,11 +76,108 @@ inline void summary() {
     std::fprintf(stderr,
                  "[rt] d3d12-metal: raytracing: builds %llu BLAS + %llu TLAS (%llu updates), %llu elements, %.1f MiB "
                  "results, %.1f MiB scratch; copies %llu (%.1f MiB room), postbuilds %llu, %llu dispatches, %llu "
-                 "title tables; resolved %llu; refused %llu at record (no GPU copy), %llu at replay%s%s%s\n",
+                 "title tables; resolved %llu; refused %llu at record (no GPU copy), %llu at replay%s%s%s; "
+                 "rehydrates %llu, %llu refused as larger than the title's destination (%.1f MiB layout vs %.1f MiB "
+                 "given); prebuild answers %llu, builds of an answered size %llu, of a smaller one %llu, larger than any "
+                 "answer %llu (%.1f MiB, not built)\n",
                  n(s.blas), n(s.tlas), n(s.updates), n(s.elements), double(n(s.result_bytes)) / 1048576.0,
                  double(n(s.scratch_bytes)) / 1048576.0, n(s.copies), double(n(s.copy_bytes)) / 1048576.0,
                  n(s.postbuilds), n(s.dispatches), n(s.tables), n(s.resolved), n(s.refused_resolve),
-                 n(s.refused_replay), why ? " (last: " : "", why ? why : "", why ? ")" : "");
+                 n(s.refused_replay), why ? " (last: " : "", why ? why : "", why ? ")" : "", n(s.rehydrates),
+                 n(s.rehydrates_refused), double(n(s.rehydrate_layout_bytes)) / 1048576.0,
+                 double(n(s.rehydrate_title_bytes)) / 1048576.0, n(s.prebuild_answers), n(s.sized_by_prebuild),
+                 n(s.not_sized_by_prebuild), n(s.unsized_refused), double(n(s.unsized_refused_bytes)) / 1048576.0);
+}
+
+// Title ranges a TLAS instance must not reach: rehydrate destinations left unbuilt (dehydrated or stale bytes).
+class UnbuiltRanges {
+public:
+    void add(std::uint64_t start, std::uint64_t bytes) {
+        if (!bytes || start > UINT64_MAX - bytes) return;
+        std::lock_guard lock(mutex_);
+        if (ranges_.size() >= (1u << 16)) return;
+        ranges_[start] = start + bytes;
+        count_.store(ranges_.size(), std::memory_order_release);
+    }
+    void built(std::uint64_t start) {
+        if (!count_.load(std::memory_order_acquire)) return;
+        std::lock_guard lock(mutex_);
+        ranges_.erase(start);
+        count_.store(ranges_.size(), std::memory_order_release);
+    }
+    // `in`, sorted and disjoint {title VA, end, shader VA}, with every unbuilt range cut out.
+    template <class Mapping>
+    void subtract(std::vector<Mapping>& in) const {
+        if (!count_.load(std::memory_order_acquire) || in.empty()) return;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> holes;
+        {
+            std::lock_guard lock(mutex_);
+            holes.reserve(ranges_.size());
+            std::uint64_t at = 0;
+            for (const auto& [lo, hi] : ranges_) {
+                if (!holes.empty() && lo < holes.back().second) {
+                    holes.back().second = std::max(holes.back().second, hi);
+                    continue;
+                }
+                holes.emplace_back(std::max(lo, at), hi);
+                at = hi;
+            }
+        }
+        std::vector<Mapping> out;
+        out.reserve(in.size() + holes.size());
+        auto h = holes.begin();
+        for (const Mapping& m : in) {
+            std::uint64_t at = m.title_va;
+            while (h != holes.end() && h->second <= at) ++h;
+            for (auto k = h; k != holes.end() && k->first < m.end; ++k) {
+                if (k->first > at) out.push_back({at, k->first, m.shader_va + (at - m.title_va)});
+                at = std::max(at, k->second);
+                if (at >= m.end) break;
+            }
+            if (at < m.end) out.push_back({at, m.end, m.shader_va + (at - m.title_va)});
+        }
+        in.swap(out);
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::uint64_t, std::uint64_t> ranges_;
+    std::atomic<std::size_t> count_{0};
+};
+
+inline UnbuiltRanges& unbuilt() {
+    static UnbuiltRanges u;
+    return u;
+}
+
+// Result sizes the prebuild answers gave (either entry point), by kind: a build whose layout size the title was
+// never told sized its destination some other way.
+class PrebuildLedger {
+public:
+    static std::uint64_t key(std::uint32_t size, bool tlas, bool box16) {
+        return std::uint64_t(size) | (std::uint64_t(tlas) << 32) | (std::uint64_t(box16) << 33);
+    }
+    void answered(std::uint32_t size, bool tlas, bool box16) {
+        std::lock_guard lock(mutex_);
+        if (sizes_.size() < (1u << 20)) sizes_[key(size, tlas, box16)]++;
+    }
+    // 0 when this exact size was answered for the kind, else the smallest larger answer of the kind (UINT64_MAX: none).
+    std::uint64_t check(std::uint32_t size, bool tlas, bool box16) const {
+        std::lock_guard lock(mutex_);
+        const auto it = sizes_.lower_bound(key(size, tlas, box16));
+        if (it != sizes_.end() && it->first == key(size, tlas, box16)) return 0;
+        if (it != sizes_.end() && (it->first >> 32) == (key(size, tlas, box16) >> 32)) return it->first & 0xffffffffu;
+        return UINT64_MAX;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::uint64_t, std::uint64_t> sizes_;
+};
+
+inline PrebuildLedger& prebuilds() {
+    static PrebuildLedger p;
+    return p;
 }
 
 }  // namespace metal_xdxr
