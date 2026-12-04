@@ -12684,7 +12684,7 @@ public:
                 const std::uint64_t serial = phases::totals().present_serial.load(std::memory_order_relaxed);
                 full = refreshed_present_.exchange(serial, std::memory_order_relaxed) != serial;
             }
-            state_.refresh_shadows(full || per_frame < 2, full);
+            state_.refresh_shadows((full || per_frame < 2) && !leonida::MetalContext::heaps_refreshed_ahead(), full);
             // LEONIDA_GEOMETRY_ASYNC=1 (for runs that only need the title to go on): the geometry copies are brought
             // up to date on a worker of ours, started here and not waited for, instead of on the title's GPU submit
             // thread (speed-27: 230-330 ms a refresh after the load, a VirtualQuery and VirtualProtect per written
@@ -12703,6 +12703,11 @@ public:
             refresh_title_textures();
             service_title_evictions();
         });
+        if (const char* v = std::getenv("LEONIDA_REFRESH_PER_FRAME"); !v || !*v || std::atoi(v) == 0)
+            state_.context->set_heaps_ahead([this] {
+                const leonida::submit_phases::Scope timed(leonida::submit_phases::heaps);
+                state_.refresh_console_heaps();
+            });
         {
             char text[16] = {};
             size_t length = 0;

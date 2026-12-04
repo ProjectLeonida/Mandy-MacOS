@@ -14,11 +14,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <pthread.h>
 #include <set>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 #include <tuple>
@@ -111,7 +114,7 @@ struct State {
     std::uint32_t min_runs = 1;  // GTA6RT_METAL_PCACHE_MIN_RUNS
     bool movie = false;
     double quiet_until = 0, quiet_s = 10;
-    double world_t0 = 0, world_next = 0;
+    double world_t0 = 0, world_next = 0, evict_next = 0;
     std::uint64_t world_skips0 = 0, world_first_uses0 = 0, world_ready0 = 0, world_waits0 = 0;
     double world_wait_longest = 0;
     std::string world_wait_label;
@@ -623,6 +626,64 @@ void set_phase_locked(State& s, Phase p) {
     write_locked(s, "phase change");
 }
 
+std::vector<std::string>& tier_dirs();
+
+// GTA6RT_METAL_PCACHE_EVICT_S=N (off by default): every N s the page-cache pages of the pipeline archives (the tiers,
+// and this directory's archives untouched for 120 s) are dropped. A lookup reads its binary once; left cached, ~3 GiB
+// of archive pages stay recently used and the kernel compresses the title's memory instead (spike/r27-mem).
+double evict_period_s() {
+    static const double v = [] {
+        const char* e = std::getenv("GTA6RT_METAL_PCACHE_EVICT_S");
+        return e && *e ? std::max(0.0, std::atof(e)) : 0.0;
+    }();
+    return v;
+}
+
+void evict_archive_pages(const std::string& own) {
+    static std::uint64_t passes = 0, dropped_total = 0;
+    const double t0 = process_age_s();
+    const std::time_t now = std::time(nullptr);
+    const std::size_t page = std::size_t(::getpagesize());
+    std::vector<std::string> dirs = tier_dirs();
+    dirs.push_back(own);
+    std::uint64_t dropped = 0, files = 0;
+    std::vector<char> in;
+    for (const std::string& d : dirs) {
+        DIR* dir = ::opendir(d.c_str());
+        if (!dir) continue;
+        while (const dirent* e = ::readdir(dir)) {
+            const std::string name = e->d_name;
+            constexpr std::size_t kExt = sizeof(".metalarchive") - 1;
+            if (name.size() <= kExt || name.compare(name.size() - kExt, kExt, ".metalarchive") != 0) continue;
+            const int fd = ::open((d + "/" + name).c_str(), O_RDONLY);
+            if (fd < 0) continue;
+            struct stat sb {};
+            if (::fstat(fd, &sb) == 0 && sb.st_size > 0 && (d != own || now - sb.st_mtime >= 120)) {
+                const std::size_t len = (std::size_t(sb.st_size) + 0x3fff) & ~std::size_t(0x3fff);
+                void* m = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    in.assign(len / page, 0);
+                    std::uint64_t resident = 0;
+                    if (::mincore(m, len, in.data()) == 0)
+                        for (char c : in) resident += (c & 1) ? page : 0;
+                    if (resident && ::msync(m, len, MS_SYNC | MS_INVALIDATE) == 0) {
+                        dropped += resident;
+                        ++files;
+                    }
+                    ::munmap(m, len);
+                }
+            }
+            ::close(fd);
+        }
+        ::closedir(dir);
+    }
+    dropped_total += dropped;
+    if (++passes <= 3 || dropped >= (64ull << 20) || passes % 30 == 0)
+        log_line("archive pages: dropped %.0f MiB from the page cache in %llu files (%.0f MiB in %llu passes), %.0f ms",
+                 double(dropped) / 1048576.0, (unsigned long long)files, double(dropped_total) / 1048576.0,
+                 (unsigned long long)passes, (process_age_s() - t0) * 1e3);
+}
+
 void monitor_main() {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     pthread_setname_np("pcache monitor");
@@ -670,6 +731,13 @@ void monitor_main() {
                      (unsigned long long)(skips - s.world_skips0));
         }
         if (tick % 3000 == 0) log_line("%s", report_locked(s).c_str());
+        if (evict_period_s() > 0 && process_age_s() >= s.evict_next) {
+            s.evict_next = process_age_s() + evict_period_s();
+            const std::string own = s.cfg.directory;
+            lock.unlock();
+            evict_archive_pages(own);
+            lock.lock();
+        }
         // A burst of new pipelines (the world's first seconds) is written at once, not at the next 20 s flush: runs
         // have ended there in a crash. The write holds no lock a compile needs.
         if (tick % 100 == 50 && s.cfg.device) {

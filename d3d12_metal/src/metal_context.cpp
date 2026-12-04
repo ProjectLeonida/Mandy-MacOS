@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -492,6 +494,81 @@ bool release_worker_on() {
     return on;
 }
 
+// GTA6RT_METAL_SUBMIT_AHEAD=1 (off by default): a batch that would run inline refreshes the console heaps on the
+// calling thread and goes to the queue's worker for the rest (shadows, title textures, replay, commit).
+bool submit_ahead_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_SUBMIT_AHEAD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+thread_local bool t_heaps_ahead = false;
+
+// GTA6RT_METAL_SUBMIT_THREADS=1 (diagnostic, off): every 5 s, the wall time each thread spent in MetalQueue::execute
+// (callers) and in released work (workers).
+class SubmitThreads {
+public:
+    static bool on() {
+        static const bool v = [] {
+            const char* e = std::getenv("GTA6RT_METAL_SUBMIT_THREADS");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        return v;
+    }
+    static void add(bool worker, std::int64_t ns) {
+        static SubmitThreads s;
+        s.note(worker, ns);
+    }
+
+private:
+    struct Row {
+        std::string name;
+        std::uint64_t calls = 0, ns = 0;
+        bool worker = false;
+    };
+    std::mutex mutex_;
+    std::map<std::uint64_t, Row> rows_;
+    std::int64_t since_ = 0;
+
+    static std::int64_t now() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    void note(bool worker, std::int64_t ns) {
+        std::uint64_t tid = 0;
+        pthread_threadid_np(nullptr, &tid);
+        const std::int64_t t = now();
+        std::lock_guard lock(mutex_);
+        if (!since_) since_ = t;
+        Row& r = rows_[tid];
+        if (r.name.empty()) {
+            char name[64] = {};
+            pthread_getname_np(pthread_self(), name, sizeof name);
+            r.name = name[0] ? name : "unnamed";
+        }
+        r.worker = worker;
+        ++r.calls;
+        r.ns += std::uint64_t(ns);
+        if (t - since_ < 5'000'000'000) return;
+        const double wall = double(t - since_);
+        std::string line;
+        for (const auto& [id, row] : rows_) {
+            if (!row.calls) continue;
+            char part[192];
+            std::snprintf(part, sizeof part, "%s%s %llu (%s): %llu, %.1f ms (%.1f%%)", line.empty() ? "" : "; ",
+                          row.name.c_str(), static_cast<unsigned long long>(id), row.worker ? "worker" : "caller",
+                          static_cast<unsigned long long>(row.calls), double(row.ns) * 1e-6, double(row.ns) / wall * 100);
+            line += part;
+        }
+        std::fprintf(stderr, "[rt] d3d12-metal submit threads last %.1f s (calls, wall in submission work): %s\n",
+                     wall * 1e-9, line.c_str());
+        for (auto& [id, row] : rows_) row.calls = row.ns = 0;
+        since_ = t;
+    }
+};
+
 static_assert(sizeof(pthread_t) <= sizeof(void*));
 
 pthread_t thread_of(void* handle) {
@@ -780,13 +857,40 @@ ReplayResult MetalQueue::execute_now(std::span<const CommandList* const> lists, 
     return ReplayResult::success;
 }
 
+bool MetalContext::heaps_refreshed_ahead() { return t_heaps_ahead; }
+
 ReplayResult MetalQueue::execute(std::span<const CommandList* const> lists, const PinFn& pin) {
+    const bool timed = SubmitThreads::on();
+    const std::int64_t start = timed ? submit_phases::now_ns() : 0;
+    struct Timed {
+        bool on;
+        std::int64_t start;
+        ~Timed() {
+            if (on) SubmitThreads::add(false, submit_phases::now_ns() - start);
+        }
+    } timed_call{timed, start};
     ReplayResult result = ReplayResult::success;
     bool held = false;
+    bool ahead = false;
     std::vector<std::shared_ptr<void>> retired;
     std::unique_lock state(state_mutex_);
+    if (submit_ahead_on() && use_worker_ && context_.has_heaps_ahead() && !context_.is_device_lost() && !must_hold()) {
+        state.unlock();
+        context_.run_heaps_ahead();
+        state.lock();
+        ahead = true;
+    }
     if (context_.is_device_lost()) {
         result = ReplayResult::unsupported;
+    } else if (ahead) {
+        Deferred op;
+        op.kind = Deferred::Kind::batch;
+        op.heaps_ahead = true;
+        op.lists.reserve(lists.size());
+        for (const CommandList* list : lists) op.lists.push_back(*list);
+        if (pin) op.pins.push_back(pin());
+        hold(std::move(op));
+        held = true;
     } else if (!must_hold()) {
         Waits waits = take_waits();
         ++running_;
@@ -921,7 +1025,9 @@ std::uint64_t MetalQueue::run(Deferred& op, Waits& waits) {
     case Deferred::Kind::batch: {
         std::vector<const CommandList*> lists;
         for (const CommandList& list : op.lists) lists.push_back(&list);
+        t_heaps_ahead = op.heaps_ahead;
         const ReplayResult result = execute_now(lists, waits, &ticket);
+        t_heaps_ahead = false;
         if (result != ReplayResult::success) {
             int none = static_cast<int>(ReplayResult::success);
             held_failure_.compare_exchange_strong(none, static_cast<int>(result));
@@ -959,11 +1065,13 @@ void MetalQueue::worker_main() {
         std::uint64_t after = 0;
         bool ran = false;
         {
+            const std::int64_t start = SubmitThreads::on() ? submit_phases::now_ns() : 0;
             std::lock_guard exec(exec_mutex_);
             if (!context_.is_device_lost()) {
                 after = run(op, waits);
                 ran = true;
             }
+            if (start) SubmitThreads::add(true, submit_phases::now_ns() - start);
         }
         std::vector<std::shared_ptr<void>> retired;
         {

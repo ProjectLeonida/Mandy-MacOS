@@ -188,6 +188,14 @@ public:
     void run_before_execute() const {
         if (before_execute_) before_execute_();
     }
+    // GTA6RT_METAL_SUBMIT_AHEAD: the part of before_execute a submission's calling thread runs before handing the
+    // rest to its queue's worker; while the worker runs that rest, heaps_refreshed_ahead() is true.
+    void set_heaps_ahead(std::function<void()> fn) { heaps_ahead_ = std::move(fn); }
+    bool has_heaps_ahead() const { return static_cast<bool>(heaps_ahead_); }
+    void run_heaps_ahead() const {
+        if (heaps_ahead_) heaps_ahead_();
+    }
+    static bool heaps_refreshed_ahead();
     using TableScanner = std::function<bool(std::uint64_t, std::uint32_t)>;
     void set_table_scanner(TableScanner scan) { table_scanner_ = std::move(scan); }
     bool scan_table(std::uint64_t va, std::uint32_t descriptors) const {
@@ -330,6 +338,7 @@ private:
     gpu::Buffer* arena_buffer_ = nullptr;
     std::array<std::atomic<gpu::DescriptorHeap*>, bindless::binding_count> tables_{};
     std::function<void()> before_execute_;
+    std::function<void()> heaps_ahead_;
     TableScanner table_scanner_;
     std::function<bool(std::uint64_t, std::uint32_t)> sample_table_;
     std::function<bool()> cpu_texture_publisher_;
@@ -613,6 +622,7 @@ public:
 private:
     struct Deferred {
         enum class Kind : std::uint8_t { batch, signal, marker } kind = Kind::batch;
+        bool heaps_ahead = false;
         std::uint64_t seq = 0;
         std::vector<CommandList> lists;
         gpu::Fence* fence = nullptr;
