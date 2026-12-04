@@ -991,9 +991,17 @@ public:
         return true;
     }
 
-    bool reset() {
+    // trim: storage more than twice what the last recording used is given back (the next recording starts with room
+    // for as many commands as the last one), so a list that once recorded a long frame does not keep that much.
+    bool reset(bool trim = false) {
         if (!closed_) return false;
-        commands_.clear();
+        if (trim && commands_.capacity() > 2 * commands_.size() + 64) {
+            std::vector<Command> fresh;
+            fresh.reserve(commands_.size());
+            commands_.swap(fresh);
+        } else {
+            commands_.clear();
+        }
         active_.clear();
         closed_ = false;
         return true;

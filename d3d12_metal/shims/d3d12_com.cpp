@@ -38,6 +38,25 @@
 
 namespace rt::d3d12 {
 
+// GTA6RT_METAL_MALLOC_CUT (d3d12_metal_device.cpp): Reset gives back a list's IR storage far above its last recording.
+static bool reset_trims_lists() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_MALLOC_CUT");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+template<class T> static void clear_or_trim(std::vector<T>& v, bool trim) {
+    if (trim && v.capacity() > 2 * v.size() + 64) {
+        std::vector<T> fresh;
+        fresh.reserve(v.size());
+        v.swap(fresh);
+    } else {
+        v.clear();
+    }
+}
+
 struct TileGrid {
     std::uint64_t columns = 0;
     std::uint64_t rows = 0;
@@ -267,11 +286,12 @@ public:
         // Another list recording into the allocator: E_INVALIDARG, as on the PC runtime (D3D-51).
         if (command_allocator->recording() && command_allocator->recording() != this)
             return d3d12_trace::result(method, E_INVALIDARG);
-        if (!list_.reset()) return d3d12_trace::result(method, E_FAIL);  // D3D12 resets only closed lists
+        const bool trim = reset_trims_lists();
+        if (!list_.reset(trim)) return d3d12_trace::result(method, E_FAIL);  // D3D12 resets only closed lists
         record_into(command_allocator);
         invalid_ = false;
         calls_.clear();
-        tables_.clear();
+        clear_or_trim(tables_, trim);
         directly_indexed_ = false;
         release_held();  // what the old recording used: it was replayed at ExecuteCommandLists
         reset_state(state);  // Reset returns every list state to its default
