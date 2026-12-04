@@ -11,10 +11,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 option(GTA6RT_SHADERC_MSL_TESTS "Build the shaderc_msl tests" ${_shaderc_standalone})
 
-get_filename_component(_shaderc_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-set(GTA6RT_SHADERC_MSL_SPIRV_DIR "${_shaderc_root}/spike/s2-make-game/work/shaders/spirv" CACHE PATH
+get_filename_component(_port_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(GTA6RT_SHADERC_MSL_SPIRV_DIR "${_port_root}/build/corpus/work/shaders/spirv" CACHE PATH
     "translated SPIR-V corpus with index.json (read only)")
-set(GTA6RT_SHADERC_MSL_OUT "${_shaderc_root}/port/build/shaderc_msl" CACHE PATH
+set(GTA6RT_SHADERC_MSL_OUT "${_port_root}/build/shaderc_msl" CACHE PATH
     "where the corpus tools write (content-addressed metallibs, runs, reports)")
 find_program(GTA6RT_SHADERC_MSL_PYTHON NAMES python3.14 python3.13 python3.12 python3.11 python3
              HINTS /opt/homebrew/bin)
@@ -43,7 +43,7 @@ set(_py ${GTA6RT_SHADERC_MSL_PYTHON} -I)
 set(_corpus --spirv-dir ${GTA6RT_SHADERC_MSL_SPIRV_DIR})
 get_filename_component(_s2 "${GTA6RT_SHADERC_MSL_SPIRV_DIR}/../../.." ABSOLUTE)
 add_custom_target(shaderc_msl_pairs
-  COMMAND ${_py} ${_tools}/pipelines.py --rpf ${_s2}/game-full/shaders.rpf --dxbc-dir ${_s2}/work/shaders/dxbc
+  COMMAND ${_py} ${_tools}/pipelines.py --rpf ${_s2}/game/shaders.rpf --dxbc-dir ${_s2}/work/shaders/dxbc
           --out ${GTA6RT_SHADERC_MSL_OUT}/pipelines
   COMMENT "pipeline pairing from the title's pipeline library" VERBATIM USES_TERMINAL)
 add_custom_target(shaderc_msl_mesh_fit
@@ -52,7 +52,7 @@ add_custom_target(shaderc_msl_mesh_fit
   COMMENT "mesh output-limit steps" VERBATIM USES_TERMINAL)
 add_custom_target(shaderc_msl_gs_census
   COMMAND ${_py} ${_tools}/gs_census.py ${_corpus} --pairs ${GTA6RT_SHADERC_MSL_OUT}/pipelines/pairs.json
-          --exe ${_s2}/game-full/game_scarlett_master.exe --out ${GTA6RT_SHADERC_MSL_OUT}/gs
+          --exe ${_s2}/game/game_scarlett_master.exe --out ${GTA6RT_SHADERC_MSL_OUT}/gs
   COMMENT "geometry-shader census" VERBATIM USES_TERMINAL)
 add_custom_target(shaderc_msl_verify_bindings
   COMMAND ${_py} ${_tools}/verify_bindings.py ${_corpus} --build ${GTA6RT_SHADERC_MSL_OUT} --jobs 4
@@ -71,8 +71,8 @@ add_custom_target(shaderc_msl_final_counts
   COMMAND ${_py} ${_tools}/final_counts.py --build ${GTA6RT_SHADERC_MSL_OUT} ${_corpus}
   COMMENT "per-stage counts" VERBATIM USES_TERMINAL)
 add_custom_target(shaderc_msl_warmup_list
-  COMMAND ${_py} ${_tools}/warmup_list.py --logs "${_shaderc_root}/port/run/logs/r4pso-*.log"
-          --manifest ${GTA6RT_SHADERC_MSL_OUT}/runs/main/manifest.tsv --out ${CMAKE_CURRENT_SOURCE_DIR}/warmup/boot_pipelines.json
+  COMMAND ${_py} ${_tools}/warmup_list.py --logs "${_port_root}/run/logs/r4pso-*.log"
+          --manifest ${GTA6RT_SHADERC_MSL_OUT}/runs/main/manifest.tsv --out ${GTA6RT_SHADERC_MSL_OUT}/warmup/boot_pipelines.json
   COMMENT "boot-path pipeline list from the census logs" VERBATIM USES_TERMINAL)
 add_custom_target(shaderc_msl_batch
   COMMAND ${_py} ${_tools}/batch.py ${_corpus} --build ${GTA6RT_SHADERC_MSL_OUT} --jobs 4

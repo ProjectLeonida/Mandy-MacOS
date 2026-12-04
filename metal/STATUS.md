@@ -708,8 +708,7 @@ arm64.
 The review's numbers reproduce.
 
 **After the fixes**:
-- The probe source was rebuilt against the fixed library (`/private/tmp/claude-501/-Users-a-Desktop-Projects-GTA-VI/eeb510fb-badf-42ab-9e97-2a01126ed0b0/scratchpad/probe_new/probe_{arm64,x86_64}`, outside
-  the tree) and re-run.
+- The probe source was rebuilt against the fixed library (scratch probe, not kept) and re-run.
 - New test: `tests/test_hazards.cpp` with `tests/shaders/hazards.metal`, run as three ctest entries.
 
 ### B1: table reads are not ordered by Metal tracking

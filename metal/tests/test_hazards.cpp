@@ -616,6 +616,31 @@ void gpu_error(Env& e) {
     CHECK(iteration(c0) && test::read_texture(*e.dev, *e.q, *T, 4, px) && census(px, c0, c0).want == texels,
           "gpu_error: the iteration before the failure");
 
+    // Without GTA6RT_METAL_GPU_ERRORS=continue an own error stops the device: the game's default since 2026-11-27.
+    const char* go_on = std::getenv("GTA6RT_METAL_GPU_ERRORS");
+    if (!go_on || std::strcmp(go_on, "continue") != 0) {
+        const std::uint64_t e0 = cb_errors(e);
+        gta6rt::metal::inject_command_buffer_failure(e.q);
+        const bool executed = iteration(c1);
+        const Status idle = e.q->wait_idle(kShort);
+        const bool later = iteration(c0);
+        const Status idle2 = e.q->wait_idle(kShort);
+        const DeviceStats s1 = e.dev->stats();
+        std::printf("gpu_error (stop at the first GPU error): execute %s; wait_idle %s; execute after it %s; wait_idle "
+                    "%s; errors +%llu, event signals repaired %llu\n",
+                    executed ? "ok" : "failed", status_name(idle), later ? "ok" : "device_lost", status_name(idle2),
+                    (unsigned long long)(cb_errors(e) - e0),
+                    (unsigned long long)(s1.event_signals_repaired - s0.event_signals_repaired));
+        CHECK(executed, "gpu_error: execute returns ok (errors are reported by wait_idle)");
+        CHECK(idle == Status::device_lost, "gpu_error: the next wait_idle reports device_lost");
+        CHECK(!later, "gpu_error: every later execute answers device_lost");
+        CHECK(idle2 == Status::ok, "gpu_error: device_lost is reported once by wait_idle");
+        CHECK(cb_errors(e) - e0 == 1, "gpu_error: one command buffer error counted");
+        CHECK(s1.event_signals_repaired - s0.event_signals_repaired == 1, "gpu_error: the skipped timeline signal repaired");
+        e.images->clear(kImageSlot);
+        return;
+    }
+
     const std::uint64_t e1 = cb_errors(e);
     gta6rt::metal::inject_command_buffer_failure(e.q);
     auto t = std::chrono::steady_clock::now();
@@ -751,7 +776,7 @@ int main(int argc, char** argv) {
     test::print_caps(dev->caps());
     for (const char* v : {"MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION", "GTA6RT_METAL_NO_RESIDENCY",
                           "GTA6RT_METAL_NO_DEVICE_RESIDENCY", "GTA6RT_METAL_NO_TARGET_JOIN", "GTA6RT_TEST_NO_READBACK_FILL",
-                          "GTA6RT_METAL_NO_ERROR_REPAIR"})
+                          "GTA6RT_METAL_NO_ERROR_REPAIR", "GTA6RT_METAL_GPU_ERRORS"})
         if (const char* s = std::getenv(v)) std::printf("env %s=%s\n", v, s);
     std::printf("iterations %d, heavy loop %u x %u draws, started %s, pid %d\n", opt.iterations, opt.heavy, kHeavyDraws,
                 wall_clock().c_str(), int(getpid()));

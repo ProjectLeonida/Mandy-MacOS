@@ -1,12 +1,12 @@
 #!/bin/bash
-# usage: packaging/make_play_app.sh [--out DIR] [--workspace DIR] [--version V] [--min-macos 14.0]
-# Assembles <out>/GTA6RT-Play.app: a thin launcher (play_launcher.sh) over the workspace, ad-hoc codesigned. No game
-# data, binaries, shader libraries or pipeline archives are copied; Contents/Resources/workspace names the workspace.
+# usage: packaging/make_play_app.sh [--out DIR] [--workspace CHECKOUT] [--version V] [--min-macos 14.0]
+# Assembles <out>/GTA6RT-Play.app: a thin launcher (play_launcher.sh) over the checkout, ad-hoc codesigned. No game
+# data, binaries, shader libraries or pipeline archives are copied; Contents/Resources/workspace names the checkout.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 port="$(cd "$here/.." && pwd)"
 out="$port/build/packaging"
-ws="$(cd "$port/.." && pwd)"
+ws="$port"
 version="0.2.0"
 min="14.0"
 while [ $# -gt 0 ]; do
@@ -18,7 +18,9 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
-[ -f "$ws/port/d3d12_metal/tools/build_play.sh" ] || { echo "$ws is not a workspace (no port/d3d12_metal/tools/build_play.sh)" >&2; exit 1; }
+if [ -f "$ws/d3d12_metal/tools/build_play.sh" ]; then :
+elif [ -f "$ws/port/d3d12_metal/tools/build_play.sh" ]; then :
+else echo "$ws is not a checkout (no d3d12_metal/tools/build_play.sh)" >&2; exit 1; fi
 
 app="$out/GTA6RT-Play.app"
 rm -rf "$app"

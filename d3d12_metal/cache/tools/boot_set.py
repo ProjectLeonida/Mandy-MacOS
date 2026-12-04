@@ -21,6 +21,8 @@ import argparse, collections, glob, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pcache_text import render_text, mesh_text, compute_text, Target  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "shaderc_msl", "tools"))
+import port_defaults  # noqa: E402
 
 GPSO = re.compile(r"\[r4\] gpso #(\d+) (\w+) .*? topo=(\d+) cons=(\d+) fill=(\d+) rts=(\d+) rt0=(\d+) rt1=(\d+) "
                   r"dsv=(\d+) samp=(\d+) ia=(\d+) blend=(\S+) refusal=(.*?) vs=(\S*) ps=(\S*)")
@@ -72,10 +74,10 @@ def main():
     ap.add_argument("--census", default=None)
     a = ap.parse_args()
     port = a.port
-    root = os.path.dirname(port)
+    spirv = port_defaults.spirv_dir()
     cat = load_catalog(os.path.join(port, "build/shaderc_msl/runs/main/manifest.tsv"))
-    index = json.load(open(os.path.join(root, "spike/s2-make-game/work/shaders/spirv/index.json")))
-    lib_index = json.load(open(os.path.join(root, "spike/s2-make-game/work/shaders/spirv/library/index.json")))
+    index = json.load(open(os.path.join(spirv, "index.json")))
+    lib_index = json.load(open(os.path.join(spirv, "library", "index.json")))
     pairs = json.load(open(os.path.join(port, "build/shaderc_msl/pipelines/pairs.json")))
     os.makedirs(a.out, exist_ok=True)
     counts = collections.Counter()

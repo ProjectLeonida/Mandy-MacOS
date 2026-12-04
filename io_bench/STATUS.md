@@ -30,7 +30,7 @@ on 2026-11-26 and is in `results/*.txt` (one `RESULT` line per run; `scripts/sum
 | `CMakeLists.txt`, `src/*.cpp` | `iobench`: shapes, read replay (pread / mmap / dispatch_io), codec benchmarks, a model of the shim's queue behaviour, page-cache pressure study |
 | `scripts/run_suite.sh` | the reusable run: `scripts/run_suite.sh $PWD/../build/io_bench-<arch>/iobench out/ quick` (about 10 minutes here) or `full` (roughly 40 minutes, summed from the individual experiments); x86_64 runs go through `with_timeout.sh` |
 | `scripts/e*.sh`, `scripts/summarize.py` | the individual experiments behind the tables, and the median/pivot tool |
-| `shapes/*.iobs` | request shapes measured from the archives (binary; `iobench info shapes/x.iobs`; regenerate with `iobench shapes`) |
+| `shapes/*.iobs` | request shapes measured from the archives (generated, not in the repository; binary; `iobench info shapes/x.iobs`; regenerate with `iobench shapes`) |
 | `tests/dstorage_pool_stress_test.cpp`, `tests/dstorage_replay_bench.cpp`, `tests/native_fd_row.cpp` | programs against the real shim API: ordering/integrity stress, the real-shim A/B replay, and a stand-in for the `FileNativeFd` row |
 | `scripts/build_shim_ab.py`, `scripts/make_requests.sh`, `scripts/e10_shim_ab.sh`, `scripts/e12_raw_ab.sh` | build the programs above against the shim as it is and with the patch applied to a copy, write the request lists, run the A/B (section 8) |
 | `proposals/dstorage_io_backend.patch` | patch for `port/shims_gdk` (`patch -p1` from `port/shims_gdk`), **applied** (kept as the record; the live source has moved on, e.g. request tracing) |

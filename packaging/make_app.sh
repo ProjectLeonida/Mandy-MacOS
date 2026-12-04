@@ -10,8 +10,8 @@ version="0.1.0"
 min="14.0"
 hardened=""
 allow=0
-mvk="${GTA6RT_PKG_MOLTENVK:-$port/../spike/s1-vulkan-x86/drivers/moltenvk-1.4.2/libMoltenVK.x86_64.dylib}"
-kk="${GTA6RT_PKG_KOSMICKRISP:-$port/../spike/s1-vulkan-x86/drivers/kosmickrisp-26.3.1-x86_64/lib/libvulkan_kosmickrisp.dylib}"
+mvk="${GTA6RT_PKG_MOLTENVK:-}"
+kk="${GTA6RT_PKG_KOSMICKRISP:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) bin="$2"; shift 2 ;;
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
+[ -f "$mvk" ] || { echo "set GTA6RT_PKG_MOLTENVK to an x86_64 libMoltenVK.dylib (GTA6RT_PKG_KOSMICKRISP optionally to libvulkan_kosmickrisp.dylib)" >&2; exit 1; }
 [ -x "$bin" ] || { echo "missing binary $bin" >&2; exit 1; }
 file "$bin" | grep -q x86_64 || { echo "$bin is not x86_64" >&2; exit 1; }
 
@@ -46,6 +47,7 @@ cp "$here/entitlements.plist" "$app/Contents/Resources/entitlements.plist"
 
 install_driver() {
     local src="$1" name="$2"
+    [ -n "$src" ] || return 0
     if [ -f "$src" ]; then
         cp "$src" "$app/Contents/Frameworks/$name"
         chmod u+w "$app/Contents/Frameworks/$name"

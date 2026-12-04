@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import out_types  # noqa: E402
 import shaderc_msl as S  # noqa: E402
 import spv  # noqa: E402
+import port_defaults  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODULE = os.path.dirname(HERE)
@@ -235,7 +236,7 @@ def specs(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["scan", "build", "specs"])
-    ap.add_argument("--spirv-dir", default=os.path.join(MODULE, "..", "..", "spike/s2-make-game/work/shaders/spirv"))
+    ap.add_argument("--spirv-dir", default=port_defaults.spirv_dir())
     ap.add_argument("--lists", nargs="*", default=[])
     ap.add_argument("--out", required=True)
     ap.add_argument("--base", default=os.path.join(MODULE, "..", "build/shaderc_msl/runs/main/manifest.tsv"))

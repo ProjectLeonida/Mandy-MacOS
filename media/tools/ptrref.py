@@ -11,5 +11,6 @@ for t in sys.argv[2:]:
         data = sec.get_data()
         i = data.find(needle)
         while i >= 0:
-            print(f"{va:#x} at {base + sec.VirtualAddress + i:#x} in {sec.Name.rstrip(b'\0').decode()}")
+            name = sec.Name.rstrip(b"\0").decode()
+            print(f"{va:#x} at {base + sec.VirtualAddress + i:#x} in {name}")
             i = data.find(needle, i + 1)

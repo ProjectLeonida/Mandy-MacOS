@@ -28,12 +28,12 @@ TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "sh
 sys.path.insert(0, os.path.abspath(TOOLS))
 import shaderc_msl as R  # noqa: E402
 import spv  # noqa: E402
+import port_defaults  # noqa: E402
 
 PORT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 STORE = os.path.join(PORT, "build", "shaderc_msl", "runs", "main")
 STORE_ROOT = os.path.join(PORT, "build", "shaderc_msl")
-SPIRV = os.path.abspath(os.environ.get("GTA6RT_METAL_SPIRV") or
-                        os.path.join(PORT, "..", "spike", "s2-make-game", "work", "shaders", "spirv"))
+SPIRV = port_defaults.spirv_dir()
 LIMIT = 32768
 VERSION = "mesh_tg_pack 2"
 

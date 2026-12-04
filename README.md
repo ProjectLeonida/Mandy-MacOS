@@ -58,7 +58,7 @@ Networking is offline by design: sockets are loopback-only and nothing leaves th
   been tested.
 - Rosetta 2 (`softwareupdate --install-rosetta`).
 - Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain` if `xcrun metal` is missing).
-- Homebrew: `brew install cmake ninja python llvm spirv-cross spirv-tools`.
+- Homebrew: `brew install cmake ninja python llvm spirv-cross spirv-tools`. Keep Homebrew's `python` first on `PATH`: setup finds its own Python, but `tools/ci` and `tools/play.sh --import-saves` call `python3`, and the system one (3.9) is too old.
 - Rust with the x86_64 target: `rustup target add x86_64-apple-darwin`.
 - About 40 GiB of free disk for setup (it writes about 36 GiB; the preflight refuses below 40).
 - Your own copy of the game's Xbox Series package (version 1.0.2.1) and its executable.
@@ -76,7 +76,8 @@ cmake -S . -B build/macos -G Ninja -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_BUIL
 ninja -C build/macos gta6rt
 ```
 
-Each takes one to two minutes on an M4 Pro. `tools/setup.sh` builds the Metal binary too. Module layout, tests and
+Each takes one to two minutes on an M4 Pro. `tools/setup.sh` builds the Metal binary too. Absolute paths are compiled
+into the binary and recorded in `build/setup/config.sh`: after moving the checkout, rebuild and run setup again. Module layout, tests and
 conventions are in [DEVELOPING.md](DEVELOPING.md).
 
 ## Setup
@@ -85,6 +86,10 @@ conventions are in [DEVELOPING.md](DEVELOPING.md).
 tools/setup.sh --dry-run --package /path/to/package --exe /path/to/game.exe   # what it will do, how long, how much disk
 tools/setup.sh --package /path/to/package --exe /path/to/game.exe
 ```
+
+`--package` is the folder of the package that directly contains `shaders.rpf`. `--exe` is the game's executable file
+(any name). Both are only read. `tools/setup.sh --only preflight --package DIR --exe FILE` checks them and the tools
+without building anything. Without both, `--dry-run` stops at the corpus stage.
 
 It runs, in order: a check of the tools above, the binaries, shader extraction and translation (about 3 h, 22 GiB),
 the Metal shader store (about 5 h, 5.4 GiB), the overlays (about 3.5 h, 2.5 GiB), the world pipeline cache and the

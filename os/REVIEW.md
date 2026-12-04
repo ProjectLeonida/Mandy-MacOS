@@ -8,8 +8,7 @@ guest-visible behaviours that STATUS.md does not list are in section "Not in STA
 ## What I ran
 
 All builds were private trees (`port/build/review-os-arm64`, `review-os-x86_64`, `review-os-full-arm64`), `-j3`,
-x86_64 programs one at a time under a kill timer. Probe sources and logs are under
-`/private/tmp/claude-501/-Users-a-Desktop-Projects-GTA-VI/eeb510fb-badf-42ab-9e97-2a01126ed0b0/scratchpad/p/` (p1..p4).
+x86_64 programs one at a time under a kill timer. Probe sources and logs (p1..p4): (scratch probe, not kept).
 
 | check | result |
 |---|---|

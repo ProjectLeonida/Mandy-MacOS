@@ -205,6 +205,6 @@ None of these is on the title's path today.
   - `port/run/logs/review-r3iw-hidden.log`, `review-r3iw-visible.log` (with the close), `review-r3iw-visible2.log`;
   - `port/build/review-input-window-x86_64/{review-configure,review-build,review-gdk-run_all,review-gameinput-tests,review-win-tests}.log`;
   - `port/build/review-input-window-arm64/{review-build,review-build-all,review-tests}.log`.
-- Probes, in `/private/tmp/claude-501/-Users-a-Desktop-Projects-GTA-VI/eeb510fb-badf-42ab-9e97-2a01126ed0b0/scratchpad/probes/`:
+- Probes (scratch probe, not kept):
   - `pe_probe.py`, `blockref.mm`, `winlist.mm`;
   - `gi_stress.cpp`, `build_stress.sh`, `stress_tsan2.log`, `stress_asan.log`.

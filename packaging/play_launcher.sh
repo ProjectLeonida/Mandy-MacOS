@@ -4,8 +4,8 @@
 # are the workspace's.
 # usage: GTA6RT [--vulkan|--metal] [--dry-run] [newgame] [extra gta6rt options]
 # Path: Metal by default; --vulkan or GTA6RT_APP_GPU=vulkan selects the Vulkan path (play.sh's default mode).
-# Workspace: GTA6RT_WORKSPACE, else Contents/Resources/workspace (written by make_play_app.sh), else the bundle's
-# location when it lies inside a workspace (port/build/packaging/GTA6RT-Play.app).
+# Checkout: GTA6RT_WORKSPACE (the checkout, or a folder holding it as port/), else Contents/Resources/workspace
+# (written by make_play_app.sh), else the bundle's location when it lies inside the checkout (build/packaging/GTA6RT-Play.app).
 # --dry-run (or GTA6RT_APP_DRY_RUN=1): prints the decisions, the environment and the exact command; changes nothing.
 # GTA6RT_APP_BUILD=0: never rebuild the Metal binary. GTA6RT_APP_DIALOGS=0: no end-of-run dialog.
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -35,13 +35,14 @@ fail() { say "$1"; dialog "$1"; exit "${2:-1}"; }
 
 ws="${GTA6RT_WORKSPACE:-}"
 [ -z "$ws" ] && [ -f "$here/../Resources/workspace" ] && ws="$(head -n 1 "$here/../Resources/workspace")"
-if [ -z "$ws" ] || [ ! -d "$ws/port" ]; then
-    guess="$(cd "$here/../../../../../.." 2>/dev/null && pwd)"
-    [ -n "$guess" ] && [ -d "$guess/port/d3d12_metal" ] && ws="$guess"
-fi
-[ -n "$ws" ] && [ -f "$ws/port/d3d12_metal/tools/build_play.sh" ] || fail "no workspace found (set GTA6RT_WORKSPACE to the GTA-VI folder)"
-root="$(cd "$ws" && pwd)"
-port="$root/port"
+build_play=d3d12_metal/tools/build_play.sh
+port=""
+for c in "$ws" "$ws/port" "$here/../../../../.." "$here/../../../../../../port"; do
+    [ -n "$c" ] && [ -f "$c/$build_play" ] && { port="$(cd "$c" && pwd)"; break; }
+done
+[ -n "$port" ] || fail "no checkout found (set GTA6RT_WORKSPACE to the checkout folder)"
+root="$port"
+[ -n "$ws" ] && [ -f "$ws/port/$build_play" ] && root="$(cd "$ws" && pwd)"
 cd "$root" || exit 1
 
 bin="$port/build/macos/gta6rt"

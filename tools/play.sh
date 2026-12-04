@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
         --force) force=1 ;;
         --run-dir) run_dir="$2"; shift ;;
         --import-saves) import="$2"; shift ;;
-        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --) shift; pass+=("$@"); break ;;
         *) pass+=("$1") ;;
     esac

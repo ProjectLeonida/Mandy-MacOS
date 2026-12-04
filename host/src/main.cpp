@@ -144,8 +144,8 @@ bool parse_u64(const char* s, uint64_t* out) {
 void usage() {
     std::fprintf(stderr,
                  "usage: gta6rt [options] [-- title args]\n"
-                 "  --exe PATH          title executable (default <root>/../exe/game_scarlett_master.exe)\n"
-                 "  --package DIR       content package, read-only (default: the directory under <root>/../xbox, or $GTA6RT_PACKAGE)\n"
+                 "  --exe PATH          title executable (required; tools/play.sh passes it from build/setup/config.sh; the default is a development-workspace path)\n"
+                 "  --package DIR       content package holding shaders.rpf, read-only (required, or $GTA6RT_PACKAGE; tools/play.sh passes it)\n"
                  "  --run-dir DIR       writable state: overlay, registry, saves (default <root>/run)\n"
                  "  --trace[=N]         count every import call, print the first N with arguments (default 400)\n"
                  "  --trace-match S,..  also print calls whose name contains any of the comma-separated strings\n"

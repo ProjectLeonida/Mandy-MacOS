@@ -19,9 +19,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import shaderc_msl as S  # noqa: E402
 import batch  # noqa: E402
+import port_defaults  # noqa: E402
 
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-CORPUS = os.environ.get("GTA6RT_METAL_SPIRV") or os.path.join(ROOT, "spike/s2-make-game/work/shaders/spirv")
+CORPUS = port_defaults.spirv_dir()
 
 
 def jsonl(path):

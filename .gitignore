@@ -42,3 +42,5 @@
 !metal/tests/shaders/*.metal
 !shaderc_msl/tools/soft_f64.metal
 io_bench/results/
+shaderc_msl/warmup/*
+!shaderc_msl/warmup/translator_version.txt

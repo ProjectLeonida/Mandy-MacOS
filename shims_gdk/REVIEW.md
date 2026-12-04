@@ -45,7 +45,7 @@ is `R(__attribute__((ms_abi))*)(...)`. I then compiled all 13 sources for x86_64
 
 **Alias check.** I checked `guarded_copy` (`mach_vm_read_overwrite`) on a `mach_vm_remap` alias, which is how os builds
 `gta6rt_vm_alias`. The copy lands in the shared pages, the alias is not detached, and later writes still show through it
-(`/private/tmp/claude-501/-Users-a-Desktop-Projects-GTA-VI/eeb510fb-badf-42ab-9e97-2a01126ed0b0/scratchpad/rov.c`).
+(scratch probe, not kept).
 
 ## Blocking
 
@@ -67,7 +67,7 @@ So os's `gta6rt_file_size` and `gta6rt_file_pread` read `f->fd` at offset 4 of a
 
 - **Measured, on both arches:** I linked the real shims_core, ran `rt::gdk::register_all()` and
   `gta6rt_shims_configure_paths`, then ran OpenFile on `GAME:\data\b.bin` and one 4 KiB read. The read completes with
-  `hr=8007001e` (`ERROR_READ_FAULT`) and the bytes do not match. Probe: `/private/tmp/claude-501/-Users-a-Desktop-Projects-GTA-VI/eeb510fb-badf-42ab-9e97-2a01126ed0b0/scratchpad/ds_real_fs.cpp`.
+  `hr=8007001e` (`ERROR_READ_FAULT`) and the bytes do not match. Probe: (scratch probe, not kept).
 - **Why the tests pass:** they get their CreateFileW from `tests/support/fs_stub.cpp`, which returns os handles.
 - **Impact:** every DirectStorage file request from the title fails. With 257 or more descriptors open, `pread(256, …)`
   silently returns bytes from an unrelated file instead.
@@ -86,7 +86,7 @@ calls `rt::com_shim::register_class`: `nm -u` of the archive shows no reference,
 definition and shims_core's own test.
 
 - **Measured, arm64, real shims_core:** `CoCreateInstance(MMDeviceEnumerator)` returns `80040154 REGDB_E_CLASSNOTREG`.
-  Calling `silent_audio::create_enumerator` directly returns `S_OK` (`/private/tmp/claude-501/-Users-a-Desktop-Projects-GTA-VI/eeb510fb-badf-42ab-9e97-2a01126ed0b0/scratchpad/audio_probe.cpp`).
+  Calling `silent_audio::create_enumerator` directly returns `S_OK` (scratch probe, not kept).
 - **Impact:** `silent_audio.h` itself records that without a render endpoint "the title's … audio engine never mixes, so
   the boot stops". STATUS lists silent_audio as implemented and does not name this gap. Its integrator steps ("call
   `gta6rt_shims_init()` then `gta6rt_shims_gdk_register()`") leave the class unwired.

@@ -94,9 +94,9 @@ if(GTA6RT_GDK_TESTS)
             ../portable/tools/bcpack.py ../portable/tools/bcpack_tables.py ../portable/tools/bcpack_tables_bptc.py
     VERBATIM)
   gdk_add_test(dstorage_test SOURCES tests/dstorage_test.cpp "${GDK_VECTORS}"
-    INCLUDES "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_BINARY_DIR}/portable/generated" LIBS gta6rt_shims_gdk gta6rt_portable gta6rt_dxheaders gta6rt_dxguids ${GDK_FORCE_LOAD})
+    INCLUDES "${CMAKE_CURRENT_BINARY_DIR}" "$<TARGET_PROPERTY:gta6rt_portable,BINARY_DIR>/generated" LIBS gta6rt_shims_gdk gta6rt_portable gta6rt_dxheaders gta6rt_dxguids ${GDK_FORCE_LOAD})
   gdk_add_test(dstorage_native_fd_test SOURCES tests/dstorage_test.cpp tests/dstorage_native_fd_row.cpp "${GDK_VECTORS}"
-    INCLUDES "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_BINARY_DIR}/portable/generated" LIBS gta6rt_shims_gdk gta6rt_portable gta6rt_dxheaders gta6rt_dxguids ${GDK_FORCE_LOAD})
+    INCLUDES "${CMAKE_CURRENT_BINARY_DIR}" "$<TARGET_PROPERTY:gta6rt_portable,BINARY_DIR>/generated" LIBS gta6rt_shims_gdk gta6rt_portable gta6rt_dxheaders gta6rt_dxguids ${GDK_FORCE_LOAD})
   gdk_add_test(dstorage_pool_stress_test SOURCES tests/dstorage_pool_stress_test.cpp
     LIBS gta6rt_shims_gdk gta6rt_portable gta6rt_dxheaders gta6rt_dxguids ZLIB::ZLIB ${GDK_FORCE_LOAD})
   gdk_add_test(dstorage_pool_stress_native_fd_test SOURCES tests/dstorage_pool_stress_test.cpp tests/dstorage_native_fd_row.cpp
@@ -159,7 +159,7 @@ if(GTA6RT_GDK_TESTS AND TARGET gta6rt_shims_core AND TARGET gta6rt_isa)
     "LINKER:-force_load,$<TARGET_FILE:gta6rt_shims_core>" "LINKER:-force_load,$<TARGET_FILE:gta6rt_shims_gdk>")
 
   add_executable(gdk_real_core_test tests/real_core_test.cpp)
-  target_include_directories(gdk_real_core_test PRIVATE shared support src "${CMAKE_BINARY_DIR}/portable/generated")
+  target_include_directories(gdk_real_core_test PRIVATE shared support src "$<TARGET_PROPERTY:gta6rt_portable,BINARY_DIR>/generated")
   target_compile_options(gdk_real_core_test PRIVATE -Wno-deprecated-declarations)
   target_link_libraries(gdk_real_core_test PRIVATE gta6rt_shims_core gta6rt_shims_gdk gta6rt_isa gta6rt_os gta6rt_portable
     gta6rt_wincompat gta6rt_dxheaders gta6rt_dxguids)

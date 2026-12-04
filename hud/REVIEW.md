@@ -45,7 +45,7 @@ No other blocking findings. All three patches apply cleanly today.
 | window-server hit test inside the overlay | returns the game window; with `ignoresMouseEvents` off it returns the overlay; restored, the game window again | same |
 | screencapture | failed ("could not create image from window"), as the builder reported; the in-process composite was used | same |
 
-The screenshots in `port/hud/screenshots/` match the claims. They show:
+The screenshots (not kept in the repository) match the claims. They show:
 - top-left placement, 6 pt margin, small monospaced text on a translucent backing;
 - amber only on the frame-time part (injected hitch) and the memory part (injected pressure level);
 - the one-line title mode;
