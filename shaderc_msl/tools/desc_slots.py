@@ -15,6 +15,8 @@ the library loudly.
   desc_slots.py rewrite IN.metal OUT.metal [--window 1|2]
   desc_slots.py probetest OUTDIR [--keys N] [--real KEYS_FILE] MSL...   rewritten lookups (compiled as C++) against
                                                                        the CPU SlotTable, random and real keys
+  desc_slots.py gputest OUTDIR [--keys N] [--real KEYS_FILE] MSL...     the same lookups as Metal kernels on the GPU
+                                                                       (desc_slots_gputest, through tmem_slot.sh)
 """
 import os
 import random
@@ -401,21 +403,75 @@ def probetest(outdir, msl_paths, keys_n, real, gen_bin=None):
     return 1 if bad else 0
 
 
+GPU_KERNEL = """
+kernel void k%(n)d(const device uint* keys [[buffer(0)]], const device TableBlock& t [[buffer(1)]],
+                  device uint* out [[buffer(2)]], constant uint& nk [[buffer(3)]], uint i [[thread_position_in_grid]])
+{
+    if (i >= nk)
+    {
+        return;
+    }
+    const device uint* k = keys + 9u * i;
+    out[i] = %(fn)s(k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], t);
+}
+"""
+
+
+def gputest(outdir, msl_paths, keys_n, real, gen_bin, probe_bin):
+    """Every distinct rewritten lookup (both windows) compiled by Metal and run on the GPU over the generator's tables."""
+    import gzip
+    os.makedirs(outdir, exist_ok=True)
+    shapes = {}
+    for p in msl_paths:
+        text = gzip.open(p, "rt").read() if p.endswith(".gz") else open(p).read()
+        for window in (1, 2):
+            t = rewrite(text, window)[0] if FNV_BASIS in text else text
+            for fn in lookup_functions(t):
+                shapes.setdefault(re.sub(r"\b_\d+(_mspeed)?\b", "_", fn), fn)
+    src = ["#include <metal_stdlib>", "using namespace metal;", "struct TableBlock", "{", "    uint _m0[1];", "};"]
+    names = []
+    for n, fn in enumerate(shapes.values()):
+        name = re.match(r"uint (\w+)\(", fn).group(1)
+        body = re.sub(r"(?:const )?device \w+& ", "const device TableBlock& ", fn, count=1)
+        body = body.replace("uint " + name + "(", "static uint lk%d(" % n, 1)
+        src.append(body)
+        src.append(GPU_KERNEL % {"n": n, "fn": "lk%d" % n})
+        names.append("k%d" % n)
+    sp = os.path.join(outdir, "gputest.metal")
+    open(sp, "w").write("\n".join(src) + "\n")
+    slot = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmem_slot.sh")
+    bad = 0
+    for seed in (1, 2, 3):
+        d = os.path.join(outdir, "gdump%d" % seed)
+        r = subprocess.run([gen_bin, str(keys_n), str(seed), d] + ([real] if real else []), capture_output=True, text=True)
+        print(r.stdout.strip(), flush=True)
+        bad += r.returncode != 0
+        r = subprocess.run([slot, probe_bin, sp, d] + names, capture_output=True, text=True)
+        print(r.stdout.strip(), flush=True)
+        bad += r.returncode != 0
+        os.remove(d)
+    print("gputest: %d shapes x 3 tables on the GPU, %s" % (len(shapes), "0 failed" if not bad else "%d FAILED" % bad))
+    return 1 if bad else 0
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["rewrite", "probetest"])
+    ap.add_argument("cmd", choices=["rewrite", "probetest", "gputest"])
     ap.add_argument("args", nargs="+")
     ap.add_argument("--window", type=int, default=2)
     ap.add_argument("--keys", type=int, default=50000)
     ap.add_argument("--real", default=None)
     ap.add_argument("--gen", default=None)
+    ap.add_argument("--probe", default=None)
     a = ap.parse_args()
     if a.cmd == "rewrite":
         text, n = rewrite(open(a.args[0]).read(), a.window)
         open(a.args[1], "w").write(text)
         print("desc_slots: %d lookup functions rewritten" % n)
         return 0
+    if a.cmd == "gputest":
+        return gputest(a.args[0], a.args[1:], a.keys, a.real, a.gen, a.probe)
     return probetest(a.args[0], a.args[1:], a.keys, a.real, a.gen)
 
 

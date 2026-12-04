@@ -1164,4 +1164,30 @@ std::string memory_detail(gpu::Device* device, unsigned max_labels) {
     return out;
 }
 
+bool texture_layout(gpu::Texture* texture, TextureLayout& out) {
+    auto* mt = dynamic_cast<MetalTexture*>(texture);
+    if (!mt) return false;
+    id<MTLTexture> t = mt->mtl();
+    out.pixel_format = std::uint32_t(t.pixelFormat);
+    out.texture_type = std::uint32_t(t.textureType);
+    out.width = std::uint32_t(t.width);
+    out.height = std::uint32_t(t.height);
+    out.depth = std::uint32_t(t.depth);
+    out.mip_levels = std::uint32_t(t.mipmapLevelCount);
+    out.array_length = std::uint32_t(t.arrayLength);
+    out.sample_count = std::uint32_t(t.sampleCount);
+    const MTLTextureSwizzleChannels s = t.swizzle;
+    out.swizzle[0] = std::uint8_t(s.red), out.swizzle[1] = std::uint8_t(s.green);
+    out.swizzle[2] = std::uint8_t(s.blue), out.swizzle[3] = std::uint8_t(s.alpha);
+    const FormatInfo& fi = mt->format().info;
+    out.block_bytes = fi.block_bytes;
+    out.block_dim = fi.block_dim ? fi.block_dim : 1;
+    out.depth_format = fi.depth;
+    out.stencil_format = fi.stencil;
+    out.view = t.parentTexture != nil;
+    out.parent_level = std::uint32_t(t.parentRelativeLevel);
+    out.parent_slice = std::uint32_t(t.parentRelativeSlice);
+    return true;
+}
+
 }  // namespace gta6rt::metal

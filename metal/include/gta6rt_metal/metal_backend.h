@@ -74,4 +74,17 @@ std::uint64_t encoder_resource_uses(gpu::Device* device);
 // allocated size that no backend category holds (pipeline code, libraries, encoder memory).
 std::string memory_detail(gpu::Device* device, unsigned max_labels = 12);
 
+// The Metal texture behind `texture` (a view's own, not its parent's): what an offline copy of its bytes needs to be
+// rebuilt as the same texture. False for a texture of another backend.
+struct TextureLayout {
+    std::uint32_t pixel_format = 0;  // MTLPixelFormat
+    std::uint32_t texture_type = 0;  // MTLTextureType
+    std::uint32_t width = 0, height = 0, depth = 0, mip_levels = 0, array_length = 0, sample_count = 0;
+    std::uint8_t swizzle[4] = {2, 3, 4, 5};  // MTLTextureSwizzle of red, green, blue, alpha
+    std::uint32_t block_bytes = 0, block_dim = 1;
+    bool depth_format = false, stencil_format = false, view = false;
+    std::uint32_t parent_level = 0, parent_slice = 0;
+};
+bool texture_layout(gpu::Texture* texture, TextureLayout& out);
+
 }  // namespace gta6rt::metal

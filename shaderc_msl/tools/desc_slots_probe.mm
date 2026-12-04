@@ -256,6 +256,10 @@ int main(int argc, char** argv) {
                         }
                         [all writeToFile:[NSString stringWithFormat:@"%@.%@.out", prefix, path.lastPathComponent] atomically:YES];
                     }
+                    if (NSString* prefix = job[@"out_prefix"]; prefix && trace) {
+                        NSString* p = [NSString stringWithFormat:@"%@.%@.trace", prefix, path.lastPathComponent];
+                        [[NSData dataWithBytesNoCopy:trace.contents length:trace.length freeWhenDone:NO] writeToFile:p atomically:YES];
+                    }
                     continue;
                 }
                 id<MTLFunction> f = lib ? [lib newFunctionWithName:job[@"entry"] ?: @"main0"] : nil;

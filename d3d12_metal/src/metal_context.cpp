@@ -1,4 +1,5 @@
 #include "metal_context.h"
+#include "metal_capture.h"
 #include "present_dump.h"
 #include "vulkan_gpu_labels.h"
 #include "gfx10_descriptors.h"
@@ -724,6 +725,7 @@ ReplayResult MetalQueue::execute_now(std::span<const CommandList* const> lists, 
     recorded.reserve(lists.size());
     std::vector<label::Write> labels;
     std::vector<std::unique_ptr<gpu::Buffer>> temps;
+    capture::drop_completions();
     for (std::size_t i = 0; i < lists.size(); ++i) {
         gpu::CommandList* out = list_slot(i);
         if (!out) return ReplayResult::unsupported;
@@ -749,6 +751,8 @@ ReplayResult MetalQueue::execute_now(std::span<const CommandList* const> lists, 
         return ReplayResult::unsupported;
     }
     *ticket = mark_progress();
+    for (capture::Completion& f : capture::take_completions())
+        progress_->on_completion(*ticket, [f = std::move(f)] { f(true); });
     if (!labels.empty()) {
         const gpu::ClockCalibration cal = queue_->clock_calibration();
         progress_->on_completion(*ticket, [labels = std::move(labels), cal] {

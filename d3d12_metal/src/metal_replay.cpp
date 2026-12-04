@@ -4,6 +4,7 @@
 
 #include "metal_formats.h"
 #include "metal_context.h"
+#include "metal_capture.h"
 #include "metal_rt_alias.h"
 #include "present_dump.h"
 #include "gfx10_descriptors.h"
@@ -1122,6 +1123,11 @@ private:
         std::string file = label.substr(0, label.find(' '));
         std::replace(file.begin(), file.end(), '/', '_');
         file = cfg.dir + "/" + file + "_" + std::to_string(index) + ".cap";
+        if (capture::cs_textures_on()) {
+            std::vector<capture::Span> spans;
+            for (std::size_t r = 0; r < tables; ++r) spans.push_back({regions[r].bytes.data(), regions[r].bytes.size()});
+            capture_textures(spans, file.substr(0, file.size() - 4) + ".tex");
+        }
         struct Staged {
             std::size_t region;
             std::unique_ptr<gpu::Buffer> buffer;
@@ -1194,6 +1200,103 @@ private:
         };
         if (on_gpu) std::thread(std::move(write)).detach();
         else write();
+    }
+
+    // capture::plan_textures over `tables`, copied on the GPU here (before the dispatch or draw), written to `path`.
+    void capture_textures(const std::vector<capture::Span>& tables, const std::string& path) {
+        std::shared_ptr<capture::TexJob> job = capture::plan_textures(context_.gpu(), tables);
+        if (job->readback) {
+            barrier_all(d3d12_state::unordered_access, d3d12_state::copy_source);
+            capture::record_texture_copies(out_, *job);
+            barrier_all(d3d12_state::copy_source, d3d12_state::unordered_access);
+        }
+        capture::after_gpu([job, path](bool done) { capture::finish_textures(job, path, done); });
+    }
+
+    // GTA6RT_METAL_MS_CAPTURE (metal_capture.h): one draw of a listed mesh pipeline, everything it reads copied on the
+    // GPU right before it. `a`: its indirect arguments (the first records and the count word are copied too).
+    void ms_capture(const Draw& draw, const MetalGraphicsPipeline& p, const IndirectDrawArgs* a) {
+        const capture::Taken taken = capture::mesh_take(p.name);
+        if (taken.index < 0) return;
+        auto c = std::make_shared<capture::MeshCapture>();
+        c->label = p.name;
+        c->path = capture::file_stem(capture::mesh_config().dir, taken.name, taken.index);
+        c->user_data = draw.user_data;
+        c->grid = {draw.count, draw.instances, draw.first};
+        c->indirect = a != nullptr;
+        c->split = p.split;
+        c->code_base = p.code_base;
+        c->tables = capture::collect_regions(
+            draw.user_data, c->regions, 16ull << 20, 256ull << 20,
+            [&](std::uint64_t va, std::uint64_t bytes) {
+                std::uint64_t n = bytes, off = 0;
+                gpu::Buffer* b = nullptr;
+                return context_.buffer_at(va, n, b, off) && b && n >= bytes;
+            },
+            [&](std::uint64_t va, std::uint8_t* to, std::uint64_t bytes) {
+                mach_vm_size_t got = 0;
+                return read_va(va, to, bytes) ||
+                       (mach_vm_read_overwrite(mach_task_self(), va, bytes, mach_vm_address_t(to), &got) == KERN_SUCCESS &&
+                        got == bytes);
+            });
+        std::uint64_t at = 0;
+        for (capture::Region& r : c->regions)
+            if (r.staged >= 0) r.staged = std::int64_t(at), at += (r.size + 255) & ~255ull;
+        Resolved args, count;
+        if (a) {
+            c->stride = a->stride, c->max_count = a->max_count, c->has_count = a->count_buffer != 0;
+            c->args_bytes = std::uint32_t(std::min<std::uint64_t>(std::uint64_t(a->stride) * std::min(a->max_count, 16u), 4096));
+            if (c->args_bytes && buffer_of(a->argument_buffer, a->argument_offset, c->args_bytes, args))
+                c->args_staged = std::int64_t(at), at += (c->args_bytes + 255) & ~255ull;
+            if (a->count_buffer && buffer_of(a->count_buffer, a->count_offset, 4, count))
+                c->count_staged = std::int64_t(at), at += 256;
+        }
+        std::uint64_t bytes = 0;
+        for (const capture::Region& r : c->regions) bytes += r.size;
+        bytes += c->args_bytes;
+        if (bytes > capture::inflight_cap())
+            return capture::mesh_give_back(taken, "larger than GTA6RT_METAL_CAPTURE_INFLIGHT_MB", false);
+        if (!capture::reserve(bytes)) return capture::mesh_give_back(taken, "GTA6RT_METAL_CAPTURE_TOTAL_MB reached", false);
+        if (!capture::enter_flight(bytes)) {
+            capture::unreserve(bytes);
+            return capture::mesh_give_back(taken, "GTA6RT_METAL_CAPTURE_INFLIGHT_MB held by captures not yet written", true);
+        }
+        c->reserved = bytes;
+        if (at) {
+            gpu::BufferDesc bd;
+            bd.size = at;
+            bd.memory = gpu::MemoryKind::readback;
+            bd.usage = gpu::usage::copy;
+            bd.label = "mesh capture";
+            std::unique_ptr<gpu::Buffer> rb = context_.gpu().create_buffer(bd);
+            if (!rb || !rb->cpu_pointer()) {
+                capture::unreserve(bytes);
+                capture::leave_flight(bytes);
+                return capture::mesh_give_back(taken, "no readback buffer", false);
+            }
+            c->readback = std::move(rb);
+        }
+        if (capture::mesh_config().textures) {
+            std::vector<capture::Span> spans;
+            for (std::uint32_t r = 0; r < c->tables; ++r) spans.push_back({c->regions[r].bytes.data(), c->regions[r].bytes.size()});
+            c->tex = capture::plan_textures(context_.gpu(), spans);
+        } else {
+            std::lock_guard lock(capture::hooks().mutex);
+            if (capture::hooks().info) c->info = capture::hooks().info();
+        }
+        if (c->tex) c->info = c->tex->info;
+        barrier_all(d3d12_state::unordered_access, d3d12_state::copy_source);
+        for (const capture::Region& r : c->regions) {
+            if (r.staged < 0) continue;
+            std::uint64_t n = r.size, off = 0;
+            gpu::Buffer* b = nullptr;
+            if (context_.buffer_at(r.va, n, b, off) && b) out_.copy_buffer(c->readback.get(), std::uint64_t(r.staged), b, off, r.size);
+        }
+        if (c->args_staged >= 0) out_.copy_buffer(c->readback.get(), std::uint64_t(c->args_staged), args.buffer, args.offset, c->args_bytes);
+        if (c->count_staged >= 0) out_.copy_buffer(c->readback.get(), std::uint64_t(c->count_staged), count.buffer, count.offset, 4);
+        if (c->tex) capture::record_texture_copies(out_, *c->tex);
+        barrier_all(d3d12_state::copy_source, d3d12_state::unordered_access);
+        capture::after_gpu([c](bool done) { capture::finish_mesh(c, done); });
     }
 
     // GTA6RT_METAL_STALE_PROBE=<part of a pipeline name>[,...] (diagnostic): the T#s in the first 256 bytes of each
@@ -1582,6 +1685,8 @@ private:
             return v && *v == '1';
         }();
         if (traced && dump_before) dump_target(draw, p);
+        static const bool ms_capture_on = capture::mesh_on();
+        if (ms_capture_on && p.mesh) ms_capture(draw, p, nullptr);
         if (p.mesh) out_.draw_mesh(draw.count, draw.instances, draw.first);
         else if (draw.indexed) out_.draw_indexed(draw.count, draw.instances, draw.first, draw.base_vertex, draw.first_instance);
         else out_.draw(draw.count, draw.instances, draw.first, draw.first_instance);
@@ -1628,6 +1733,8 @@ private:
         dump_indirect_args(a, p);
         if (p.mesh && context_.gpu_debug() && p.name && std::strstr(p.name, "MS_VS_TransformD_c5fd36bb"))
             context_.gpu_debug()->note_table_slot(draw.user_data[9], 0x80);
+        static const bool ms_capture_on = capture::mesh_on();
+        if (ms_capture_on && p.mesh) ms_capture(draw, p, &a);
         out_.execute_indirect(d);
         st.draws.fetch_add(1, std::memory_order_relaxed);
         if (SceneProbe* s = context_.scene(); s && s->check_armed()) note_check_args(*s, a, p);

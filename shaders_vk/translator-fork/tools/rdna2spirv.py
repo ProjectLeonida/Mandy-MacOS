@@ -45,6 +45,7 @@ import wave_uniform  # noqa: E402  (translator-fork)
 import speckle_fix  # noqa: E402  (translator-fork)
 import wround_halves  # noqa: E402  (translator-fork)
 import lanes_in_thread  # noqa: E402  (translator-fork)
+import lanes_cs  # noqa: E402  (translator-fork)
 import wave64_halves  # noqa: E402
 import spirv_loop_guard  # noqa: E402
 
@@ -18398,7 +18399,8 @@ def translate(path):
         insns = [i for i in insns if base_op(i["op"]) != "s_swappc_b64"]
     user_limit = g.cs["user"] if g.cs else USER_SGPRS
     sys_sgprs = (3,) if stage in ("ms", "gs") else ()
-    if WAVE64_EMULATE and g.wave64 and stage in ("cs", "ms") and not lanes_in_thread.wants_native(stage, g.wave64):
+    if WAVE64_EMULATE and g.wave64 and stage in ("cs", "ms") and not lanes_in_thread.wants_native(stage, g.wave64) \
+            and not lanes_cs.wants_native(stage, g.wave64):
         g.emulate = True
         size = (g.cs or g.ms)["size"]
         g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
@@ -19748,6 +19750,7 @@ def main():
     speckle_fix.add_arguments(ap)
     wround_halves.add_arguments(ap)
     lanes_in_thread.add_arguments(ap)
+    lanes_cs.add_arguments(ap)
     ap.add_argument("--uniform-votes", action="store_true",
                     help="translator-fork: under --wave64-emulate, in workgroups of whole waves, a vote over a lane mask "
                          "whose bit is the same in all 64 lanes and a v_readfirstlane/v_readlane of a VGPR that is the "
@@ -19840,6 +19843,7 @@ def main():
     speckle_fix.configure(a)
     wround_halves.configure(a)
     lanes_in_thread.configure(a)
+    lanes_cs.configure(a)
     wave64_emulate_opt.BARRIER_TAIL = a.barrier_tail
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback
@@ -19963,6 +19967,11 @@ def main():
                 lanes_in_thread.rewrite_file(sv)
             except lanes_in_thread.Refused as e:
                 r = subprocess.CompletedProcess(["lanes_in_thread"], 1, "", "lanes-in-thread: " + str(e))
+        if r.returncode == 0 and lanes_cs.wants_native(translate.last_gen.stage, translate.last_gen.wave64):
+            try:
+                lanes_cs.rewrite_file(sv)
+            except lanes_in_thread.Refused as e:
+                r = subprocess.CompletedProcess(["lanes_cs"], 1, "", "lanes-in-thread-cs: " + str(e))
         if r.returncode == 0:
             valid += 1
             try:
@@ -19972,6 +19981,8 @@ def main():
                 meta[name] = {"error": f"{type(e).__name__}: {e}"}
             if lanes_in_thread.wants_native(translate.last_gen.stage, translate.last_gen.wave64):
                 lanes_in_thread.note_meta(meta[name])
+            if lanes_cs.wants_native(translate.last_gen.stage, translate.last_gen.wave64):
+                lanes_cs.note_meta(meta[name])
         else:
             if not write_asm:
                 with open(sa, "w", encoding="utf-8", newline="\n") as f:

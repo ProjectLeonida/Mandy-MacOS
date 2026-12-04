@@ -60,6 +60,7 @@
 #include "../src/metal_rt_alias.h"
 #include "../src/metal_formats.h"
 #include "../src/metal_shaders.h"
+#include "../src/metal_capture.h"
 #include "pcache.h"
 #include "upscale.h"
 #include <gta6rt_metal/metal_backend.h>
@@ -1531,6 +1532,8 @@ class Resource;
 struct DeviceState;
 // `why`, when given, says what refused a T#: the first refusals are logged with their words (scan_console_slots).
 TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWords& words, const char** why = nullptr);
+// metal_capture.h: what the layer binds for a T# key and which table generation is live, for the opt-in captures.
+void install_capture_hooks(DeviceState& device);
 struct TitleTexture;  // a texture the title keeps in its own memory (TitleTexture, after Resource)
 
 // The first refused T#s of each reason, with where they sit in the heap and their words, and counts of the
@@ -11220,6 +11223,27 @@ bool twin_wanted(const Resource& r, const leonida::gfx10::Image& image) {
 }
 std::atomic<std::uint64_t> g_twin_binds{0}, g_twin_wanted{0};
 
+void install_capture_hooks(DeviceState& device) {
+    leonida::capture::install(
+        [&device](const std::vector<leonida::capture::Key>& keys, std::vector<leonida::capture::ImageView>& out) {
+            std::lock_guard lock(device.descriptor_mutex);
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                const auto it = device.image_entries.find(keys[i]);
+                if (it == device.image_entries.end()) continue;
+                const auto& e = it->second;
+                out[i] = {e.sampled, e.storage, e.index, std::uint32_t(e.dimension), e.sampled_class, e.address};
+            }
+        },
+        [&device] {
+            leonida::capture::BindlessInfo info;
+            if (!device.bindless) return info;
+            info.generation = device.bindless->stats().generations;
+            info.table_kind = device.bindless->slot_kind() ? 1 : 0;
+            info.hash_kind = std::uint32_t(device.bindless->table().hash_kind());
+            return info;
+        });
+}
+
 TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWords& words, const char** why) {
     namespace g = leonida::gfx10;
     const auto refuse = [why](const char* reason) {
@@ -11869,6 +11893,7 @@ public:
         state_.bindless = std::make_unique<leonida::MetalBindless>(*state_.gpu, *state_.context);
         if (!state_.bindless->ok()) std::fprintf(stderr, "[rt] d3d12-metal: set 0 could not be created\n");
         state_.context->set_bindless_prepare([this] { return state_.bindless && state_.bindless->flush(); });
+        if (leonida::capture::mesh_on() || leonida::capture::cs_textures_on()) install_capture_hooks(state_);
         state_.upload_queue = std::make_unique<leonida::MetalQueue>(*state_.context, leonida::gpu::QueueType::direct,
                                                                     "d3d12-metal uploads");
         {
