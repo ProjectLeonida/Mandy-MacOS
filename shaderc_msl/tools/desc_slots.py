@@ -27,7 +27,7 @@ import sys
 FNV_BASIS = "2166136261u"
 MAGIC = 0x32544C53
 MUL = (0x9E3779B1, 0x85EBCA77, 0xC2B2AE3D, 0x27D4EB2F, 0x165667B1, 0xD3A2646D, 0xFD7046C5, 0xB55A4F09)
-VERSION = 1
+VERSION = 2
 M32 = 0xFFFFFFFF
 
 _SIG = re.compile(r"^uint (\w+)\(((?:uint \w+, ){7}uint \w+), ((?:const )?device \w+& (\w+))\)$")
@@ -260,10 +260,14 @@ def lookup_spans(text):
     return spans
 
 
-def rewrite(text, window=2):
-    """Returns (text, sites). Raises when a module holds an FNV basis this pass cannot rewrite."""
+def rewrite(text, window=2, noinline=None):
+    """Returns (text, sites). Raises when a module holds an FNV basis this pass cannot rewrite. `noinline` (None: only
+    in a mesh library) turns an always_inline lookup into a called one: on the four lanes-form mesh rows that was 6-24%
+    faster on the hit path than inlining it at every one of ~130 call sites; on a compute gather it was slower."""
     if window not in (1, 2):
         raise ValueError("window 1 or 2")
+    if noinline is None:
+        noinline = "[[mesh]]" in text
     spans = lookup_spans(text)
     out, at = [], 0
     for start, body, end, m in spans:
@@ -273,7 +277,12 @@ def rewrite(text, window=2):
         if not is_lookup(fn):
             raise RuntimeError("desc_slots: %s does not answer as a table lookup" % m.group(1))
         a = re.findall(r"uint (\w+)", m.group(2))
-        out.append(text[at:body])
+        head = text[at:body]
+        if noinline:
+            pre = "static inline __attribute__((always_inline))\n"
+            if head[: start - at].endswith(pre):
+                head = head[: start - at - len(pre)] + "static __attribute__((noinline))\n" + head[start - at:]
+        out.append(head)
         out.append(body_text(a, m.group(4), window) + "\n")
         at = end
     out.append(text[at:])

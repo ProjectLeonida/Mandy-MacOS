@@ -7,7 +7,8 @@ with the first variant.
   desc_slots_ab.py mesh WORK NAME [--vars lit,litf,lits,...] [--inputs zero,fol_a,fol_a+hit] [--groups G] [--reps R]
   desc_slots_ab.py ps WORK NAME OVERLAY [--vars ...] [--inputs zero,fol_c,fol_c+hit] [--draws D] [--reps R]
 Variants: lit (the row as it is), litf (fmix32), lits (desc_slots), lits1 (desc_slots, one-slot window), litsnm
-(desc_slots, hash_memo wrapper calls the lookup directly). NAME+hit inputs: the table holds the keys the shipped row
+(desc_slots, hash_memo wrapper calls the lookup directly), litsni / litsin (desc_slots with the lookup called /
+inlined; lits: the pass's choice, called in mesh libraries). NAME+hit inputs: the table holds the keys the shipped row
 looked up on that heap (a trace run) on top of a real world table's keys (build/ten-x86_64/ten-c.keys), indices 1..15.
 Results: WORK/ab.jsonl.
 """
@@ -39,7 +40,8 @@ SS.MY_INPUTS = os.path.join(TREE, "inputs")
 LANES = os.path.join(SS.PORT, "build", "r15-wave64-x86_64", "final", "overlay.tsv")
 BACKGROUND = os.path.join(SS.PORT, "build", "ten-x86_64", "ten-c.keys")
 TABLES_BIN = os.path.join(TREE, "mt", "slots_tables")
-KIND = {"lit": "fnv1a", "litf": "fmix32", "lits": "slots", "lits1": "slots", "litsnm": "slots"}
+KIND = {"lit": "fnv1a", "litf": "fmix32", "lits": "slots", "lits1": "slots", "litsnm": "slots", "litsni": "slots",
+        "litsin": "slots"}
 
 
 def never_pairs():
@@ -73,6 +75,10 @@ def variant(msl, key):
         return nomemo(t) if key == "litsnm" else t
     if key == "lits1":
         return D.rewrite(msl, 1)[0]
+    if key == "litsni":
+        return D.rewrite(msl, 2, noinline=True)[0]
+    if key == "litsin":
+        return D.rewrite(msl, 2, noinline=False)[0]
     raise ValueError(key)
 
 
