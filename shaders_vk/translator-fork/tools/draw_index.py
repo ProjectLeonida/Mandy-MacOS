@@ -256,10 +256,12 @@ class Analysis:
         d = a[0]
         if op == "v_writelane_b32" and d.get("k") == "vgpr" and len(a) >= 3 and a[2].get("k") == "imm":
             return
-        if op.startswith(("v_movrel", "v_swap", "v_permlane")) or d.get("k") == "vlist":
+        if op.startswith(("v_movreld", "v_movrelsd")) or d.get("k") == "vlist":
             regs = None
         elif d.get("k") == "vgpr":
-            regs = range(d["r"], d["r"] + d.get("n", 1))
+            regs = set(range(d["r"], d["r"] + d.get("n", 1)))
+            if op.startswith("v_swap") and len(a) > 1 and a[1].get("k") == "vgpr":
+                regs |= set(range(a[1]["r"], a[1]["r"] + a[1].get("n", 1)))
         else:
             return
         dead = [k for k in st if isinstance(k, tuple) and (regs is None or k[1] in regs)]

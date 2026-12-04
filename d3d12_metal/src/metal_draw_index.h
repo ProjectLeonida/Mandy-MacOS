@@ -45,7 +45,25 @@ struct Slot {
 struct Layout {
     std::uint32_t hash = 0;
     std::vector<Slot> slots;
+    std::vector<std::uint32_t> uds;  // the user-data words the programs read
+    bool code = false;               // a program reads the code base
 };
+
+// The user-data words and code-base use of a layout's programs (a draw whose such words equal the last draw's of the
+// same layout, in the same list, gets the same words).
+inline void note_inputs(Layout& l) {
+    std::vector<bool> used(32, false);
+    for (const Slot& s : l.slots)
+        for (const auto& p : s.progs)
+            for (std::size_t i = 0; i < p.size();) {
+                const std::uint32_t op = p[i];
+                if (op == ud && p[i + 1] < 32) used[p[i + 1]] = true;
+                if (op == cb) l.code = true;
+                i += op == c || op == ud ? 2 : op == cb || op == ld || op == bld ? 3 : 1;
+            }
+    for (std::uint32_t k = 0; k < 32; ++k)
+        if (used[k]) l.uds.push_back(k);
+}
 
 inline std::int64_t sext48(std::uint64_t v) {
     v &= (1ull << 48) - 1;
@@ -209,6 +227,7 @@ public:
     }
 
     std::atomic<std::uint64_t> draws{0}, stages{0}, slots{0}, hits{0}, misses{0}, unreadable{0}, cached{0}, ns{0};
+    std::atomic<std::uint64_t> repeats{0};
 
     void report() {
         const auto now = std::chrono::steady_clock::now();
@@ -216,10 +235,11 @@ public:
         if (now - last_ < std::chrono::seconds(10)) return;
         last_ = now;
         const std::uint64_t d = draws.load(), s = slots.load();
-        std::fprintf(stderr, "[rt] d3d12-metal: draw index: %llu draws/dispatches, %llu stages, %llu slots (%llu found, "
-                             "%llu not in the table, %llu unreadable: hashed; %llu from the list's cache), %.0f ns a draw "
-                             "(%zu shaders in the table)\n",
+        std::fprintf(stderr, "[rt] d3d12-metal: draw index: %llu draws/dispatches, %llu stages (%llu as the list's last draw "
+                             "of the layout), %llu slots (%llu found, %llu not in the table, %llu unreadable: hashed; "
+                             "%llu from the list's cache), %.0f ns a draw (%zu shaders in the table)\n",
                      static_cast<unsigned long long>(d), static_cast<unsigned long long>(stages.load()),
+                     static_cast<unsigned long long>(repeats.load()),
                      static_cast<unsigned long long>(s), static_cast<unsigned long long>(hits.load()),
                      static_cast<unsigned long long>(misses.load()), static_cast<unsigned long long>(unreadable.load()),
                      static_cast<unsigned long long>(cached.load()), d ? double(ns.load()) / double(d) : 0.0,
@@ -259,6 +279,7 @@ private:
                     ++bad;
                     continue;
                 }
+                note_inputs(l);
                 layouts_.emplace(f[0], std::move(l));
             }
         }
@@ -287,15 +308,26 @@ struct Stages {
     std::array<const Layout*, 5> by_stage{};
 };
 
-// One list's replay: pipelines seen, and keys already resolved (the table at this submission's flush is what its
-// GPU lookups see; one answer a key for the list).
+// One list's replay: pipelines seen, memory already read and keys already resolved (a list's memory does not change
+// while it is replayed, and the table at this submission's flush is what its GPU lookups see).
 class Encoder {
 public:
     template <class Out, class Read, class Lookup>
     void encode(Out& out, const char* name, bool compute, bool mesh, bool split, const std::uint32_t* user,
-                std::uint64_t code_base, Read&& read, Lookup&& lookup) {
+                std::uint64_t code_base, Read&& raw_read, Lookup&& lookup) {
         Table& t = Table::get();
         const auto t0 = std::chrono::steady_clock::now();
+        auto read = [&](std::uint64_t va, std::uint32_t* to, std::uint32_t n) {
+            const std::uint64_t k = va | (std::uint64_t(n) << 56);
+            auto it = reads_.find(k);
+            if (it == reads_.end()) {
+                Block b;
+                b.ok = n <= 8 && raw_read(va, b.w.data(), n);
+                it = reads_.emplace(k, b).first;
+            }
+            if (it->second.ok) std::memcpy(to, it->second.w.data(), 4ull * n);
+            return it->second.ok;
+        };
         const Stages& st = stages(name ? name : "", compute, mesh, split);
         std::uint32_t used = 0;
         for (std::uint32_t stage = 0; stage < 5; ++stage) {
@@ -303,6 +335,16 @@ public:
             if (!l) {
                 if (set_[stage]) out.set_draw_index(stage, {});
                 set_[stage] = false;
+                cur_[stage].clear();
+                continue;
+            }
+            Last& last = memo_[l];
+            bool same = last.valid && (!l->code || last.code_base == code_base);
+            for (std::size_t i = 0; same && i < l->uds.size(); ++i) same = last.uds[i] == user[l->uds[i]];
+            if (same) {
+                put(out, stage, last.words);
+                ++used;
+                t.repeats.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             words_.assign(1 + l->slots.size(), kNone);
@@ -334,8 +376,12 @@ public:
                 }
             }
             t.slots.fetch_add(l->slots.size(), std::memory_order_relaxed);
-            out.set_draw_index(stage, words_);
-            set_[stage] = true;
+            last.valid = true;
+            last.code_base = code_base;
+            last.uds.resize(l->uds.size());
+            for (std::size_t i = 0; i < l->uds.size(); ++i) last.uds[i] = user[l->uds[i]];
+            last.words = words_;
+            put(out, stage, words_);
             ++used;
         }
         t.draws.fetch_add(1, std::memory_order_relaxed);
@@ -347,6 +393,13 @@ public:
     }
 
 private:
+    template <class Out>
+    void put(Out& out, std::uint32_t stage, const std::vector<std::uint32_t>& w) {
+        if (set_[stage] && cur_[stage] == w) return;
+        out.set_draw_index(stage, w);
+        cur_[stage] = w;
+        set_[stage] = true;
+    }
     const Stages& stages(const char* name, bool compute, bool mesh, bool split) {
         if (last_ && last_name_ == name && last_->name == name) return *last_;
         if (const auto p = by_ptr_.find(name); p != by_ptr_.end() && p->second->name == name) {
@@ -388,9 +441,21 @@ private:
     const Stages* last_ = nullptr;
     const char* last_name_ = nullptr;
     std::unordered_map<std::array<std::uint32_t, 8>, std::uint32_t, KeyHash> cache_;
+    struct Block {
+        std::array<std::uint32_t, 8> w{};
+        bool ok = false;
+    };
+    std::unordered_map<std::uint64_t, Block> reads_;
+    struct Last {
+        bool valid = false;
+        std::uint64_t code_base = 0;
+        std::vector<std::uint32_t> uds, words;
+    };
+    std::unordered_map<const Layout*, Last> memo_;
     std::vector<std::array<std::uint32_t, 8>> keys_;
     std::vector<std::uint32_t> at_, found_, words_;
     std::array<bool, 5> set_{};
+    std::array<std::vector<std::uint32_t>, 5> cur_;
 };
 
 }  // namespace leonida::draw_index

@@ -8,6 +8,7 @@ programs of its words (index.json "draw_index"). This module evaluates those pro
 table as the GPU lookup does, and writes the push words.
 
   drawidx.py words META.json PUSH.json HEAP TABLE [--va0 V] [--code-base C]   print the draw-index words
+  drawidx.py table OUT.tsv INDEX.json...                                       the runtime table of the indexes' shaders
 """
 import json
 import mmap
@@ -268,8 +269,24 @@ def row_msl(spv_path, name, stage, store_row, msl_passes, tmp):
     return msl, applied, [p["pass"] for p in rpasses]
 
 
+def table_line(name, di):
+    """One line of the runtime's table (GTA6RT_METAL_DRAW_INDEX_TABLE): name, layout hash, the slots."""
+    return "%s\t%d\t%s\n" % (name, di["hash"], ";".join(di["slots"]))
+
+
 def main():
     a = sys.argv[1:]
+    if a[0] == "table":
+        import os
+        with open(a[1], "w") as f:
+            for path in a[2:]:
+                idx = json.load(open(path))
+                part = os.path.basename(os.path.dirname(os.path.abspath(path)))
+                for base, m in sorted(idx.items()):
+                    di = (m or {}).get("draw_index") if isinstance(m, dict) else None
+                    if di and di.get("hash") is not None and di["slots"]:
+                        f.write(table_line(("library/" + base) if part == "library" else base, di))
+        return
     if a[0] == "words":
         meta = json.load(open(a[1]))
         di = meta.get("draw_index", meta)

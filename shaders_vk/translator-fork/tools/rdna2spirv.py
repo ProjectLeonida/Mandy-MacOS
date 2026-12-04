@@ -13648,10 +13648,10 @@ class Gen:
             ptr = memo[("ptr",) + exprs[0][1:]]
             fw = [first]
             for i in range(1, n):
-                p, v = self.tmp(), self.tmp()
-                self.emit(f"{p} = OpAccessChain %_ptr_PSB_uint {ptr} {self.cu(i)}")
-                self.emit(f"{v} = OpLoad %uint {p} Aligned 4")
-                fw.append(v)
+                wp, wv = self.tmp(), self.tmp()
+                self.emit(f"{wp} = OpAccessChain %_ptr_PSB_uint {ptr} {self.cu(i)}")
+                self.emit(f"{wv} = OpLoad %uint {wp} Aligned 4")
+                fw.append(wv)
             fw += [self.cu(0xFFFFFFFF)] * (8 - n)
         else:
             fw = [self.di_expr(e, memo) for e in exprs]

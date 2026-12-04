@@ -1173,11 +1173,10 @@ private:
     void draw_index_words(const char* name, bool compute, bool mesh, bool split,
                           const std::array<std::uint32_t, 32>& user, std::uint64_t code_base) {
         if (!draw_index::Table::get().on()) return;
-        CaptureTitles titles;
         draw_index_.encode(
             out_, name, compute, mesh, split, user.data(), code_base,
             [&](std::uint64_t va, std::uint32_t* to, std::uint32_t n) {
-                return capture_read(va, reinterpret_cast<std::uint8_t*>(to), 4ull * n, titles);
+                return capture_read(va, reinterpret_cast<std::uint8_t*>(to), 4ull * n, draw_index_titles_);
             },
             [](const DescriptorKey* keys, std::size_t n, std::uint32_t* out) { MetalBindless::lookup_current(keys, n, out); });
     }
@@ -1266,6 +1265,7 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         bool loaded = false;
     };
+    CaptureTitles draw_index_titles_;  // GTA6RT_METAL_DRAW_INDEX: the title ranges, read once a list
     static std::uint64_t capture_pool(std::uint64_t va, std::uint64_t want, std::uint8_t* to) {
         std::uint64_t got = 0;
         for (int k = 0; got < want && k < 4096; ++k) {
@@ -1848,7 +1848,7 @@ private:
         if (f == Fate::metal_refused && why) gta6rt::pcache::note_refused(p.name, why);
         return f;
     }
-    // GTA6RT_METAL_MESH_NOWAIT=1 (off by default): direct mesh draws (DispatchMesh, as GTA6RT_XS_SLOT_129 forwards
+    // GTA6RT_METAL_MESH_NOWAIT (on by default, =0 off): direct mesh draws (DispatchMesh, as GTA6RT_XS_SLOT_129 forwards
     // them) never hold the submission thread for a compile. Before a list replays, every pipeline its direct mesh
     // draws name that has no Metal pipeline yet gets its compile started (in parallel on the backend's compile
     // threads instead of one at a time behind each draw's wait); such a draw whose pipeline is still compiling is
@@ -1856,7 +1856,7 @@ private:
     static bool mesh_nowait() {
         static const bool on = [] {
             const char* v = std::getenv("GTA6RT_METAL_MESH_NOWAIT");
-            return v && *v == '1';
+            return !(v && *v == '0');
         }();
         return on;
     }

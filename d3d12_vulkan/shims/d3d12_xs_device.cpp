@@ -2970,7 +2970,12 @@ const SlotSwitches& slot_switches() {
         s.copy_memory = one(kConsoleListCopyMemory);
         s.depth_bounds = one(kConsoleListDepthBounds);
         s.copy_resource = one(kConsoleListCopyResourceX);
-        s.dispatch = one(kConsoleListDispatchShaped);
+        {
+            // Direct DispatchMesh is forwarded by default (the console draws it; dropping it lost ~1,000 G-buffer
+            // draws a frame); GTA6RT_XS_SLOT_129=0 drops it again.
+            const char* v = std::getenv("GTA6RT_XS_SLOT_129");
+            s.dispatch = !(v && *v == '0');
+        }
         s.sync_top = one(kConsoleListSyncTop);
         s.sync_bottom = one(kConsoleListSyncBottom);
         s.sample_mask = one(kConsoleListSampleMask);
@@ -3475,8 +3480,14 @@ void slot_census(ListProxy* self, unsigned slot, std::uint64_t a1, std::uint64_t
     char dumps[400] = {};
     for (int i = 0; i < 5; ++i) {
 #ifdef LEONIDA_VULKAN_DEVICE
-        if (!floats) describe_slot_arg(self, words[i], kinds[i], sizeof kinds[i]);
-        if (!std::strncmp(kinds[i], "mapped", 6) || !std::strncmp(kinds[i], "object of this layer", 20))
+        // Naming a word reads memory at its value; a readable-range check has not been enough (a run died on a bus
+        // error in the system's shared region), so it is opt-in: GTA6RT_XS_CENSUS_DETAIL=1.
+        static const bool detail = [] {
+            const char* v = std::getenv("GTA6RT_XS_CENSUS_DETAIL");
+            return v && v[0] == '1';
+        }();
+        if (detail && !floats) describe_slot_arg(self, words[i], kinds[i], sizeof kinds[i]);
+        if (detail && (!std::strncmp(kinds[i], "mapped", 6) || !std::strncmp(kinds[i], "object of this layer", 20)))
             dump_slot_pointer(words[i], dumps, sizeof dumps);
 #endif
         if (!kinds[i][0]) std::snprintf(kinds[i], sizeof kinds[i], "-");
