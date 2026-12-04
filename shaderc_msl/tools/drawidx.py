@@ -218,12 +218,13 @@ def draw_words(meta_di, ud, read32, table, code_base=0, log=None):
     return out
 
 
-def row_msl(spv_path, name, stage, store_row, msl_passes, tmp, variants=None, sig_path=None, post=None):
+def row_msl(spv_path, name, stage, store_row, msl_passes, tmp, variants=None, sig_path=None, post=None, meta=None):
     """The MSL of a non-mesh row rebuilt from spv_path with the store row's recipe (the prepare options its CAS record
     lists) and then the row's MSL passes (mspeed_passes.PASSES), as cspeed_overlay / the psni rows build them.
     variants: {output variant code: None} of a pixel row that carries them; filled with each variant's compile result
     ("air", "text"), its MSL taken through the same passes and then post(text) (the caller applies its own to the base MSL); sig_path: the corpus SPIR-V (the DXBC
-    output signature sits beside it). Returns (msl, applied passes, prepare passes)."""
+    output signature sits beside it); meta: the CAS record of the row the layer uses (its prepare options), else the
+    store row's. Returns (msl, applied passes, prepare passes)."""
     import hashlib
     import os
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "d3d12_metal", "tools"))
@@ -232,7 +233,7 @@ def row_msl(spv_path, name, stage, store_row, msl_passes, tmp, variants=None, si
     import rehash_world as RW
     import shaderc_msl as R
     import spv
-    meta = MI.cas_meta(store_row, stage)
+    meta = meta or MI.cas_meta(store_row, stage)
     if not meta:
         raise RuntimeError("no CAS record for the store row")
     opts = RW.opts_of(meta)

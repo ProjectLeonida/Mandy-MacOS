@@ -11,11 +11,13 @@ recipe, as one overlay placed first, plus the draw-index table the layer reads (
                                    every site became direct), metal -c; resumable
   drawidx_world.py manifest WORK   WORK/prebuild.manifest.txt + WORK/catalog.tsv for prepare_shaders (rehash_world's)
   drawidx_world.py overlay WORK    WORK/overlay.tsv (keys "drawidx:"-prefixed), WORK/drawidx.tsv (the layer's table),
-                                   WORK/defaults-drawidx.txt (this overlay first, then the defaults manifest's lines),
+                                   WORK/defaults-drawidx.txt (this overlay first and WORK/arch as a tier when it exists, then
+                                   the defaults manifest's lines),
                                    WORK/report.json (sites, slots, classes by stage)
 A pixel row keeps every output variant (main0_o<code>) its source row has: each is rebuilt from the same SPIR-V with
 the same passes and linked into the library.
-Rows skipped (kept as shipped): no slot; split64 / mesh-as-compute / dual-source rows; hand-written
+Rows skipped (kept as shipped): vertex-stage rows (DRAWIDX_SKIP_STAGES, default "vs": rows of ms + vs wash the world out
+in 101 of 102 presents, ms rows alone in none; r26-diequiv); no slot; split64 / mesh-as-compute / dual-source rows; hand-written
 MSL overrides; and a row whose recipe, run on the corpus SPIR-V, does not give back the row's own kept MSL text.
 """
 import argparse
@@ -25,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -43,6 +46,7 @@ PY = os.environ.get("DRAWIDX_PY", "/opt/homebrew/bin/python3.14")
 MSL_PASSES = ["chain_segments", "chain_segments_all", "round_counts_simd", "barrier_tg_only", "simd_votes", "fp_inline",
               "hash_memo", "merge_typed_reads", "rfl_batch"]
 VERSION = "drawidx_world 1"
+SKIP_STAGES = set(os.environ.get("DRAWIDX_SKIP_STAGES", "vs").split(",")) - {""}
 
 
 class _Parts(dict):
@@ -129,7 +133,7 @@ def source_variants(row_info):
     return {c: None for p in json.load(open(meta)).get("passes", []) if p["pass"] == "output_variants" for c in p["codes"]}
 
 
-def row_text(spv_path, name, row_info, store_row, passes, tmp):
+def row_text(spv_path, name, row_info, store_row, passes, tmp, meta=None):
     """The row's recipe on one SPIR-V: (msl, pass names) or raises."""
     stage = store_row[2]
     if stage == "ms":
@@ -153,7 +157,7 @@ def row_text(spv_path, name, row_info, store_row, passes, tmp):
             names.append(MOP.PASS)
         out, info = MP.apply(msl, [p for p in passes if p in MP.PASSES])
         return out, names + [p for p in passes if p in MP.PASSES and out != msl]
-    msl, applied, rp = drawidx.row_msl(spv_path, name, stage, store_row, passes, tmp)
+    msl, applied, rp = drawidx.row_msl(spv_path, name, stage, store_row, passes, tmp, meta=meta)
     return msl, rp + applied
 
 
@@ -170,18 +174,96 @@ def compile_lib(msl, work, tmp, variants=None):
     return key, lib
 
 
+def rebuild(name, ri, spv, ctl_spv, tmp, di=None, audit=False):
+    """The row's recipe on one SPIR-V: the same code with and without the draw-index flag (di: the flagged translation's
+    meta, None for the no-flag audit). The prepare options come from the CAS record of the row the layer uses, else
+    from the store row's. Returns {msl, variants, names, extra, ship, opts_from, key_ok, notes}."""
+    import mesh_tg_pack as P
+    row = ri["row"]
+    head, rows = P.manifest_rows()
+    store_row = rows.get(name)
+    if store_row is None:
+        raise RuntimeError("not in the store")
+    meta = None if os.environ.get("DRAWIDX_LEGACY_OPTS") else used_meta(ri)
+    meta_ctl = None
+    if meta:
+        meta_ctl = dict(meta, passes=[p for p in meta.get("passes", []) if p["pass"] != "output_variants"])
+    passes = [p for p in row[8].split(",") if p in MSL_PASSES]
+    if "sstruct-x86_64" in ri["manifest"]:
+        passes = ["chain_segments_all" if p == "chain_segments" else p for p in passes]
+    ship = shipped_msl(ri)
+    corpus = ctl_spv or os.path.join(drawidx_corpus(), name + ".spv")
+    used = used_meta(ri)
+    if audit and ship is None and used and row[2] != "ms":
+        import msl_instrument as MI
+        want = meta_ctl or dict(MI.cas_meta(store_row, row[2]) or {})
+        want = dict(want, passes=[p for p in want.get("passes", []) if p["pass"] != "output_variants"])
+        return {"msl": None, "variants": {}, "names": [], "extra": [], "ship": None, "opts_from": "row" if meta else "store",
+                "key_ok": key_matches(spv, corpus, row[2], want, used), "notes": []}
+    ctl, _ = row_text(corpus, name, ri, store_row, passes, tmp, meta_ctl)
+    import wired2_passes as W
+    extra = None
+    for combo in ([], ["hash_noinline"], ["hash_noinline", "int_helpers_noinline"], ["int_helpers_noinline"]):
+        t = ctl
+        for wp in combo:
+            t, _ = W.PASSES[wp](t)
+        if ship is None or t == ship:
+            extra = combo
+            break
+    if extra is None:
+        raise StopIteration("recipe_mismatch")
+    if di is not None and di["kept"] == 0 and "hash_memo" in passes:
+        passes = [p for p in passes if p != "hash_memo"]
+    variants = source_variants(ri)
+
+    def post(t):
+        for wp in extra:
+            t, _ = W.PASSES[wp](t)
+        return t
+
+    if variants:
+        msl, applied, rp = drawidx.row_msl(spv, name, store_row[2], store_row, passes, tmp, variants, corpus, post, meta)
+        names = rp + applied
+        if sorted(variants) != sorted(source_variants(ri)):
+            raise RuntimeError("output variants %s of the source row not all rebuilt" % sorted(source_variants(ri)))
+    else:
+        msl, names = row_text(spv, name, ri, store_row, passes, tmp, meta_ctl)
+    msl = post(msl)
+    out = {"msl": msl, "variants": variants, "names": names + list(extra), "extra": extra, "ship": ship,
+           "opts_from": "row" if meta else "store", "key_ok": None, "notes": []}
+    return out
+
+
+def key_matches(spv, corpus, stage, meta_ctl, meta):
+    """The row's own CAS key recomputed from the options the recipe uses (rows with no kept MSL text)."""
+    if open(spv, "rb").read() != open(corpus, "rb").read():
+        return None
+    opts = RW.opts_of(meta_ctl)
+    opts.pop("declared_output_variants", None)
+    raw = open(spv, "rb").read()
+    words = list(struct.unpack("<%dI" % (len(raw) // 4), raw))
+    import shaderc_msl as R
+    w, passes, extra = R.prepare(words, stage, opts)
+    for d in (RW.SPIRV, os.path.dirname(spv)):
+        if R.cache_key(raw, R.translator_id(d), passes, extra) == meta["key"]:
+            return True
+    return False
+
+
 def one(job, work):
     name, ri, tr = job["name"], job["row_info"], job["tr"]
     done = os.path.join(work, "done", hashlib.sha256(name.encode()).hexdigest()[:24] + ".json")
     if os.path.exists(done):
         return json.load(open(done))
-    import mesh_tg_pack as P
     r = {"name": name, "stage": ri["row"][2], "manifest": os.path.relpath(ri["manifest"], PORT), "di": tr.get("meta")}
     tmp = os.path.join(work, "tmp", str(os.getpid()))
     t0 = time.monotonic()
     try:
         row = ri["row"]
         di = tr.get("meta")
+        if ri["row"][2] in SKIP_STAGES:
+            r["status"] = "stage_" + ri["row"][2]
+            raise StopIteration
         if not tr.get("ok"):
             raise RuntimeError("translation failed")
         if not di or di.get("hash") is None:
@@ -193,50 +275,15 @@ def one(job, work):
         if len(row) > 10 and row[10] not in ("-", "hw", ""):
             r["status"] = "route_" + row[10]
             raise StopIteration
-        head, rows = P.manifest_rows()
-        store_row = rows.get(name)
-        if store_row is None:
-            raise RuntimeError("not in the store")
-        passes = [p for p in row[8].split(",") if p in MSL_PASSES]
-        if "sstruct-x86_64" in ri["manifest"]:
-            passes = ["chain_segments_all" if p == "chain_segments" else p for p in passes]
-        ship = shipped_msl(ri)
-        corpus = job.get("ctl_spv") or os.path.join(drawidx_corpus(), name + ".spv")
-        ctl, _ = row_text(corpus, name, ri, store_row, passes, tmp)
-        import wired2_passes as W
-        extra = None
-        for combo in ([], ["hash_noinline"], ["hash_noinline", "int_helpers_noinline"], ["int_helpers_noinline"]):
-            t = ctl
-            for wp in combo:
-                t, _ = W.PASSES[wp](t)
-            if ship is None or t == ship:
-                extra = combo
-                break
-        if extra is None:
+        try:
+            b = rebuild(name, ri, tr["spv"], job.get("ctl_spv"), tmp, di)
+        except StopIteration:
             r["status"] = "recipe_mismatch"
-            raise StopIteration
-        if di["kept"] == 0 and "hash_memo" in passes:
-            passes = [p for p in passes if p != "hash_memo"]
-        variants = source_variants(ri)
-
-        def post(t):
-            for wp in extra:
-                t, _ = W.PASSES[wp](t)
-            return t
-
-        if variants:
-            msl, applied, rp = drawidx.row_msl(tr["spv"], name, store_row[2], store_row, passes, tmp, variants, corpus, post)
-            names = rp + applied
-            if sorted(variants) != sorted(source_variants(ri)):
-                raise RuntimeError("output variants %s of the source row not all rebuilt" % sorted(source_variants(ri)))
-        else:
-            msl, names = row_text(tr["spv"], name, ri, store_row, passes, tmp)
-        msl = post(msl)
-        names += list(extra)
-        key, lib = compile_lib(msl, work, tmp, variants)
-        for v in variants.values():
+            raise
+        key, lib = compile_lib(b["msl"], work, tmp, b["variants"])
+        for v in b["variants"].values():
             os.remove(v["air"])
-        r.update(status="ok", key=key, metallib=lib, passes=names + ["draw_index"], checked=ship is not None)
+        r.update(status="ok", key=key, metallib=lib, passes=b["names"] + ["draw_index"], checked=b["ship"] is not None)
     except StopIteration:
         pass
     except Exception as e:
@@ -244,6 +291,72 @@ def one(job, work):
     r["s"] = round(time.monotonic() - t0, 1)
     os.makedirs(os.path.dirname(done), exist_ok=True)
     json.dump(r, open(done, "w"))
+    return r
+
+
+def used_meta(ri):
+    lib = os.path.normpath(os.path.join(ri["root"], ri["row"][4]))
+    return json.load(open(lib[:-9] + ".json")) if os.path.exists(lib[:-9] + ".json") else None
+
+
+_FIRST = {}
+
+
+def first_match(name):
+    """The first default overlay (default_overlays.txt order, then the main store) with a row for name."""
+    if not _FIRST:
+        for ov in [os.path.join(PORT, o) for o in RW.DEFAULT_OVERLAYS] + [RW.MAIN]:
+            if not os.path.exists(ov):
+                continue
+            for line in open(ov):
+                if (line.startswith("#") and "\t" not in line) or not line.strip():
+                    continue
+                f = line.rstrip("\n").split("\t")
+                _FIRST.setdefault(f[0], (ov, f))
+    return _FIRST.get(name, (None, None))
+
+
+def audit_one(job, work):
+    """The row rebuilt with no --draw-index (the fork's no-flag SPIR-V, the tool's recipe) against the row the layer uses."""
+    name, ri, nf = job["name"], job["row_info"], job["nf"]
+    r = {"name": name, "stage": ri["row"][2], "manifest": os.path.relpath(ri["manifest"], PORT), "diffs": []}
+    tmp = os.path.join(work, "tmp", str(os.getpid()))
+    d = r["diffs"]
+    try:
+        mf, row = first_match(name)
+        if mf != ri["manifest"] or row != ri["row"]:
+            d.append("source_row")
+        corpus = os.path.join(drawidx_corpus(), name + ".spv")
+        flags = fork_flags(ri)
+        if not nf.get("ok"):
+            raise RuntimeError("no-flag translation failed")
+        if not flags and open(nf["spv"], "rb").read() != open(corpus, "rb").read():
+            d.append("toolchain_spirv")
+        meta = used_meta(ri)
+        deep = int(os.environ.get("DRAWIDX_AUDIT_DEEP", "1"))
+        if (job.get("built") and not flags and not d and shipped_msl(ri) is not None and ri["row"][2] != "ms" and
+                int(hashlib.sha256(name.encode()).hexdigest()[:8], 16) % deep):
+            r["shallow"] = "spv identical, recipe checked against the kept MSL when the row was built"
+            r["status"] = "same"
+            return r
+        try:
+            b = rebuild(name, ri, nf["spv"], job.get("ctl_spv"), tmp, None, audit=True)
+        except StopIteration:
+            d.append("recipe_mismatch")
+            b = None
+        if b:
+            r["passes"] = b["names"]
+            if b["ship"] is not None and b["msl"] != b["ship"]:
+                d.append("msl")
+            r["opts_from"] = b["opts_from"]
+            if b["key_ok"] is False:
+                d.append("key")
+            for k in b["notes"]:
+                d.append(k)
+    except Exception as e:
+        d.append("failed")
+        r["error"] = str(e)[:300]
+    r["status"] = "same" if not d else "diff"
     return r
 
 
@@ -290,6 +403,46 @@ def build(work, jobs_n):
     return out
 
 
+def audit(work, jobs_n, only=None, tag="audit"):
+    """Every rebuilt row (done status ok) rebuilt with no --draw-index and diffed with the row the layer uses.
+    WORK/audit/rows.jsonl; prints the groups."""
+    p = json.load(open(os.path.join(work, "plan.json")))
+    adir = os.path.join(work, tag)
+    os.makedirs(adir, exist_ok=True)
+    names, built = {}, set()
+    for f in sorted(os.listdir(os.path.join(work, "done"))):
+        r = json.load(open(os.path.join(work, "done", f)))
+        if r["status"] in ("ok", "recipe_mismatch") and (only is None or r["name"] in only):
+            names[r["name"]] = p["rows"][r["name"]]
+            if r["status"] == "ok":
+                built.add(r["name"])
+    tr_path = os.path.join(adir, "translated.json")
+    tr = json.load(open(tr_path)) if os.path.exists(tr_path) else {}
+    todo = {n: fork_flags(ri) for n, ri in names.items() if n not in tr}
+    if todo:
+        t0 = time.monotonic()
+        tr.update(translate(adir, todo, jobs_n, draw=False))
+        json.dump(tr, open(tr_path, "w"))
+        print("translated %d without the flag in %.0f s" % (len(todo), time.monotonic() - t0), flush=True)
+    out = []
+    with open(os.path.join(adir, "rows.jsonl"), "w") as log, ProcessPoolExecutor(jobs_n) as ex:
+        futs = [ex.submit(audit_one, {"name": n, "row_info": ri, "nf": tr.get(n, {}), "built": n in built, "ctl_spv": tr.get(n, {}).get("spv") if fork_flags(ri) else None}, adir)
+                for n, ri in sorted(names.items())]
+        for f in as_completed(futs):
+            r = f.result()
+            out.append(r)
+            log.write(json.dumps(r) + "\n")
+            log.flush()
+    shutil.rmtree(os.path.join(adir, "tmp"), ignore_errors=True)
+    groups = {}
+    for r in out:
+        groups.setdefault((r["stage"], r["manifest"].split("/")[1], ",".join(sorted(r["diffs"])) or "same"), []).append(r["name"])
+    for k, v in sorted(groups.items()):
+        print("%5d  %s  %s  e.g. %s" % (len(v), "/".join(k[:2]), k[2], v[0]))
+    print("rows %d, differing %d" % (len(out), sum(1 for r in out if r["diffs"])))
+    return out
+
+
 def overlay(work):
     import mesh_tg_pack as P
     p = json.load(open(os.path.join(work, "plan.json")))
@@ -331,6 +484,8 @@ def overlay(work):
     with open(os.path.join(work, "drawidx.tsv"), "w") as f:
         f.writelines(table)
     lines = ["overlay %s\n" % os.path.abspath(os.path.join(work, "overlay.tsv"))]
+    if os.path.isdir(os.path.join(work, "arch")):
+        lines.append("tier %s\n" % os.path.abspath(os.path.join(work, "arch")))
     for line in open(p["defaults"]):
         if line.strip() and not line.startswith("#"):
             k, v = line.split()
@@ -343,12 +498,15 @@ def overlay(work):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("plan", "build", "overlay", "manifest"))
+    ap.add_argument("cmd", choices=("plan", "build", "overlay", "manifest", "audit"))
     ap.add_argument("work")
     ap.add_argument("--sample", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--names-from", nargs="*", default=[])
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--legacy-opts", action="store_true", help="audit: the previous recipe (prepare options from the store row)")
+    ap.add_argument("--deep", type=int, default=1, help="audit: rebuild 1 in N rows that keep MSL text (others: spv identity only)")
+    ap.add_argument("--only", default="", help="audit: comma-separated shader names")
     ap.add_argument("--by-stage", default="", help="ps=70,cs=60,ms=50,vs=20: a random sample of shaders by stage")
     a = ap.parse_args()
     work = os.path.abspath(a.work)
@@ -372,6 +530,11 @@ def main():
         print("shaders to rebuild: %d" % len(p["rows"]))
     elif a.cmd == "build":
         build(work, a.jobs)
+    elif a.cmd == "audit":
+        if a.legacy_opts:
+            os.environ["DRAWIDX_LEGACY_OPTS"] = "1"
+        os.environ["DRAWIDX_AUDIT_DEEP"] = str(a.deep)
+        audit(work, a.jobs, set(a.only.split(",")) if a.only else None, "audit-legacy" if a.legacy_opts else "audit")
     elif a.cmd == "overlay":
         overlay(work)
     else:
