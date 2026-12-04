@@ -42,7 +42,7 @@
 //
 // Metal copy of d3d12_vulkan/shims/d3d12_xs_list_values.h (sha256/16 52b8e56f905f73a8), compiled instead of it where
 // the module's clang overlay names it. Differences, all in Pump:
-// - GTA6RT_METAL_WAIT_WRITER (unset or 0: off, the upstream behaviour; 1: on with a 3,000 ms cap; N: a cap of N ms):
+// - GTA6RT_METAL_WAIT_WRITER (unset or 1: on with a 3,000 ms cap; 0: off, the upstream behaviour; N: a cap of N ms):
 //   a gate whose time is up stays shut while one of its unmet waits has a known writer (a list write in flight that
 //   meets it, or a list write landed at its address before) and opens when memory compares true, as the console's
 //   queue would. A gate held that long past its timeout opens at the cap with a loud line, and its addresses lose the
@@ -620,6 +620,7 @@ private:
         }
         timeout_ms_.store(timeout, std::memory_order_relaxed);
         text[0] = 0;
+        writer_cap_ms_ = kWriterCapMs;
         if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_WRITER") == 0 && text[0]) {
             const unsigned long parsed = std::strtoul(text, nullptr, 10);
             writer_cap_ms_ = parsed == 1 ? kWriterCapMs : parsed >= 100 && parsed <= 60000 ? unsigned(parsed) : 0;
@@ -628,8 +629,9 @@ private:
                              text);
         }
         text[0] = 0;
-        if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_RELAY") == 0 && std::strcmp(text, "1") == 0)
-            relay_on_ = writer_cap_ms_ != 0;
+        relay_on_ = writer_cap_ms_ != 0;
+        if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_RELAY") == 0 && std::strcmp(text, "0") == 0)
+            relay_on_ = false;
         text[0] = 0;
         if (getenv_s(&length, text, sizeof(text), "GTA6RT_METAL_WAIT_STRICT") == 0 && text[0]) {
             if (std::strcmp(text, "1") == 0) {

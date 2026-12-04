@@ -6,6 +6,7 @@
 #include "metal_context.h"
 #include "metal_capture.h"
 #include "metal_rt_alias.h"
+#include "pcache.h"
 #include "present_dump.h"
 #include "gfx10_descriptors.h"
 #include "rect_list_geometry.h"
@@ -16,6 +17,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <chrono>
@@ -47,6 +49,90 @@ struct Resolved {
     gpu::Buffer* buffer = nullptr;
     std::uint64_t offset = 0;
     std::uint64_t bytes = 0;
+};
+
+// GTA6RT_METAL_WAIT_WARN_MS (4000; 0: off): a wait for one pipeline on the submission thread that passes this is
+// logged while it lasts, by a watchdog thread (the waiting thread may be inside the build itself), at every multiple
+// of the bound, and once more with its outcome when it ends. Log lines only; the wait itself is unchanged.
+class PipelineWaitWatch {
+public:
+    static PipelineWaitWatch& get() {
+        static auto* w = new PipelineWaitWatch;
+        return *w;
+    }
+    static std::uint32_t warn_ms() {
+        static const std::uint32_t ms = [] {
+            const char* v = std::getenv("GTA6RT_METAL_WAIT_WARN_MS");
+            return v && *v ? std::uint32_t(std::strtoul(v, nullptr, 10)) : 4000u;
+        }();
+        return ms;
+    }
+    int begin(const char* kind, const char* name, const gpu::Pipeline* pl) {
+        if (!warn_ms() || !pl) return -1;
+        const gpu::PipelineState s = pl->state();
+        std::lock_guard lock(m_);
+        if (!thread_started_) {
+            thread_started_ = true;
+            std::thread([this] { run(); }).detach();
+        }
+        for (int i = 0; i < kSlots; ++i) {
+            if (slots_[i].used) continue;
+            slots_[i] = Slot{true, kind, name ? name : "?",
+                             s == gpu::PipelineState::compiling ? "being built on a compile thread"
+                                                                : "built on this thread",
+                             std::chrono::steady_clock::now(), 0};
+            return i;
+        }
+        return -1;
+    }
+    void end(int slot, const gpu::Pipeline* pl, double ms) {
+        if (slot < 0) return;
+        Slot done;
+        {
+            std::lock_guard lock(m_);
+            done = slots_[slot];
+            slots_[slot].used = false;
+        }
+        if (ms < warn_ms()) return;
+        const bool ok = pl->state() == gpu::PipelineState::ready;
+        std::fprintf(stderr, "[rt] d3d12-metal: PIPELINE WAIT ENDED after %.0f ms (over %u ms): %s for %s (%s): %s%s\n",
+                     ms, warn_ms(), done.kind, done.name.c_str(), done.how,
+                     ok ? (pl->from_archive() ? "ready, from the archive" : "ready, compiled") : "failed: ",
+                     ok ? "" : pl->error().substr(0, 200).c_str());
+    }
+
+private:
+    static constexpr int kSlots = 8;
+    struct Slot {
+        bool used = false;
+        const char* kind = "";
+        std::string name;
+        const char* how = "";
+        std::chrono::steady_clock::time_point t0;
+        std::uint32_t warned = 0;
+    };
+    void run() {
+        pthread_setname_np("gta6rt pipeline wait watch");
+        std::unique_lock lock(m_);
+        while (true) {
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            lock.lock();
+            const auto now = std::chrono::steady_clock::now();
+            for (Slot& s : slots_) {
+                if (!s.used) continue;
+                const double ms = std::chrono::duration<double, std::milli>(now - s.t0).count();
+                if (ms < double(warn_ms()) * (s.warned + 1)) continue;
+                ++s.warned;
+                std::fprintf(stderr, "[rt] d3d12-metal: PIPELINE WAIT OVER %u ms: a %s waits for %s (%s), %.1f s so "
+                                     "far; the submission thread, and every queue behind it, is held\n",
+                             warn_ms(), s.kind, s.name.c_str(), s.how, ms / 1e3);
+            }
+        }
+    }
+    std::mutex m_;
+    bool thread_started_ = false;
+    Slot slots_[kSlots];
 };
 
 class Replay {
@@ -931,8 +1017,11 @@ private:
         Fate f = pipeline_fate(p.pipeline, why);
         if (f == Fate::compiling && compute_waits()) {
             const auto t0 = std::chrono::steady_clock::now();
+            const int watch = PipelineWaitWatch::get().begin("compute pass", p.name, p.pipeline);
             p.pipeline->wait();
-            note_pipeline_wait("compute", p.name, std::chrono::steady_clock::now() - t0);
+            const auto d = std::chrono::steady_clock::now() - t0;
+            PipelineWaitWatch::get().end(watch, p.pipeline, std::chrono::duration<double, std::milli>(d).count());
+            note_pipeline_wait("compute", p.name, d);
             f = pipeline_fate(p.pipeline, why);
         }
         return f;
@@ -1538,13 +1627,21 @@ private:
             why = p.name;
             return Fate::pso_refused;
         }
-        if (!p.render && !p.mesh && p.ensure && p.ensure(p.owner)) context_.graphics_pipeline(draw.pipeline, p);
+        if (!p.render && !p.mesh && p.ensure) {
+            if (const char* known = gta6rt::pcache::refused_reason(p.name)) {
+                why = known;
+                return Fate::metal_refused;
+            }
+            if (p.ensure(p.owner)) context_.graphics_pipeline(draw.pipeline, p);
+        }
         if (p.refused) {
             why = p.name;
             return Fate::pso_refused;
         }
         gpu::Pipeline* pl = p.mesh ? static_cast<gpu::Pipeline*>(p.mesh) : static_cast<gpu::Pipeline*>(p.render);
-        return draw_fate(pl, p.name, why);
+        const Fate f = draw_fate(pl, p.name, why);
+        if (f == Fate::metal_refused && why) gta6rt::pcache::note_refused(p.name, why);
+        return f;
     }
     // GTA6RT_METAL_DRAW_WAIT (default on, 0: off): a draw whose pipeline is still compiling waits for it instead of
     // being skipped (as GTA6RT_METAL_COMPUTE_WAIT for compute passes).
@@ -1555,9 +1652,16 @@ private:
         }();
         Fate f = pipeline_fate(pl, why);
         if (f == Fate::compiling && on) {
+            if (const char* known = name ? gta6rt::pcache::refused_reason(name) : nullptr) {
+                why = known;
+                return Fate::metal_refused;
+            }
             const auto t0 = std::chrono::steady_clock::now();
+            const int watch = PipelineWaitWatch::get().begin("draw", name, pl);
             pl->wait();
-            note_pipeline_wait("draw", name, std::chrono::steady_clock::now() - t0);
+            const auto d = std::chrono::steady_clock::now() - t0;
+            PipelineWaitWatch::get().end(watch, pl, std::chrono::duration<double, std::milli>(d).count());
+            note_pipeline_wait("draw", name, d);
             f = pipeline_fate(pl, why);
         }
         return f;

@@ -443,12 +443,18 @@ inline constexpr unsigned console_to_pc_list_slot(unsigned slot) {
 // Console-only list slots of the newer layout, named from the shape of the title's arguments (no documented vtable
 // order backs these). Each forward is opt-in: GTA6RT_XS_SLOT_<n>=1, or GTA6RT_XS_SLOTS=all for every one. Off, the
 // slots return 0 with no effect, as before; a census of every unmapped slot is always on (log only).
+inline constexpr unsigned kConsoleListQueryBegin = 28;      // BeginQuery(heap, type, index)
+inline constexpr unsigned kConsoleListQueryEnd = 29;        // EndQuery(heap, type, index)
+inline constexpr unsigned kConsoleListQueryResolve = 30;    // ResolveQueryData(heap, type, first, count, dst, offset)
 inline constexpr unsigned kConsoleListCopyMemory = 62;      // CopyMemoryToMemoryX(dst VA, src VA, bytes, flags)
-inline constexpr unsigned kConsoleListDepthBounds = 70;     // OMSetDepthBoundsX(float min, float max)
+inline constexpr unsigned kConsoleListDepthBounds = 70;     // OMSetDepthBoundsX(float min, float max) in XMM1/XMM2
+inline constexpr unsigned kConsoleListForceZOrder = 75;     // SetPixelShaderDepthForceZOrderX(BOOL)
 inline constexpr unsigned kConsoleListCopyResourceX = 86;   // CopyResourceX(dst, src, copy flags)
+inline constexpr unsigned kConsoleListShadingRate = 126;    // RSSetShadingRate(base rate, combiners)
 inline constexpr unsigned kConsoleListDispatchShaped = 129; // DispatchMesh(x, 1, 1), or DispatchX(x, y, z, flags)
 inline constexpr unsigned kConsoleListSyncTop = 131;        // SyncTopOfPipeX(sync, control, base, size)
 inline constexpr unsigned kConsoleListSyncBottom = 132;     // SyncBottomOfPipeX(sync, control, base, size)
+inline constexpr unsigned kConsoleListSampleMask = 142;     // OMSetSampleMaskX(UINT64 quad sample mask)
 
 // Sync flag bits after which later work sees earlier work: CS/VS/PS partial flushes, stream-out and colour/depth block
 // flushes, the cache invalidates and writebacks (K$, I$, GL0/GL1/GL2, metadata), block coherency and invalidates,
@@ -509,10 +515,33 @@ inline constexpr unsigned console_stream_type(unsigned raw, bool console) {
     return console && raw >= 23 && raw < 63 ? raw + 1 : raw;
 }
 
+// What a pipeline state stream (as kept on a PSO) holds. `stages` has bit (1 << PC subobject type) for each shader stage
+// with code; `types` every subobject type named. False when the stream does not walk with that numbering: a subobject
+// type not modelled, a type named twice, or entries that do not end at `size`. A stream read with the other numbering
+// (the native factory keeps PC-numbered streams, slot 86 console-numbered ones) usually wanders into payload bytes and
+// names a type twice there, so the duplicate test is what tells the two readings apart.
+struct ConsoleStreamSummary {
+    std::uint64_t types = 0;
+    std::uint32_t stages = 0;
+    std::uint32_t topology_type = 0;
+    std::uint32_t sample_mask = ~0u;
+    std::uint32_t input_elements = 0;
+    bool has(unsigned type) const { return (stages >> type) & 1u; }
+    bool mesh() const {
+        return (has(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) || has(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)) &&
+               !has(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS);
+    }
+};
+inline bool console_stream_walk(const unsigned char* stream, std::size_t size, bool console, ConsoleStreamSummary& out);
+
 // Whether a pipeline state stream (as kept on a PSO) is a mesh pipeline: a mesh or amplification stage with code and no
-// vertex stage with code. 1 yes, 0 no, -1 the stream does not walk (a subobject type not modelled, or entries that do
-// not end at `size`). Entries are a 4-byte type, the payload at its natural alignment, the next entry 8-aligned.
+// vertex stage with code. 1 yes, 0 no, -1 the stream does not walk (console_stream_walk).
 inline int console_stream_mesh_stage(const unsigned char* stream, std::size_t size, bool console) {
+    ConsoleStreamSummary summary;
+    return console_stream_walk(stream, size, console, summary) ? int(summary.mesh()) : -1;
+}
+
+inline bool console_stream_walk(const unsigned char* stream, std::size_t size, bool console, ConsoleStreamSummary& out) {
     struct Layout {
         unsigned type;
         std::size_t bytes, align;
@@ -558,23 +587,38 @@ inline int console_stream_mesh_stage(const unsigned char* stream, std::size_t si
         __builtin_memcpy(&code, stream + payload, sizeof code);
         return code.pShaderBytecode && code.BytecodeLength;
     };
-    bool mesh = false, vertex = false;
+    const auto word = [&](std::size_t at) {
+        std::uint32_t v;
+        __builtin_memcpy(&v, stream + at, 4);
+        return v;
+    };
+    constexpr std::uint32_t kStages =
+        (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) | (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) |
+        (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS) | (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS) |
+        (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) | (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) |
+        (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) | (1u << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
+    ConsoleStreamSummary s;
     std::size_t off = 0;
     while (off < size) {
-        if (size - off < 4) return -1;
+        if (size - off < 4) return false;
         unsigned type;
         __builtin_memcpy(&type, stream + off, 4);
         type = console_stream_type(type, console);
         std::size_t bytes = 0, align = 1;
-        if (!layout(type, bytes, align)) return -1;
+        if (!layout(type, bytes, align) || type >= 64 || ((s.types >> type) & 1u)) return false;
+        s.types |= std::uint64_t{1} << type;
         const std::size_t payload = up(off + 4, align);
-        if (payload > size || bytes > size - payload) return -1;
-        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
-            mesh = mesh || has_code(payload);
-        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) vertex = vertex || has_code(payload);
+        if (payload > size || bytes > size - payload) return false;
+        if (((kStages >> type) & 1u) && has_code(payload)) s.stages |= 1u << type;
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) s.topology_type = word(payload);
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK) s.sample_mask = word(payload);
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)
+            s.input_elements = word(payload + offsetof(D3D12_INPUT_LAYOUT_DESC, NumElements));
         off = up(payload + bytes, 8);
     }
-    return off == size ? int(mesh && !vertex) : -1;
+    if (off != size) return false;
+    out = s;
+    return true;
 }
 
 // Console list memory writes and waits (docs/d3d12_xs_console_abi.md §5.5; the runtime side is

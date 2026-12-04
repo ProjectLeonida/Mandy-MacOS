@@ -12,6 +12,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <map>
@@ -102,6 +103,9 @@ struct State {
     Phase phase = Phase::boot;
     double phase_t0[8] = {};
     double release_s = 30, ahead_s = 10;
+    double entry_s = 0;               // GTA6RT_METAL_PCACHE_ENTRY_S
+    std::uint32_t entry_background = 2;  // GTA6RT_METAL_PCACHE_ENTRY_BACKGROUND
+    std::uint64_t entry_started = 0;
     bool cold_only = true;      // GTA6RT_METAL_PCACHE_PREBUILD unset, =window or =cold
     bool phase_window = true;   // GTA6RT_METAL_PCACHE_PREBUILD unset or =window
     std::uint32_t min_runs = 1;  // GTA6RT_METAL_PCACHE_MIN_RUNS
@@ -173,8 +177,16 @@ void enqueue_locked(State& s, Held& h) {
 // recorded first use is in the current phase and at most ahead_s away; nothing of an earlier or later phase, no
 // bootstrap guesses. Prebuilding each phase's opening seconds as well (archive hits included) was measured in lrun-r3:
 // 2,341 prebuilt, +0.6 GiB footprint at world+50 s and the wired stop at world+48 s, against world+102 s without.
+// GTA6RT_METAL_PCACHE_ENTRY_S=N (cold-only modes): from the start of the story load, a pipeline recorded in the
+// world's first N seconds is prebuilt too, so the world's opening frames do not compile on the submission thread.
+bool entry_prebuild(const State& s, const Held& h) {
+    return s.entry_s > 0 && s.cold_only && !h.bootstrap && s.phase == Phase::story_load && h.phase == Phase::world &&
+           h.expect_rel <= s.entry_s;
+}
+
 bool startable_locked(const State& s, const Held& h) {
     const double now = process_age_s();
+    if (entry_prebuild(s, h)) return true;
     if (s.phase_window) {
         if (h.bootstrap || int(h.phase) != int(s.phase)) return false;
         const double rel = now - s.phase_t0[int(s.phase)];
@@ -393,6 +405,7 @@ void worker_main() {
         auto it = s.table.find(key);
         if (it == s.table.end() || it->second->state != HeldState::queued) continue;
         Held& h = *it->second;
+        if (entry_prebuild(s, h)) ++s.entry_started;
         h.state = HeldState::building;
         h.hold = should_hold_locked(s, h);
         if (h.hold) ++s.held_count;
@@ -542,11 +555,24 @@ void set_phase_locked(State& s, Phase p) {
         s.world_waits0 = s.stats.waits;
     }
     log_line("phase %s -> %s at t=%.1fs", phase_name(before), phase_name(p), process_age_s());
+    if (p == Phase::world && s.entry_s > 0 && s.cold_only) {
+        std::size_t ready = 0, building = 0, waiting = 0;
+        for (const auto& [k, h] : s.table) {
+            if (h->phase != Phase::world || h->bootstrap || h->expect_rel > s.entry_s) continue;
+            if (h->state == HeldState::ready) ++ready;
+            else if (h->state == HeldState::building) ++building;
+            else if (h->state == HeldState::queued || h->state == HeldState::waiting_lib) ++waiting;
+        }
+        log_line("entry prebuild (GTA6RT_METAL_PCACHE_ENTRY_S=%.0f): %llu started during the story load; at world entry "
+                 "%zu ready, %zu compiling, %zu not started",
+                 s.entry_s, (unsigned long long)s.entry_started, ready, building, waiting);
+    }
     if (s.cfg.device) {
         const bool late = p == Phase::story_load || p == Phase::world;
         const std::uint32_t threads = std::max<std::uint32_t>(1, s.cfg.device->compile_queue_stats().active_limit);
         const char* v = std::getenv("GTA6RT_METAL_PCACHE_LATE_BACKGROUND");
-        const std::uint32_t bg = late ? (v ? std::uint32_t(std::atoi(v)) : 1) : std::max<std::uint32_t>(1, threads - 1);
+        std::uint32_t bg = late ? (v ? std::uint32_t(std::atoi(v)) : 1) : std::max<std::uint32_t>(1, threads - 1);
+        if (s.entry_s > 0 && s.cold_only && p == Phase::story_load) bg = std::max(bg, s.entry_background);
         if (bg) gta6rt::metal::set_compile_limits(s.cfg.device, 0, bg);
         gta6rt::metal::set_pipeline_cache_tag(s.cfg.device, phase_name(p));
     }
@@ -817,7 +843,163 @@ void set_expected_rel(std::vector<Entry>& entries) {
     for (Entry& e : entries) e.t -= t0[int(e.phase)];
 }
 
+constexpr const char* kRefusedHeader = "# gta6rt pcache refused 1";
+
+struct Refusals {
+    std::mutex m;
+    std::string path;
+    std::unordered_map<std::string, std::string> reasons;  // label -> reason; never erased (c_str() stays valid)
+};
+
+Refusals& refusals() {
+    static auto* r = new Refusals;
+    return *r;
+}
+
+std::string& archive_version_text() {
+    static auto* v = new std::string;
+    return *v;
+}
+
+bool refusal_memo_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_PCACHE_REFUSED");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+// Only a refusal that depends on the shader functions alone is kept (not on targets, blend or formats).
+bool function_refusal(const char* reason) { return std::strstr(reason, "Threadgroup memory") != nullptr; }
+
+// "name0,name1" -> both names' content keys; a name may itself start with ',' (its length byte), so every comma is tried.
+std::string label_content(const std::string& label, const ContentKeyFn& ck) {
+    if (!ck) return "-";
+    const auto key = [&](const std::string& n) {
+        const std::string k = n.empty() ? std::string("-") : ck(n);
+        return k.empty() || k == "-" ? std::string() : k.substr(0, 16);
+    };
+    for (std::size_t i = label.find(','); i != std::string::npos; i = label.find(',', i + 1)) {
+        const std::string a = key(label.substr(0, i));
+        if (a.empty()) continue;
+        const std::string b = key(label.substr(i + 1));
+        if (!b.empty()) return a + "," + b;
+    }
+    const std::string a = key(label);
+    return a.empty() ? "-" : a;
+}
+
+std::string version_line() { return "# version " + archive_version_text(); }
+
+// Called from start() with the content keys available: lines of another archive version, or whose shaders now have
+// other content, are dropped (the file is rewritten with what is kept).
+void load_refusals(const std::string& directory, const ContentKeyFn& ck) {
+    Refusals& r = refusals();
+    std::lock_guard lock(r.m);
+    r.path = directory + "/pcache-refused.txt";
+    std::ifstream in(r.path);
+    if (!in) return;
+    std::string line, kept;
+    std::size_t dropped = 0;
+    bool version_ok = false;
+    while (std::getline(in, line)) {
+        if (line.rfind("# version ", 0) == 0) version_ok = line == version_line();
+        if (line.empty() || line[0] == '#') continue;
+        const auto t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+        if (t2 == std::string::npos || !version_ok) {
+            ++dropped;
+            continue;
+        }
+        const std::string label = line.substr(0, t1);
+        if (line.substr(t1 + 1, t2 - t1 - 1) != label_content(label, ck)) {
+            ++dropped;
+            continue;
+        }
+        if (r.reasons.emplace(label, line.substr(t2 + 1)).second) kept += line + "\n";
+    }
+    in.close();
+    if (dropped || !version_ok) {
+        const std::string tmp = r.path + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+            std::fprintf(f, "%s\n%s\n%s", kRefusedHeader, version_line().c_str(), kept.c_str());
+            std::fclose(f);
+            std::rename(tmp.c_str(), r.path.c_str());
+        }
+    }
+    log_line("refusal memo %s: %zu pipelines Metal refused in earlier runs are skipped at first use without a compile "
+             "(%zu lines dropped: other archive version or shader content)",
+             r.path.c_str(), r.reasons.size(), dropped);
+}
+
+// GTA6RT_METAL_PCACHE_WORLD_CHECK (default on, 0: off): one line at start on the recorded world set (this directory's
+// manifest and the tiers'): how many no tier lists, how many earlier runs compiled instead of finding in an archive.
+// The names go to <directory>/pcache-world-missing.txt (by recorded first use), not to the log.
+void world_set_check(const State& s, const std::string& directory, const std::unordered_set<std::string>& tier_keys) {
+    const char* v = std::getenv("GTA6RT_METAL_PCACHE_WORLD_CHECK");
+    if (v && v[0] == '0') return;
+    std::size_t world = 0, untiered = 0, cold = 0, early = 0;
+    std::vector<std::tuple<double, std::string, std::string, std::string>> rows;
+    for (const auto& [k, h] : s.table) {
+        if (h->phase != Phase::world || h->bootstrap) continue;
+        ++world;
+        const bool in_tier = tier_keys.count(k) != 0, was_cold = s.cold_keys.count(k) != 0;
+        untiered += !in_tier;
+        cold += was_cold;
+        if (in_tier && !was_cold) continue;
+        early += h->expect_rel <= 20;
+        rows.emplace_back(h->expect_rel, was_cold ? "compiled-earlier" : "no-tier", k, label_of(h->spec));
+    }
+    std::sort(rows.begin(), rows.end());
+    const std::string path = directory + "/pcache-world-missing.txt";
+    if (FILE* f = std::fopen(path.c_str(), "w")) {
+        std::fprintf(f, "# world first use (s after the phase began)\tstate\tkey\tpipeline\n");
+        for (const auto& [t, what, key, label] : rows) std::fprintf(f, "%.3f\t%s\t%s\t%s\n", t, what.c_str(), key.c_str(), label.c_str());
+        std::fclose(f);
+    }
+    log_line("world set check: %zu recorded world pipelines; %zu in no tier manifest, %zu compiled (no archive hit) in "
+             "an earlier run; %zu of those recorded in the world's first 20 s; names in %s",
+             world, untiered, cold, early, path.c_str());
+}
+
 }  // namespace
+
+const char* refused_reason(const char* label_text) {
+    if (!refusal_memo_on() || !label_text) return nullptr;
+    const std::string label = label_text;
+    Refusals& r = refusals();
+    std::lock_guard lock(r.m);
+    auto it = r.reasons.find(label);
+    return it == r.reasons.end() ? nullptr : it->second.c_str();
+}
+
+void note_refused(const char* label_text, const char* reason) {
+    if (!refusal_memo_on() || !label_text || !*label_text || !reason || !function_refusal(reason)) return;
+    const std::string label = label_text;
+    {
+        Refusals& r = refusals();
+        std::lock_guard lock(r.m);
+        if (r.reasons.count(label)) return;
+    }
+    std::string one = reason;
+    std::replace(one.begin(), one.end(), '\n', ' ');
+    std::replace(one.begin(), one.end(), '\t', ' ');
+    if (one.size() > 300) one.resize(300);
+    State& s = st();
+    const std::string content = s.ready.load(std::memory_order_acquire) ? label_content(label, s.cfg.content_key) : "-";
+    Refusals& r = refusals();
+    std::lock_guard lock(r.m);
+    if (!r.reasons.emplace(label, one).second) return;
+    log_line("refusal memo: %s refused by Metal (%s); later first uses skip it without a compile", label.c_str(),
+             one.substr(0, 160).c_str());
+    if (r.path.empty() || content == "-") return;
+    struct stat sb {};
+    const bool fresh = ::stat(r.path.c_str(), &sb) != 0 || sb.st_size == 0;
+    if (FILE* f = std::fopen(r.path.c_str(), "a")) {
+        if (fresh) std::fprintf(f, "%s\n%s\n", kRefusedHeader, version_line().c_str());
+        std::fprintf(f, "%s\t%s\t%s\n", label.c_str(), content.c_str(), one.c_str());
+        std::fclose(f);
+    }
+}
 
 bool enabled() {
     static const bool on = [] {
@@ -839,6 +1021,8 @@ void start(const StartConfig& config) {
     if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_QUIET_S")) s.quiet_s = std::atof(v);
     if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_RELEASE_S")) s.release_s = std::atof(v);
     if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_AHEAD_S")) s.ahead_s = std::atof(v);
+    if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_ENTRY_S")) s.entry_s = std::atof(v);
+    if (const char* v = std::getenv("GTA6RT_METAL_PCACHE_ENTRY_BACKGROUND")) s.entry_background = std::uint32_t(std::max(1, std::atoi(v)));
     const char* prebuild_mode = std::getenv("GTA6RT_METAL_PCACHE_PREBUILD");
     if (prebuild_mode && *prebuild_mode && std::string(prebuild_mode) != "auto") {
         const std::string m = prebuild_mode;
@@ -887,7 +1071,8 @@ void start(const StartConfig& config) {
         }
     }
     std::size_t bad = 0, rekeyed = 0;
-    auto add_all = [&](std::vector<Entry> entries) {
+    std::unordered_set<std::string> tier_keys;
+    auto add_all = [&](std::vector<Entry> entries, std::unordered_set<std::string>* keys) {
         std::vector<Entry> rel = entries;
         set_expected_rel(rel);
         std::size_t added = 0;
@@ -913,6 +1098,7 @@ void start(const StartConfig& config) {
                 e.key = key_of(e.text);
                 ++rekeyed;
             }
+            if (keys) keys->insert(e.key);
             const bool fresh = !s.table.count(e.key);
             Held& h = add_locked(s, e.key, e.text, spec, e.phase, false);
             // Re-keyed entries are archive hits too when the tier was rebuilt over the current catalog (ten-g: 2,597
@@ -929,7 +1115,7 @@ void start(const StartConfig& config) {
         }
         return added;
     };
-    add_all(s.prior.ordered());
+    add_all(s.prior.ordered(), nullptr);
     // Tiers (read-only, open_archive): their manifest is prebuilt like this directory's, but never written here.
     for (const std::string& d : tier_dirs()) {
         Manifest tier;
@@ -942,10 +1128,12 @@ void start(const StartConfig& config) {
             log_line("tier manifest %s not used: %s", path.c_str(), terr.c_str());
             continue;
         }
-        const std::size_t added = add_all(tier.ordered());
+        const std::size_t added = add_all(tier.ordered(), &tier_keys);
         s.stats.tier_entries += added;
         log_line("tier manifest %s: %zu pipelines, %zu not in this directory's manifest", path.c_str(), tier.size(), added);
     }
+    world_set_check(s, config.directory, tier_keys);
+    if (refusal_memo_on()) load_refusals(config.directory, s.cfg.content_key);
     s.queue.clear();
     for (auto& [k, h] : s.table) {
         if ((s.cold_only || h->runs < s.min_runs) && h->archived) {
@@ -1079,6 +1267,8 @@ gpu::Status open_archive(gpu::Device& device, const std::string& directory, cons
     std::string error;
     const gpu::Status status = device.open_pipeline_cache(pc, &error);
     const auto stats = device.pipeline_cache_stats();
+    archive_version_text() = stats.key.empty() ? version : stats.key;
+    std::replace(archive_version_text().begin(), archive_version_text().end(), '\n', ' ');
     if (log) {
         char buf[200];
         std::snprintf(buf, sizeof buf, " (%u shards, %llu bytes, %.3f s%s)", stats.shards,

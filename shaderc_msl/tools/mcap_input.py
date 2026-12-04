@@ -7,7 +7,10 @@ The captured regions are laid out again in one heap (console VA = heap offset fr
 V#s in the tables are rebased onto it, and the bindless table gets: every T# of the tables the layer had bound (an
 index each; a captured texture is named for that index in NAME.meta.json "cap_textures", a bound one that was not captured
 keeps the probe's synthetic texture), no entry for a T# the layer had not bound (it read the fallback, index 0), and
-every 16-byte window as an S# key (as cspeed_capcfg.py).
+every 16-byte window as an S# key (as cspeed_capcfg.py). The table doubles until every T# key sits within the
+lookup's 8 probes; 16-byte windows that FNV-1a clusters (words differing only in high bits) may stay unplaced and are
+counted ("sharp16_windows_unplaced": every sampler slot of the probes is the same sampler, so a miss there changes no
+output); "at_first_size" reports the losses of the first size.
 
   mcap_input.py CAPTURE.mscap OUT_PREFIX [--hash fnv1a|fnv1a_fmix32] [--all-tsharps]
   mcap_input.py --check OUT_PREFIX     every V# of the rebased tables names heap bytes equal to the capture's range, every
@@ -98,11 +101,14 @@ def build(cap, tex, hash_kind, all_tsharps):
     ud = list(cap["user_data"])
     tables = {r["va"]: r for r in regions if r["kind"] == 0}
     rebased_ud = []
+    hi_pairs = []
     for i in range(32):
         t = ud[i] & ~3
         if t in tables:
             ud[i] = layout[t] | (ud[i] & 3)
             rebased_ud.append(i)
+            if i < 31 and 0 < cap["user_data"][i + 1] <= 0xFFFF:
+                hi_pairs.append(i)
     by_key = {}
     if tex:
         for n, e in enumerate(tex["entries"]):
@@ -138,24 +144,35 @@ def build(cap, tex, hash_kind, all_tsharps):
         for o in range(0, len(d) - 15, 16):
             w = list(struct.unpack_from("<4I", d, o)) + [M32] * 4
             keys.append((w, 1 + (o // 16) % max(1, min(15, ntex - 1))))
-    nslots = 1 << (2 * max(1, len(keys))).bit_length()
-    table = [0] * (1 + nslots * 10 + 10)
-    table[0] = nslots - 1
-    used, lost = set(), 0
     fmix = hash_kind == "fnv1a_fmix32"
-    for key, val in keys:
-        h = fnv(key, fmix)
-        for p in range(8):
-            s = (h + p) & (nslots - 1)
-            if s in used and table[s * 10 + 1:s * 10 + 9] == key:
-                break
-            if s not in used:
-                used.add(s)
-                table[s * 10 + 1:s * 10 + 9] = key
-                table[s * 10 + 9] = val
-                break
-        else:
-            lost += 1
+    nslots = 1 << (2 * max(1, len(keys))).bit_length()
+    first_lost = None
+    while True:
+        table = [0] * (1 + nslots * 10 + 10)
+        table[0] = nslots - 1
+        used, lost, lost_t, lost_s = set(), 0, set(), set()
+        for key, val in keys:
+            h = fnv(key, fmix)
+            for p in range(8):
+                s = (h + p) & (nslots - 1)
+                if s in used and table[s * 10 + 1:s * 10 + 9] == key:
+                    break
+                if s not in used:
+                    used.add(s)
+                    table[s * 10 + 1:s * 10 + 9] = key
+                    table[s * 10 + 9] = val
+                    break
+            else:
+                lost += 1
+                (lost_s if key[4:] == [M32] * 4 else lost_t).add(tuple(key))
+        if first_lost is None:
+            first_lost = {"keys_lost": lost, "tsharps_lost": len(lost_t), "sharp16_windows_lost": len(lost_s),
+                          "nslots": nslots}
+        if not lost_t:
+            break
+        if nslots >= 1 << 22:
+            raise SystemExit("bindless table: %d T# keys still lost at %d slots" % (len(lost_t), nslots))
+        nslots *= 2
     heap = bytearray()
     for r in regions:
         heap += struct.pack("<QI", layout[r["va"]], len(r["data"])) + bytes(r["data"])
@@ -163,7 +180,10 @@ def build(cap, tex, hash_kind, all_tsharps):
             "stats": {"vsharps_rebased": patched, "vsharps_uncaptured": uncaptured, "user_data_rebased": rebased_ud,
                       "tsharps_indexed": len(index_of), "tsharps_captured": len(slots),
                       "tsharps_synthetic": synthetic, "tsharps_fallback": fallback, "keys": len(keys),
-                      "keys_lost": lost}}
+                      "keys_lost": lost, "tsharps_lost": len(lost_t), "sharp16_windows_unplaced": len(lost_s),
+                      "sharp16_unplaced_sample": [[hex(x) for x in k[:4]] for k in sorted(lost_s)[:4]],
+                      "nslots": nslots, "at_first_size": first_lost,
+                      "user_data_hi_pairs": hi_pairs}}
 
 
 def lookup(table, key, fmix):
@@ -250,6 +270,10 @@ def main():
     meta.update(b["stats"])
     json.dump(meta, open(a.out + ".meta.json", "w"), indent=1)
     print(json.dumps({k: v for k, v in meta.items() if k not in ("cap_textures", "args_words")}))
+    for i in meta["user_data_hi_pairs"]:
+        print("WARNING: s%d named a captured table but s%d = %#x looks like its high half: if the program forms a 48-bit "
+              "pointer from the pair, the capture read the table at the wrong address and every read through it is "
+              "outside the heap offline (reads 0)" % (i, i + 1, cap["user_data"][i + 1]))
     print("owners line (input_owners.tsv): %s\t%s" % (os.path.basename(a.out), meta["owner"]))
 
 

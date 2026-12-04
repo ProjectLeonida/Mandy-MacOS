@@ -146,6 +146,14 @@ std::unique_ptr<gpu::ComputePipeline> make_compute(gpu::Device& device, const gp
 // The owner (a PSO) is going away: its pipelines leave the stall watch.
 void forget(const void* owner);
 
+// Refusal memo (GTA6RT_METAL_PCACHE_REFUSED=1; off: refused_reason is always null and note_refused does nothing).
+// A pipeline Metal refused for a property of its shader functions alone (threadgroup memory over the device limit) is
+// kept by label (shader names; the stores' content keys and the archive version guard it) in
+// <directory>/pcache-refused.txt, so a later first use with that label is skipped without a compile, in this run and
+// the next ones. refused_reason: the recorded reason (stable for the process) or null.
+const char* refused_reason(const char* label);
+void note_refused(const char* label, const char* reason);
+
 struct Counters {
     std::uint64_t first_uses = 0, adopted_ready = 0, adopted_compiling = 0, created = 0, prebuilt = 0,
                   prebuilt_from_archive = 0, prebuild_failed = 0, bootstrap_matched = 0, waits = 0, queued = 0;

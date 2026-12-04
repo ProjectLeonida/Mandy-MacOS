@@ -74,6 +74,7 @@
 #include <atomic>
 #include <functional>
 #include <cerrno>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2825,11 +2826,16 @@ struct ListProxy {
     bool track_state = false;
     bool track_values = false;
     bool bundle = false;
-    // Console-only slots (census, GTA6RT_XS_SLOT_*): the pipeline state last bound, as the title passed it, and the
-    // depth bounds OMSetDepthBoundsX set (recorded only with GTA6RT_XS_SLOT_70).
+    // Console-only slots (census, GTA6RT_XS_SLOT_*): the pipeline state last bound, as the title passed it, the input
+    // assembly state the census reports beside slot 129, the console slot of the call before this one, and the depth
+    // bounds OMSetDepthBoundsX set (recorded only with GTA6RT_XS_SLOT_70).
     std::uint64_t slot_pso = 0;
     std::uint64_t slot_compute_root = 0;   // root signatures bound (console slots 33/34): a forward the real list would
     std::uint64_t slot_graphics_root = 0;  // reject for want of one is refused instead
+    std::uint64_t slot_topology = 0;
+    D3D12_INDEX_BUFFER_VIEW slot_index_view{};
+    unsigned slot_vertex_views = 0;
+    unsigned last_slot = 0;
     float depth_bounds_min = 0.0f;
     float depth_bounds_max = 1.0f;
     bool depth_bounds_narrow = false;
@@ -2936,12 +2942,19 @@ static_assert(console_value_op(kConsoleListDepthBounds, kConsoleLayoutNewer) == 
                   console_to_pc_list_slot(kConsoleListCopyResourceX) == kListNotForwarded &&
                   console_to_pc_list_slot(kConsoleListDispatchShaped) == kListNotForwarded &&
                   console_to_pc_list_slot(kConsoleListSyncTop) == kListNotForwarded &&
-                  console_to_pc_list_slot(kConsoleListSyncBottom) == kListNotForwarded,
+                  console_to_pc_list_slot(kConsoleListSyncBottom) == kListNotForwarded &&
+                  console_to_pc_list_slot(kConsoleListSampleMask) == kListNotForwarded &&
+                  console_to_pc_list_slot(kConsoleListForceZOrder) == kListNotForwarded &&
+                  console_to_pc_list_slot(kConsoleListShadingRate) == kListNotForwarded &&
+                  console_to_pc_list_slot(kConsoleListQueryBegin) == kListNotForwarded &&
+                  console_to_pc_list_slot(kConsoleListQueryEnd) == kListNotForwarded &&
+                  console_to_pc_list_slot(kConsoleListQueryResolve) == kListNotForwarded,
               "the slots stay unmapped; slot 70 is a memory write on the older layout");
 
 struct SlotSwitches {
     bool copy_memory = false, depth_bounds = false, copy_resource = false, dispatch = false, sync_top = false,
-         sync_bottom = false;
+         sync_bottom = false, sample_mask = false, force_zorder = false, shading_rate = false, query_begin = false,
+         query_end = false, query_resolve = false;
 };
 const SlotSwitches& slot_switches() {
     static const SlotSwitches switches = [] {
@@ -2960,13 +2973,25 @@ const SlotSwitches& slot_switches() {
         s.dispatch = one(kConsoleListDispatchShaped);
         s.sync_top = one(kConsoleListSyncTop);
         s.sync_bottom = one(kConsoleListSyncBottom);
-        if (s.copy_memory || s.depth_bounds || s.copy_resource || s.dispatch || s.sync_top || s.sync_bottom)
-            std::fprintf(stderr, "[rt] d3d12_xs: console list slots forwarded:%s%s%s%s%s%s\n",
+        s.sample_mask = one(kConsoleListSampleMask);
+        s.force_zorder = one(kConsoleListForceZOrder);
+        s.shading_rate = one(kConsoleListShadingRate);
+        s.query_begin = one(kConsoleListQueryBegin);
+        s.query_end = one(kConsoleListQueryEnd);
+        s.query_resolve = one(kConsoleListQueryResolve);
+        if (s.copy_memory || s.depth_bounds || s.copy_resource || s.dispatch || s.sync_top || s.sync_bottom ||
+            s.sample_mask || s.force_zorder || s.shading_rate || s.query_begin || s.query_end || s.query_resolve)
+            std::fprintf(stderr, "[rt] d3d12_xs: console list slots forwarded:%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                         s.query_begin ? " 28 (BeginQuery)" : "", s.query_end ? " 29 (EndQuery)" : "",
+                         s.query_resolve ? " 30 (ResolveQueryData)" : "",
                          s.copy_memory ? " 62 (CopyMemoryToMemoryX)" : "",
                          s.depth_bounds ? " 70 (OMSetDepthBoundsX, recorded only)" : "",
+                         s.force_zorder ? " 75 (SetPixelShaderDepthForceZOrderX FALSE)" : "",
                          s.copy_resource ? " 86 (CopyResourceX)" : "",
+                         s.shading_rate ? " 126 (RSSetShadingRate 1x1, no combiner)" : "",
                          s.dispatch ? " 129 (DispatchMesh/DispatchX)" : "",
-                         s.sync_top ? " 131 (SyncTopOfPipeX)" : "", s.sync_bottom ? " 132 (SyncBottomOfPipeX)" : "");
+                         s.sync_top ? " 131 (SyncTopOfPipeX)" : "", s.sync_bottom ? " 132 (SyncBottomOfPipeX)" : "",
+                         s.sample_mask ? " 142 (OMSetSampleMaskX all samples)" : "");
         return s;
     }();
     return switches;
@@ -2985,9 +3010,144 @@ struct SlotCensus {
     static inline std::atomic<std::uint64_t> copy_min_step{~0ull};
     static inline std::atomic<std::uint64_t> bounds_narrow_calls{0};
     static inline std::atomic<std::uint64_t> bounds_narrow_draws{0};
+    static inline std::atomic<std::uint32_t> reports{0};
+    static inline std::atomic<std::uint64_t> reported_draws[4];
+    static constexpr unsigned kCallers = 8;
+    static inline std::atomic<std::uint64_t> callers[kListSlots][kCallers];
+    static inline std::atomic<std::uint64_t> caller_hits[kListSlots][kCallers];
+    static inline std::atomic<std::uint64_t> caller_overflow[kListSlots];
+    static inline std::atomic<std::uint32_t> prev_slot[kListSlots][kListSlots];
+    static inline std::atomic<std::uint32_t> next_slot[kListSlots][kListSlots];
 };
 constexpr std::uint32_t kSlotCensusCalls = 4;
+constexpr std::uint32_t kSlotDetailLines = 16;
 constexpr std::uint32_t kSlotRefusalLines = 8;
+constexpr unsigned kCensusDrawSlots[4] = {12, 13, 14, 61};
+
+constexpr bool census_slot(unsigned slot) {
+    return slot < kListSlots && slot != 7 && slot > 2 && console_to_pc_list_slot(slot) == kListNotForwarded;
+}
+
+// Argument shapes per unmapped slot: a word below 0x100000, a word whose low half is 0 and a word with its top 16 bits
+// set count by value; any other word counts by its 4 GiB region (an address).
+struct SlotShape {
+    std::uint64_t key[4];
+    std::uint64_t count;
+};
+struct SlotShapes {
+    static constexpr unsigned kMax = 24;
+    SlotShape entries[kMax];
+    unsigned used = 0;
+    std::uint64_t other = 0;
+};
+std::mutex& slot_shape_mutex() {
+    static std::mutex m;
+    return m;
+}
+SlotShapes* slot_shapes[kListSlots];
+
+constexpr std::uint64_t shape_word(std::uint64_t v) {
+    if (v < 0x100000 || (v & 0xffffffffull) == 0 || v >= 0xffff000000000000ull) return v;
+    return 0xa000000000000000ull | (v >> 32);
+}
+
+// True when this call's shape was seen for the first time (and kept).
+bool note_slot_shape(unsigned slot, const std::uint64_t (&words)[5]) {
+    const std::uint64_t key[4] = {shape_word(words[0]), shape_word(words[1]), shape_word(words[2]),
+                                  shape_word(words[3])};
+    std::lock_guard lock(slot_shape_mutex());
+    SlotShapes*& shapes = slot_shapes[slot];
+    if (!shapes) shapes = new (std::nothrow) SlotShapes;
+    if (!shapes) return false;
+    for (unsigned i = 0; i < shapes->used; ++i)
+        if (!std::memcmp(shapes->entries[i].key, key, sizeof key)) return ++shapes->entries[i].count, false;
+    if (shapes->used == SlotShapes::kMax) return ++shapes->other, false;
+    SlotShape& e = shapes->entries[shapes->used++];
+    std::memcpy(e.key, key, sizeof key);
+    e.count = 1;
+    return true;
+}
+
+// The title's return addresses into a slot: true for a caller seen for the first time.
+bool note_slot_caller(unsigned slot, std::uint64_t ra) {
+    for (unsigned i = 0; i < SlotCensus::kCallers; ++i) {
+        std::uint64_t seen = SlotCensus::callers[slot][i].load(std::memory_order_relaxed);
+        if (!seen && SlotCensus::callers[slot][i].compare_exchange_strong(seen, ra, std::memory_order_relaxed)) {
+            SlotCensus::caller_hits[slot][i].fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (seen == ra) {
+            SlotCensus::caller_hits[slot][i].fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    SlotCensus::caller_overflow[slot].fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+void census_append(char* line, std::size_t room, std::size_t& used, const char* fmt, ...) __attribute__((format(printf, 4, 5)));
+void census_append(char* line, std::size_t room, std::size_t& used, const char* fmt, ...) {
+    if (used >= room) return;
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(line + used, room - used, fmt, args);
+    va_end(args);
+    if (n > 0) used = (std::min)(room - 1, used + std::size_t(n));
+}
+
+// One line per slot with calls: its argument shapes with counts, its callers, and the console slots called right
+// before and right after it on the same list (the four most frequent of each).
+void report_slot_shapes() {
+    for (unsigned slot = 0; slot < kListSlots; ++slot) {
+        if (!census_slot(slot) || !ListStats::hits[slot].load(std::memory_order_relaxed)) continue;
+        char line[2400];
+        std::size_t used = 0;
+        census_append(line, sizeof line, used, "[rt] d3d12_xs: slot census: list slot %u after %llu calls: shapes", slot,
+               static_cast<unsigned long long>(ListStats::hits[slot].load(std::memory_order_relaxed)));
+        {
+            std::lock_guard lock(slot_shape_mutex());
+            if (const SlotShapes* shapes = slot_shapes[slot]) {
+                for (unsigned i = 0; i < shapes->used; ++i) {
+                    const SlotShape& e = shapes->entries[i];
+                    census_append(line, sizeof line, used, " %llux(", static_cast<unsigned long long>(e.count));
+                    for (int w = 0; w < 4; ++w)
+                        census_append(line, sizeof line, used, (e.key[w] >> 60) == 0xa ? "%sP%llx" : "%s0x%llx",
+                               w ? "," : "",
+                               static_cast<unsigned long long>((e.key[w] >> 60) == 0xa ? e.key[w] & 0xffffffffull
+                                                                                     : e.key[w]));
+                    census_append(line, sizeof line, used, ")");
+                }
+                if (shapes->other)
+                    census_append(line, sizeof line, used, " other %llu", static_cast<unsigned long long>(shapes->other));
+            }
+        }
+        census_append(line, sizeof line, used, " | callers");
+        for (unsigned i = 0; i < SlotCensus::kCallers; ++i)
+            if (const std::uint64_t ra = SlotCensus::callers[slot][i].load(std::memory_order_relaxed))
+                census_append(line, sizeof line, used, " 0x%llx:%llu", static_cast<unsigned long long>(ra),
+                       static_cast<unsigned long long>(
+                           SlotCensus::caller_hits[slot][i].load(std::memory_order_relaxed)));
+        if (const std::uint64_t o = SlotCensus::caller_overflow[slot].load(std::memory_order_relaxed))
+            census_append(line, sizeof line, used, " more:%llu", static_cast<unsigned long long>(o));
+        for (int dir = 0; dir < 2; ++dir) {
+            auto& table = dir ? SlotCensus::next_slot[slot] : SlotCensus::prev_slot[slot];
+            census_append(line, sizeof line, used, dir ? " | next" : " | prev");
+            std::uint32_t taken[4] = {};
+            unsigned top[4] = {};
+            for (unsigned other = 0; other < kListSlots; ++other) {
+                const std::uint32_t n = table[other].load(std::memory_order_relaxed);
+                for (int k = 0; k < 4; ++k) {
+                    if (n <= taken[k]) continue;
+                    for (int j = 3; j > k; --j) taken[j] = taken[j - 1], top[j] = top[j - 1];
+                    taken[k] = n, top[k] = other;
+                    break;
+                }
+            }
+            for (int k = 0; k < 4 && taken[k]; ++k) census_append(line, sizeof line, used, " %u:%u", top[k], taken[k]);
+        }
+        std::fprintf(stderr, "%s\n", line);
+    }
+}
 
 void append_flag_names(char* out, std::size_t room, std::uint32_t value,
                        std::span<const std::pair<std::uint32_t, const char*>> names) {
@@ -3033,12 +3193,20 @@ const void* object_vtable(std::uint64_t value) {
 }
 
 // Whether `vtable` lies in the image this file is in (an object of this layer, COM or not), not the title's.
-bool vtable_in_module(const void* vtable) {
+const void* own_image_base() {
 #ifdef __APPLE__
     static const void* own_base = [] {
         Dl_info info{};
-        return dladdr(reinterpret_cast<const void*>(&vtable_in_module), &info) ? info.dli_fbase : nullptr;
+        return dladdr(reinterpret_cast<const void*>(&own_image_base), &info) ? info.dli_fbase : nullptr;
     }();
+    return own_base;
+#else
+    return nullptr;
+#endif
+}
+bool vtable_in_module(const void* vtable) {
+#ifdef __APPLE__
+    const void* own_base = own_image_base();
     Dl_info info{};
     return vtable && own_base && dladdr(vtable, &info) && info.dli_fbase == own_base;
 #else
@@ -3086,8 +3254,12 @@ static_assert(console_stream_types_agree(), "the slot-129 stream walk numbers su
 
 // The kind of the pipeline state bound on a list (slot 25, Reset, ClearState, a bundle's). The real list has taken
 // that pointer already (SetPipelineState resolves it the same way), so it is one of this layer's pipeline states.
-ConsolePsoKind console_pso_kind(std::uint64_t pso, bool& stream_known) {
+// The record is walked with both numberings (slot 86 keeps console streams, the native factory PC ones); when both
+// readings walk and disagree on the mesh stage the kind is unknown.
+ConsolePsoKind console_pso_kind(std::uint64_t pso, bool& stream_known, ConsoleStreamSummary* summary = nullptr,
+                                int* readings = nullptr) {
     stream_known = false;
+    if (readings) *readings = 0;
     if (!pso) return ConsolePsoKind::none;
     auto* state = reinterpret_cast<ID3D12PipelineState*>(pso);
     if (rt::d3d12::compute_pipeline_id(state)) return ConsolePsoKind::compute;
@@ -3095,10 +3267,50 @@ ConsolePsoKind console_pso_kind(std::uint64_t pso, bool& stream_known) {
     const PsoStreamRecord* record = find_pso_record(state);
     if (!record) return ConsolePsoKind::graphics;
     const auto& bytes = record->bytes();
-    int mesh = console_stream_mesh_stage(bytes.data(), bytes.size(), true);
-    if (mesh < 0) mesh = console_stream_mesh_stage(bytes.data(), bytes.size(), false);
-    stream_known = mesh >= 0;
-    return mesh > 0 ? ConsolePsoKind::mesh : ConsolePsoKind::graphics;
+    ConsoleStreamSummary as_console, as_pc;
+    const bool console = console_stream_walk(bytes.data(), bytes.size(), true, as_console);
+    const bool pc = console_stream_walk(bytes.data(), bytes.size(), false, as_pc);
+    if (readings) *readings = (console ? 1 : 0) | (pc ? 2 : 0);
+    if (!console && !pc) return ConsolePsoKind::graphics;
+    if (console && pc && as_console.mesh() != as_pc.mesh()) return ConsolePsoKind::unknown;
+    const ConsoleStreamSummary& s = console ? as_console : as_pc;
+    stream_known = true;
+    if (summary) *summary = s;
+    return s.mesh() ? ConsolePsoKind::mesh : ConsolePsoKind::graphics;
+}
+
+// The bound pipeline's stream (stages with code, topology type, sample mask, input elements, which numberings walk)
+// and the input-assembly state of the list, for the slot-129 census lines.
+void describe_draw_state(ListProxy* self, char* out, std::size_t room) {
+    std::size_t used = 0;
+    bool known = false;
+    ConsoleStreamSummary s;
+    int readings = 0;
+    const ConsolePsoKind kind = console_pso_kind(self->slot_pso, known, &s, &readings);
+    static constexpr std::pair<unsigned, const char*> kStageNames[] = {
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, "VS"}, {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, "HS"},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, "DS"}, {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, "GS"},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, "AS"}, {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, "MS"},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, "PS"}, {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, "CS"}};
+    census_append(out, room, used, " | pso kind %d readings %s", int(kind),
+                  readings == 3 ? "console+pc" : readings == 1 ? "console" : readings == 2 ? "pc" : "none");
+    if (known) {
+        census_append(out, room, used, " stages");
+        for (const auto& [type, name] : kStageNames)
+            if (s.has(type)) census_append(out, room, used, " %s", name);
+        census_append(out, room, used, " topology type %u sample mask 0x%x input elements %u", s.topology_type,
+                      s.sample_mask, s.input_elements);
+    }
+    const rt::d3d12::RootArgumentLayout* root =
+        self->slot_graphics_root
+            ? rt::d3d12::root_signature_layout(reinterpret_cast<ID3D12RootSignature*>(self->slot_graphics_root))
+            : nullptr;
+    census_append(out, room, used, " | ia topology %llu index view 0x%llx size %u format %d vertex views %u | "
+                  "graphics root %s",
+                  static_cast<unsigned long long>(self->slot_topology),
+                  static_cast<unsigned long long>(self->slot_index_view.BufferLocation),
+                  self->slot_index_view.SizeInBytes, int(self->slot_index_view.Format), self->slot_vertex_views,
+                  !root ? "none" : root->mesh_ok ? "fits the mesh window" : "too large for the mesh window");
 }
 
 // What a list-call argument names: a proxy, the bound pipeline state, a resource (by a learned vtable), another object
@@ -3130,7 +3342,9 @@ void describe_slot_arg(ListProxy* self, std::uint64_t value, char* out, std::siz
                                   static_cast<unsigned long long>(d.Width), d.Height, d.DepthOrArraySize));
     }
     if (const void* vt = object_vtable(value); vt && vtable_in_module(vt))
-        return void(std::snprintf(out, room, "object of this layer (vtable %p%s)", vt,
+        return void(std::snprintf(out, room, "object of this layer (vtable %p, image +0x%llx%s)", vt,
+                                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(vt) -
+                                                                  reinterpret_cast<std::uintptr_t>(own_image_base())),
                                   resource_vtables_learned() ? "" : ", no resource vtable learned yet"));
     DeviceProxy* device = self->device;
     if (device && device->resource_provider) {
@@ -3157,7 +3371,7 @@ const char* console_pso_kind_name(ListProxy* self) {
     case ConsolePsoKind::compute: return "compute";
     case ConsolePsoKind::mesh: return "mesh (stream)";
     case ConsolePsoKind::graphics: return known ? "graphics (stream, no mesh stage)" : "graphics (no stream kept)";
-    case ConsolePsoKind::unknown: return "unknown";
+    case ConsolePsoKind::unknown: return "unknown (not a pipeline of this layer, or its stream reads both ways)";
     }
 #endif
     (void)self;
@@ -3165,8 +3379,10 @@ const char* console_pso_kind_name(ListProxy* self) {
 }
 
 // One line every 10 s (checked every 64th unmapped call): calls per unmapped slot since the last line, with what the
-// forwards did, the smallest step between slot-62 destinations, and the slot-70 bounds narrower than 0..1.
-void slot_census_tick() {
+// forwards did, the draw calls (12, 13, 14, 61) in the same window and the smallest step between slot-62 destinations;
+// after the 1st, 2nd, 4th and 8th line and every 30th, the per-slot shape lines (report_slot_shapes). The memory writes
+// and waits the list values handle (console_value_op) are counted too, marked "(values)".
+void slot_census_tick(unsigned char layout) {
     if ((SlotCensus::ticks.fetch_add(1, std::memory_order_relaxed) & 63) != 0) return;
     const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -3188,26 +3404,54 @@ void slot_census_tick() {
         const std::uint64_t df = fwd - SlotCensus::reported_forwarded[slot].exchange(fwd, std::memory_order_relaxed);
         const std::uint64_t dr = ref - SlotCensus::reported_refused[slot].exchange(ref, std::memory_order_relaxed);
         if (!dh) continue;
-        used += std::snprintf(line + used, sizeof line - used, " %u:%llu", slot, static_cast<unsigned long long>(dh));
-        if ((df || dr) && used < sizeof line)
-            used += std::snprintf(line + used, sizeof line - used, "(fwd %llu ref %llu)",
-                                  static_cast<unsigned long long>(df), static_cast<unsigned long long>(dr));
+        census_append(line, sizeof line, used, " %u:%llu%s", slot, static_cast<unsigned long long>(dh),
+                      console_value_op(slot, layout) != ConsoleValueOp::none ? "(values)" : "");
+        if (df || dr)
+            census_append(line, sizeof line, used, "(fwd %llu ref %llu)", static_cast<unsigned long long>(df),
+                          static_cast<unsigned long long>(dr));
     }
-    if (used >= sizeof line) used = sizeof line - 1;
+    char draws[160];
+    std::size_t draws_used = 0;
+    draws[0] = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const std::uint64_t hits = ListStats::hits[kCensusDrawSlots[i]].load(std::memory_order_relaxed);
+        census_append(draws, sizeof draws, draws_used, " %u:%llu", kCensusDrawSlots[i],
+                      static_cast<unsigned long long>(
+                          hits - SlotCensus::reported_draws[i].exchange(hits, std::memory_order_relaxed)));
+    }
     const std::uint64_t step = SlotCensus::copy_min_step.load(std::memory_order_relaxed);
     std::fprintf(stderr,
-                 "[rt] d3d12_xs: unmapped list slots, calls in %.1f s:%s | slot-62 smallest dst step 0x%llx | slot-70 "
-                 "narrow bounds: %llu calls, %llu draws under them\n",
-                 double(now - last) / 1000.0, used ? line : " none",
+                 "[rt] d3d12_xs: unmapped list slots, calls in %.1f s:%s | draw slots:%s | slot-62 smallest dst step "
+                 "0x%llx | slot-70 narrow bounds: %llu calls, %llu draws under them\n",
+                 double(now - last) / 1000.0, used ? line : " none", draws,
                  static_cast<unsigned long long>(step == ~0ull ? 0 : step),
                  static_cast<unsigned long long>(SlotCensus::bounds_narrow_calls.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(SlotCensus::bounds_narrow_draws.load(std::memory_order_relaxed)));
+    const std::uint32_t report = SlotCensus::reports.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (report == 1 || report == 2 || report == 4 || report == 8 || report % 30 == 0) report_slot_shapes();
 }
 
-// The census of a call that reaches the unmapped path: counted (note_list_slot), the 10 s line, and for the first
-// four calls of each slot its words, what each pointer-sized word names, the bound pipeline kind and the list type.
+#ifdef LEONIDA_VULKAN_DEVICE
+// The first 32 bytes behind a pointer word the census named as mapped memory, re-checked as readable first.
+void dump_slot_pointer(std::uint64_t value, char* out, std::size_t room) {
+    std::size_t used = std::strlen(out);
+    const void* p = reinterpret_cast<const void*>(value);
+    if (value < 0x100000 || !accessible_range(p, 32, false)) return;
+    std::uint64_t q[4];
+    std::memcpy(q, p, sizeof q);
+    census_append(out, room, used, " *0x%llx=[%llx %llx %llx %llx]", static_cast<unsigned long long>(value),
+                  static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]),
+                  static_cast<unsigned long long>(q[2]), static_cast<unsigned long long>(q[3]));
+}
+#endif
+
+// The census of a call that reaches the unmapped path: counted (note_list_slot), the 10 s line, the caller and the
+// argument shape. A detailed line (each word named, the 32 bytes behind mapped pointers, the bound pipeline kind and
+// list type; for slot 129 the bound stream and input assembly) for the first four calls of each slot, then for each
+// new shape or caller, up to kSlotDetailLines a slot.
 void slot_census(ListProxy* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
-                 std::uint64_t a4, std::uint64_t a5, unsigned char layout, bool floats = false) {
+                 std::uint64_t a4, std::uint64_t a5, unsigned char layout, std::uint64_t caller, unsigned prev,
+                 bool floats = false) {
     if (slot >= kListSlots) return;
     if (slot == kConsoleListCopyMemory && a1) {
         const std::uint64_t last = SlotCensus::copy_last_dst.exchange(a1, std::memory_order_relaxed);
@@ -3218,19 +3462,26 @@ void slot_census(ListProxy* self, unsigned slot, std::uint64_t a1, std::uint64_t
                    !SlotCensus::copy_min_step.compare_exchange_weak(seen, step, std::memory_order_relaxed)) {}
         }
     }
-    slot_census_tick();
-    if (SlotCensus::logged[slot].load(std::memory_order_relaxed) >= kSlotCensusCalls) return;
-    const std::uint32_t n = SlotCensus::logged[slot].fetch_add(1, std::memory_order_relaxed);
-    if (n >= kSlotCensusCalls) return;
-    char kinds[5][96] = {};
+    if (prev < kListSlots) SlotCensus::prev_slot[slot][prev].fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t words[5] = {a1, a2, a3, a4, a5};
+    const bool new_caller = note_slot_caller(slot, caller);
+    const bool new_shape = note_slot_shape(slot, words);
+    slot_census_tick(layout);
+    const std::uint32_t seen = SlotCensus::logged[slot].load(std::memory_order_relaxed);
+    if (seen >= kSlotDetailLines || (seen >= kSlotCensusCalls && !new_shape && !new_caller)) return;
+    const std::uint32_t n = SlotCensus::logged[slot].fetch_add(1, std::memory_order_relaxed);
+    if (n >= kSlotDetailLines) return;
+    char kinds[5][96] = {};
+    char dumps[400] = {};
     for (int i = 0; i < 5; ++i) {
 #ifdef LEONIDA_VULKAN_DEVICE
         if (!floats) describe_slot_arg(self, words[i], kinds[i], sizeof kinds[i]);
+        if (!std::strncmp(kinds[i], "mapped", 6) || !std::strncmp(kinds[i], "object of this layer", 20))
+            dump_slot_pointer(words[i], dumps, sizeof dumps);
 #endif
         if (!kinds[i][0]) std::snprintf(kinds[i], sizeof kinds[i], "-");
     }
-    char extra[200] = {};
+    char extra[640] = {};
     if (floats) {
         float lo, hi;
         const auto lo_bits = static_cast<std::uint32_t>(a1), hi_bits = static_cast<std::uint32_t>(a2);
@@ -3247,15 +3498,24 @@ void slot_census(ListProxy* self, unsigned slot, std::uint64_t a1, std::uint64_t
         std::snprintf(extra, sizeof extra, " copy-shape %s 2x-write-shape %s",
                       console_copy_memory_shape(a1, a2, a3, a4) ? "yes" : "no",
                       (static_cast<std::uint32_t>(a3) & ~kConsoleWrite2xSyncFlags) == 0 ? "yes" : "no");
+    } else if (slot == kConsoleListDispatchShaped && !self->bundle) {
+#ifdef LEONIDA_VULKAN_DEVICE
+        describe_draw_state(self, extra, sizeof extra);
+#endif
+    } else if (slot == kConsoleListDepthBounds && layout != kConsoleLayoutOlder) {
+        std::snprintf(extra, sizeof extra, " (OMSetDepthBoundsX: the integer words are stale registers, its floats are in "
+                                           "XMM1/XMM2; GTA6RT_XS_SLOT_70 reads them)");
     }
     const auto type = self->real ? static_cast<int>(self->real->GetType()) : -1;
     std::fprintf(stderr,
                  "[rt] d3d12_xs: slot census: list slot %u call %u (0x%llx 0x%llx 0x%llx 0x%llx 0x%llx) "
-                 "[%s] [%s] [%s] [%s] [%s] pso %s list type %d%s layout %u%s\n",
+                 "[%s] [%s] [%s] [%s] [%s] pso %s list type %d%s layout %u caller 0x%llx%s prev slot %u%s%s%s\n",
                  slot, n + 1, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
                  static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a4),
                  static_cast<unsigned long long>(a5), kinds[0], kinds[1], kinds[2], kinds[3], kinds[4],
-                 console_pso_kind_name(self), type, self->bundle ? " (bundle)" : "", unsigned(layout), extra);
+                 console_pso_kind_name(self), type, self->bundle ? " (bundle)" : "", unsigned(layout),
+                 static_cast<unsigned long long>(caller), new_caller ? " (new caller)" : "", prev,
+                 new_shape ? " (new shape)" : "", dumps, extra);
 }
 
 void slot_refused(unsigned slot, const char* why, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
@@ -3271,10 +3531,13 @@ void slot_refused(unsigned slot, const char* why, std::uint64_t a1, std::uint64_
 
 void slot_forwarded(unsigned slot) { SlotCensus::forwarded[slot].fetch_add(1, std::memory_order_relaxed); }
 
-// Reset and ClearState: the given pipeline state, no root signatures, default depth bounds.
+// Reset and ClearState: the given pipeline state, no root signatures, no input assembly state, default depth bounds.
 void reset_slot_state(ListProxy* self, std::uint64_t pso) {
     self->slot_pso = pso;
     self->slot_compute_root = self->slot_graphics_root = 0;
+    self->slot_topology = 0;
+    self->slot_index_view = {};
+    self->slot_vertex_views = 0;
     self->depth_bounds_min = 0.0f;
     self->depth_bounds_max = 1.0f;
     self->depth_bounds_narrow = false;
@@ -3296,21 +3559,119 @@ void record_full_barrier(ListProxy* self) {
     self->real->ResourceBarrier(1, &barrier);
 }
 
+void apply_deferred_waits(ListProxy* self);
+
 // The opt-in forwards of the console-only slots (d3d12_xs_device.h). True when the call was forwarded; every case
 // not forwarded is counted and logged (slot_refused), never silently dropped.
 bool forward_console_slot(ListProxy* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
-                          std::uint64_t a4, std::uint64_t a5, unsigned char layout) {
+                          std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, unsigned char layout) {
     const SlotSwitches& on = slot_switches();
     const bool wanted = (slot == kConsoleListCopyMemory && on.copy_memory) ||
                         (slot == kConsoleListCopyResourceX && on.copy_resource) ||
                         (slot == kConsoleListDispatchShaped && on.dispatch) ||
                         (slot == kConsoleListSyncTop && on.sync_top) ||
-                        (slot == kConsoleListSyncBottom && on.sync_bottom);
+                        (slot == kConsoleListSyncBottom && on.sync_bottom) ||
+                        (slot == kConsoleListSampleMask && on.sample_mask) ||
+                        (slot == kConsoleListForceZOrder && on.force_zorder) ||
+                        (slot == kConsoleListShadingRate && on.shading_rate) ||
+                        (slot == kConsoleListQueryBegin && on.query_begin) ||
+                        (slot == kConsoleListQueryEnd && on.query_end) ||
+                        (slot == kConsoleListQueryResolve && on.query_resolve);
     if (!wanted) return false;
     if (layout == kConsoleLayoutOlder)
         return slot_refused(slot, "the older console layout puts another method here", a1, a2, a3, a4), false;
     if (self->bundle) return slot_refused(slot, "recorded on a bundle", a1, a2, a3, a4), false;
     const D3D12_COMMAND_LIST_TYPE type = self->real->GetType();
+    if (slot == kConsoleListQueryBegin || slot == kConsoleListQueryEnd || slot == kConsoleListQueryResolve) {
+        // The heap is the real device's: the device proxy hands CreateQueryHeap's object out as it is. Occlusion kinds
+        // only (the title's are type 0); BeginQuery/EndQuery keep the count of open queries the list cut respects.
+        const auto query = static_cast<D3D12_QUERY_TYPE>(static_cast<std::uint32_t>(a2));
+        if (query != D3D12_QUERY_TYPE_OCCLUSION && query != D3D12_QUERY_TYPE_BINARY_OCCLUSION)
+            return slot_refused(slot, "a query type other than occlusion", a1, a2, a3, a4), false;
+        if (type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+            return slot_refused(slot, "an occlusion query on a list that is not direct", a1, a2, a3, a4), false;
+#ifdef LEONIDA_VULKAN_DEVICE
+        // The real device's query heap class, learned once from a heap of one occlusion query made for the purpose.
+        static const void* const heap_vtable = [device = self->device->real] {
+            D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 1, 0};
+            ID3D12QueryHeap* probe = nullptr;
+            if (FAILED(device->CreateQueryHeap(&desc, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&probe))) ||
+                !probe)
+                return static_cast<const void*>(nullptr);
+            const void* vt = *reinterpret_cast<const void* const*>(probe);
+            probe->Release();
+            return vt;
+        }();
+        const void* vt = object_vtable(a1);
+        if (!vt || vt != heap_vtable)
+            return slot_refused(slot, "the heap is not a query heap of the real device", a1, a2, a3, a4), false;
+        auto* heap = reinterpret_cast<ID3D12QueryHeap*>(a1);
+        if (slot == kConsoleListQueryResolve) {
+            ID3D12Resource* dst = known_resource(a5);
+            if (!dst || dst->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || a6 % 8)
+                return slot_refused(slot, "the destination is not a known buffer at an 8-byte offset", a1, a2, a3, a4),
+                       false;
+            self->part_has_work = true;
+            self->real->ResolveQueryData(heap, query, static_cast<UINT>(a3), static_cast<UINT>(a4), dst, a6);
+            return slot_forwarded(slot), true;
+        }
+        self->part_has_work = true;
+        if (slot == kConsoleListQueryBegin) {
+            ++self->open_queries;
+            self->real->BeginQuery(heap, query, static_cast<UINT>(a3));
+        } else {
+            self->real->EndQuery(heap, query, static_cast<UINT>(a3));
+            if (self->open_queries && --self->open_queries == 0) apply_deferred_waits(self);
+        }
+        return slot_forwarded(slot), true;
+#else
+        return slot_refused(slot, "no object check in this build", a1, a2, a3, a4), false;
+#endif
+    }
+    if (slot == kConsoleListSampleMask) {
+        // OMSetSampleMaskX(QuadSampleMask): the mask for each pixel of a 2x2 quad replaces the pipeline's until the next
+        // SetPipelineState. All ones enables every sample, which is what the pipeline's own mask does when it is all
+        // ones too (with no pipeline bound the next SetPipelineState sets the mask anyway); the PC list has no per-list
+        // sample mask for anything else.
+#ifdef LEONIDA_VULKAN_DEVICE
+        bool known = false;
+        ConsoleStreamSummary s;
+        console_pso_kind(self->slot_pso, known, &s);
+        if (a1 == ~0ull && (!self->slot_pso || (known && s.sample_mask == ~0u))) return slot_forwarded(slot), true;
+        return slot_refused(slot, a1 != ~0ull ? "a quad sample mask that is not all ones (the PC list has no sample "
+                                                "mask of its own)"
+                                              : "all samples, but the bound pipeline's own mask is not all ones or "
+                                                "not known",
+                            a1, a2, a3, a4),
+               false;
+#else
+        return slot_refused(slot, "no pipeline streams in this build", a1, a2, a3, a4), false;
+#endif
+    }
+    if (slot == kConsoleListForceZOrder) {
+        // SetPixelShaderDepthForceZOrderX(FALSE) leaves each shader its own depth/stencil order, as the PC pipeline does.
+        if (static_cast<std::uint32_t>(a1) == 0) return slot_forwarded(slot), true;
+        return slot_refused(slot, "forcing the depth order of pixel shaders is not modelled", a1, a2, a3, a4), false;
+    }
+    if (slot == kConsoleListShadingRate) {
+        // RSSetShadingRate(base, combiners): a 1x1 base rate with no combiners or two pass-through ones is the default
+        // the list starts with; any coarser rate is refused (Metal draws at 1x1).
+#ifdef LEONIDA_VULKAN_DEVICE
+        std::uint32_t combiners[2] = {};
+        const void* p = reinterpret_cast<const void*>(a2);
+        const bool readable = !a2 || (a2 >= 0x100000 && accessible_range(p, sizeof combiners, false));
+        if (readable && a2) std::memcpy(combiners, p, sizeof combiners);
+        if (static_cast<std::uint32_t>(a1) == D3D12_SHADING_RATE_1X1 && readable && combiners[0] == 0 &&
+            combiners[1] == 0)
+            return slot_forwarded(slot), true;
+        return slot_refused(slot, !readable ? "the combiner pointer is not readable"
+                                            : "a shading rate or combiner other than 1x1 / pass-through",
+                            a1, a2, a3, a4),
+               false;
+#else
+        return slot_refused(slot, "no address check in this build", a1, a2, a3, a4), false;
+#endif
+    }
     if (slot == kConsoleListSyncTop || slot == kConsoleListSyncBottom) {
         if (!console_sync_is_barrier(static_cast<std::uint32_t>(a1))) return false;  // modifiers only: nothing to order
         record_full_barrier(self);
@@ -3428,20 +3789,26 @@ bool forward_console_slot(ListProxy* self, unsigned slot, std::uint64_t a1, std:
 }
 
 // Slot 70 with GTA6RT_XS_SLOT_70: OMSetDepthBoundsX(FLOAT Min, FLOAT Max) takes its floats in XMM1/XMM2, which the
-// all-integer list_slot thunk does not see. The bounds are recorded on the list and counted; Metal has no depth-bounds
-// test, so nothing is drawn differently yet (draws under bounds narrower than 0..1 are counted).
+// all-integer list_slot thunk does not see (the title's caller loads only XMM1/XMM2 before the call: the integer words
+// the census logs are stale registers). The bounds are recorded on the list and counted; Metal has no depth-bounds test
+// and the real list has no OMSetDepthBounds, so nothing is drawn differently (draws under bounds narrower than 0..1 are
+// counted).
 void WINAPI list_om_set_depth_bounds(ListProxy* self, FLOAT min_depth, FLOAT max_depth) {
     std::uint32_t lo = 0, hi = 0;
     std::memcpy(&lo, &min_depth, sizeof lo);
     std::memcpy(&hi, &max_depth, sizeof hi);
     const unsigned char layout = self->device->console_layout.load(std::memory_order_relaxed);
     note_list_slot(kConsoleListDepthBounds, lo, hi, 0, 0, layout);
+    const unsigned prev = self->last_slot;
+    self->last_slot = kConsoleListDepthBounds;
+    if (census_slot(prev)) SlotCensus::next_slot[prev][kConsoleListDepthBounds].fetch_add(1, std::memory_order_relaxed);
     if (layout == kConsoleLayoutOlder)
         return slot_refused(kConsoleListDepthBounds,
                             "the older console layout has a memory write here; the float thunk cannot read it "
                             "(GTA6RT_XS_SLOT_70 is for the newer layout)",
                             lo, hi, 0, 0);
-    slot_census(self, kConsoleListDepthBounds, lo, hi, 0, 0, 0, layout, true);
+    slot_census(self, kConsoleListDepthBounds, lo, hi, 0, 0, 0, layout,
+                reinterpret_cast<std::uint64_t>(_ReturnAddress()), prev, true);
     self->depth_bounds_min = min_depth;
     self->depth_bounds_max = max_depth;
     self->depth_bounds_narrow = !(min_depth <= 0.0f && max_depth >= 1.0f);
@@ -3797,6 +4164,9 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
     } else {
         const unsigned char layout = self->device->console_layout.load(std::memory_order_relaxed);
         note_list_slot(Slot, a1, a2, a3, a4, layout);
+        const unsigned prev = self->last_slot;
+        self->last_slot = Slot;
+        if (census_slot(prev)) SlotCensus::next_slot[prev][Slot].fetch_add(1, std::memory_order_relaxed);
         constexpr unsigned pc = console_to_pc_list_slot(Slot);
         if constexpr (pc == kListNotForwarded) {
 #ifdef LEONIDA_VULKAN_DEVICE
@@ -3835,11 +4205,14 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
                         note_bundle_value_op(op);
                 }
             }
-            slot_census(self, Slot, a1, a2, a3, a4, a5, layout);
+            slot_census(self, Slot, a1, a2, a3, a4, a5, layout, reinterpret_cast<std::uint64_t>(_ReturnAddress()), prev);
             if constexpr (Slot == kConsoleListCopyMemory || Slot == kConsoleListCopyResourceX ||
                           Slot == kConsoleListDispatchShaped || Slot == kConsoleListSyncTop ||
-                          Slot == kConsoleListSyncBottom)
-                forward_console_slot(self, Slot, a1, a2, a3, a4, a5, layout);
+                          Slot == kConsoleListSyncBottom || Slot == kConsoleListSampleMask ||
+                          Slot == kConsoleListForceZOrder || Slot == kConsoleListShadingRate ||
+                          Slot == kConsoleListQueryBegin || Slot == kConsoleListQueryEnd ||
+                          Slot == kConsoleListQueryResolve)
+                forward_console_slot(self, Slot, a1, a2, a3, a4, a5, a6, layout);
             return 0;  // unmodelled console slot: recorded above, never a PC call
         } else {
             if (pc >= self->pc_slot_count) {
@@ -3920,9 +4293,11 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
             } else if constexpr (Slot == 47) {
                 // IASetIndexBuffer(pView): the view's BufferLocation is a GPU VA; translate in a copy so the
                 // title's struct is not written.
+                self->slot_index_view = {};
                 if (a1) {
                     auto view = *reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1);
                     view.BufferLocation = upload_translate(self->device, view.BufferLocation);
+                    self->slot_index_view = view;
                     if (self->track_state) self->state.index_buffer(&view);
                     return reinterpret_cast<ForwardFn>(real_vtable[pc])(
                         self->real, reinterpret_cast<std::uint64_t>(&view), a2, a3, a4, a5, a6, a7, a8, a9,
@@ -3931,6 +4306,7 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
             } else if constexpr (Slot == 48) {
                 // IASetVertexBuffers(start, count, views): each view's BufferLocation is a GPU VA. The views are
                 // translated in the proxy's scratch array for the same reason as the index view.
+                self->slot_vertex_views = a3 && a2 ? static_cast<unsigned>(a1 + a2) : 0;
                 if (a3 && a2) {
                     const auto* in = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3);
                     self->vb_scratch.assign(in, in + a2);
@@ -4009,6 +4385,7 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
             if constexpr (is_list_state_slot(Slot)) {
                 if (self->track_state) note_list_state<Slot>(self, a1, a2, a3, a4);
             }
+            if constexpr (Slot == 20) self->slot_topology = a1;
             if constexpr (Slot == 25) self->slot_pso = a1;
             if constexpr (Slot == 33) self->slot_compute_root = a1;
             if constexpr (Slot == 34) self->slot_graphics_root = a1;
@@ -4037,6 +4414,10 @@ void WINAPI list_clear_depth_stencil_view(ListProxy* self, D3D12_CPU_DESCRIPTOR_
     note_list_slot(kConsoleClearDepthStencilView, static_cast<std::uint64_t>(dsv.ptr),
                    static_cast<std::uint64_t>(flags), depth_bits, stencil,
                    self->device->console_layout.load(std::memory_order_relaxed));
+    const unsigned prev = self->last_slot;
+    self->last_slot = kConsoleClearDepthStencilView;
+    if (census_slot(prev))
+        SlotCensus::next_slot[prev][kConsoleClearDepthStencilView].fetch_add(1, std::memory_order_relaxed);
     constexpr unsigned pc = console_to_pc_list_slot(kConsoleClearDepthStencilView);
     if (pc >= self->pc_slot_count) {
         static std::atomic<bool> beyond_warned{false};
