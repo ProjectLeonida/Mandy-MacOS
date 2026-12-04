@@ -67,7 +67,7 @@ int main() {
     check(SUCCEEDED(connect(out24, out16, &apu)) && apu, "XApuConnect succeeds with a handle");
     check(out24[0] == 0xcc && out24[23] == 0xcc, "XApuConnect leaves the title's 24-byte block alone");
     auto* base = reinterpret_cast<uint8_t*>(out16[0]);
-    check(base != nullptr && out16[1] >= 0x14000 + 128 * 0x1E00, "XApuConnect returns the shared buffer and its size");
+    check(base != nullptr && out16[1] == 0, "XApuConnect returns the shared buffer and a null result event");
     if (base) {
         const size_t last_output = 0x14000 + 127 * 0x1E00 + 0x1E00 - 1;  // the end of slot 127's output
         check(base[0] == 0 && base[last_output] == 0, "the shared buffer is zeroed");
@@ -90,7 +90,22 @@ int main() {
     }
     check(count(apu, 0) == 0, "XApuGetResultCount is 0 again");
     uint8_t result[0x50] = {};
-    check(FAILED(dequeue(apu, result)), "XApuDequeueResult on the empty queue fails");
+    check(dequeue(apu, result) == static_cast<HRESULT>(0x8AC81001),
+          "XApuDequeueResult on the empty queue is XAPU_E_PENDING_RESULTS");
+
+    // Reset (5) and Notify (4) each give one result of their type and slot; a type outside 1..5 is refused.
+    for (uint32_t type : {5u, 4u}) {
+        uint32_t command[16] = {type, 9};
+        check(enqueue(apu, command, 0) == S_OK, "XApuEnqueueCommand accepts a Reset or Notify command");
+        uint32_t queued[0x50 / 4] = {};
+        check(count(apu, 0) == 1 && dequeue(apu, queued) == S_OK && queued[0] == type && queued[1] == 9 && queued[13] == 0,
+              "the command yielded one result with its type and slot");
+    }
+    for (uint32_t type : {0u, 6u, 0x1000u}) {
+        uint32_t command[16] = {type, 9};
+        check(enqueue(apu, command, 0) == static_cast<HRESULT>(0x8AC81002) && count(apu, 0) == 0,
+              "a type outside 1..5 is XAPU_E_INVALID_COMMAND and yields no result");
+    }
     check(disconnect(apu) == S_OK, "XApuDisconnect succeeds");
 
     // XDspConnectWithMaximumStreamLimit(buffer, u32, u32, 0x80, 1, handle*), success read as a return of 0.

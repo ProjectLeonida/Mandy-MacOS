@@ -17,6 +17,15 @@ the library loudly.
                                                                        the CPU SlotTable, random and real keys
   desc_slots.py gputest OUTDIR [--keys N] [--real KEYS_FILE] MSL...     the same lookups as Metal kernels on the GPU
                                                                        (desc_slots_gputest, through tmem_slot.sh)
+
+Stamp option (`rewrite(..., stamp=...)`, off by default; GTA6RT_METAL_DESC_STAMP=1 with GTA6RT_METAL_TABLE_KIND=slots):
+a hit whose slot word 10 reads 0 stores 1 there (the word is already in the 16-byte load of index and flags, so the
+stamp adds no load; a stamped slot is not written again until the CPU clears it). The table reference loses its const.
+A store in a fragment function costs Apple GPUs early depth testing and hidden-surface removal (desc_stamp_ez_probe),
+so by default ("nonpixel") fragment libraries are left unstamped (vertex libraries too: a vertex function that
+writes device memory was never tried at pipeline creation; world draws use mesh rows); "eft" stamps fragment libraries that neither discard
+nor write depth / stencil / sample mask and adds [[early_fragment_tests]] (early-Z kept, HSR lost); "all" stamps every
+stage (measurement only).
 """
 import os
 import random
@@ -28,17 +37,38 @@ FNV_BASIS = "2166136261u"
 MAGIC = 0x32544C53
 MUL = (0x9E3779B1, 0x85EBCA77, 0xC2B2AE3D, 0x27D4EB2F, 0x165667B1, 0xD3A2646D, 0xFD7046C5, 0xB55A4F09)
 VERSION = 2
+STAMP_VERSION = 1
+STAMP_MODES = ("nonpixel", "eft", "all")
+STAMP_WORD = 10
 M32 = 0xFFFFFFFF
 
 _SIG = re.compile(r"^uint (\w+)\(((?:uint \w+, ){7}uint \w+), ((?:const )?device \w+& (\w+))\)$")
 
 
-def body_text(a, t, window):
+def _hit(slot, w2, indent, stamp):
+    """The return of a hit at slot expression `slot` whose third 16-byte word is `w2`; with the stamp, word 10 of the
+    slot is set when it reads 0."""
+    if not stamp:
+        return [indent + "return %s.x;" % w2]
+    return [indent + "if (%s.z == 0u)" % w2,
+            indent + "{",
+            indent + "    _sw[12u * %s + %du] = 1u;" % (slot, 16 + STAMP_WORD),
+            indent + "}",
+            indent + "return %s.x;" % w2]
+
+
+def body_text(a, t, window, stamp=False, keep_const=False):
     terms = ["%s * 0x%08Xu" % (x, m) for x, m in zip(a, MUL)]
     h = "((%s + %s) + (%s + %s)) + ((%s + %s) + (%s + %s))" % tuple(terms)
     lines = [
         "{",
         "    const device uint4* _sq = reinterpret_cast<const device uint4*>(&%s._m0[0u]);" % t,
+    ]
+    if stamp and keep_const:
+        lines.append("    device uint* _sw = const_cast<device uint*>(reinterpret_cast<const device uint*>(&%s._m0[0u]));" % t)
+    elif stamp:
+        lines.append("    device uint* _sw = reinterpret_cast<device uint*>(&%s._m0[0u]);" % t)
+    lines += [
         "    uint4 _sh = _sq[0u];",
         "    uint4 _sk0 = uint4(%s);" % ", ".join(a[:4]),
         "    uint4 _sk1 = uint4(%s);" % ", ".join(a[4:]),
@@ -59,19 +89,11 @@ def body_text(a, t, window):
             "    uint4 _sb1 = _sq[3u * _st + 5u];",
             "    uint4 _sb2 = _sq[3u * _st + 6u];",
         ]
-    lines += [
-        "    if (all(_sa0 == _sk0) && all(_sa1 == _sk1))",
-        "    {",
-        "        return _sa2.x;",
-        "    }",
-    ]
+    lines += ["    if (all(_sa0 == _sk0) && all(_sa1 == _sk1))", "    {"]
+    lines += _hit("_ss", "_sa2", "        ", stamp) + ["    }"]
     if window == 2:
-        lines += [
-            "    if (all(_sb0 == _sk0) && all(_sb1 == _sk1))",
-            "    {",
-            "        return _sb2.x;",
-            "    }",
-        ]
+        lines += ["    if (all(_sb0 == _sk0) && all(_sb1 == _sk1))", "    {"]
+        lines += _hit("_st", "_sb2", "        ", stamp) + ["    }"]
     lines += [
         "    if ((_sa2.y & %du) == 0u)" % window,
         "    {",
@@ -82,7 +104,12 @@ def body_text(a, t, window):
         "        uint _su = (_ss + _sd) & _sh.x;",
         "        if (all(_sq[3u * _su + 4u] == _sk0) && all(_sq[3u * _su + 5u] == _sk1))",
         "        {",
-        "            return _sq[3u * _su + 6u].x;",
+    ]
+    if stamp:
+        lines += ["            uint4 _sc2 = _sq[3u * _su + 6u];"] + _hit("_su", "_sc2", "            ", True)
+    else:
+        lines += ["            return _sq[3u * _su + 6u].x;"]
+    lines += [
         "        }",
         "    }",
         "    return 0u;",
@@ -275,16 +302,57 @@ def lookup_spans(text):
     return spans
 
 
-def rewrite(text, window=2, noinline=None):
+def is_fragment(text):
+    return re.search(r"^(?:\[\[\w+\]\]\s*)?fragment ", text, re.M) is not None
+
+
+def is_vertex(text):
+    return re.search(r"^(?:\[\[\w+\]\]\s*)?vertex ", text, re.M) is not None
+
+
+def eft_safe(text):
+    """A fragment library whose results [[early_fragment_tests]] cannot change: no discard, no depth, stencil or
+    sample-mask output, no early_fragment_tests already."""
+    return not re.search(r"discard_fragment|\[\[depth\(|\[\[stencil\]\]|\[\[sample_mask\]\]|early_fragment_tests", text)
+
+
+def stamp_plan(text, stamp):
+    """(stamp the lookups?, add [[early_fragment_tests]]?) for stamp mode `stamp` (None: no stamp)."""
+    if stamp is None:
+        return False, False
+    if stamp not in STAMP_MODES:
+        raise ValueError("stamp %r: one of %s" % (stamp, ", ".join(STAMP_MODES)))
+    if stamp == "all" or not (is_fragment(text) or is_vertex(text)):
+        return True, False
+    if is_vertex(text):
+        return False, False
+    if stamp == "eft" and eft_safe(text):
+        return True, True
+    return False, False
+
+
+def _unconst_table(text, tables):
+    for name in sorted(tables):
+        if not (text.count("device " + name + "&") + text.count("device " + name + "*")):
+            raise RuntimeError("desc_slots stamp: the table type %s vanished" % name)
+        text = text.replace("const device " + name + "&", "device " + name + "&")
+        text = text.replace("const device " + name + "*", "device " + name + "*")
+    return text
+
+
+def rewrite(text, window=2, noinline=None, stamp=None, report=None, keep_const=False):
     """Returns (text, sites). Raises when a module holds an FNV basis this pass cannot rewrite. `noinline` (None: only
     in a mesh library) turns an always_inline lookup into a called one: on the four lanes-form mesh rows that was 6-24%
-    faster on the hit path than inlining it at every one of ~130 call sites; on a compute gather it was slower."""
+    faster on the hit path than inlining it at every one of ~130 call sites; on a compute gather it was slower.
+    `stamp` (None: off): see the module notes; `report` (a dict) gets stamped / eft. `keep_const` (measurement only):
+    the table keeps its `const device` declarations and the stamp stores through a const_cast."""
     if window not in (1, 2):
         raise ValueError("window 1 or 2")
+    stamped, eft = stamp_plan(text, stamp)
     if noinline is None:
         noinline = "[[mesh]]" in text
     spans = lookup_spans(text)
-    out, at = [], 0
+    out, at, tables = [], 0, set()
     for start, body, end, m in spans:
         fn = text[start:end]
         if text[start:end].count(FNV_BASIS) != 1:
@@ -298,12 +366,23 @@ def rewrite(text, window=2, noinline=None):
             if head[: start - at].endswith(pre):
                 head = head[: start - at - len(pre)] + "static __attribute__((noinline))\n" + head[start - at:]
         out.append(head)
-        out.append(body_text(a, m.group(4), window) + "\n")
+        out.append(body_text(a, m.group(4), window, stamped, keep_const) + "\n")
+        if stamped:
+            tables.add(re.match(r"(?:const )?device (\w+)&", m.group(3)).group(1))
         at = end
     out.append(text[at:])
     t = "".join(out)
     if FNV_BASIS in t:
         raise RuntimeError("desc_slots: an FNV basis left after the rewrite")
+    if stamped and spans and not keep_const:
+        t = _unconst_table(t, tables)
+        if eft:
+            t, n = re.subn(r"^fragment ", "[[early_fragment_tests]] fragment ", t, flags=re.M)
+            if not n:
+                raise RuntimeError("desc_slots stamp: no fragment entry for [[early_fragment_tests]]")
+    if report is not None:
+        report["stamped"] = bool(stamped and spans)
+        report["eft"] = bool(eft and stamped and spans)
     return t, len(spans)
 
 

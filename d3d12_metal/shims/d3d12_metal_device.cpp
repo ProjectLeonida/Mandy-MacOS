@@ -2732,6 +2732,11 @@ struct DeviceState {
         title_pool_wired += adds;
         title_pool_wired_by[pool_slot_kind] += adds;
         leonida::metal_ledger::add_imported(adds);
+        if (!title_pool_released_keys.empty() &&
+            title_pool_released_keys.erase(span == 1 ? (std::uint64_t(k) | (1ull << 63)) : ((std::uint64_t(k) << 16) | span))) {
+            ++title_pool_idle_remade;
+            title_pool_idle_remade_bytes += bytes;
+        }
         const std::uint64_t made = ++title_pool_made;
         if (made <= 4 || !(made & (made - 1)))
             std::fprintf(stderr, "[rt] d3d12-metal: title pool: chunk %zu (pool +0x%llx, %llu KiB) at shader VA 0x%llx; %zu "
@@ -3193,6 +3198,7 @@ struct DeviceState {
     bool title_pool_sync() {
         if (!title_pool_on()) return false;
         if (title_pool_census_on()) title_pool_census();
+        if (leonida::metal_pool_idle::idle_seconds() > 0) title_pool_idle_pass();
         const std::uint64_t now = rt::xmem::title_pool_generation();
         const std::uint64_t seen = title_pool_seen.load(std::memory_order_relaxed);
         if (now == seen) return false;
@@ -3379,6 +3385,152 @@ struct DeviceState {
                      machine_wired_mib());
         lock.unlock();
         title_pool_texture_census(heap_keys);
+    }
+    // GTA6RT_METAL_TITLE_POOL_IDLE_S=<s> (off): every max(2, s/4) s, chunk and span buffers by whether anything the GPU
+    // can reach names them: any V#-shaped half of any slot in a resource heap's GPU copy (its range up to 64 MiB, plus
+    // 64 KiB) or a title alias (its shader range plus the 64 KiB tail resolve hands out). Logged. With
+    // GTA6RT_METAL_TITLE_POOL_IDLE_RELEASE=1 a buffer unnamed for s seconds over 3 passes is released; the next resolve
+    // that names its pool bytes makes a new one over the same bytes. console_heap_mutex held (title_pool_sync).
+    std::chrono::steady_clock::time_point title_pool_idle_at{}, title_pool_idle_logged{};
+    std::uint64_t title_pool_idle_released = 0, title_pool_idle_released_bytes = 0, title_pool_idle_freed = 0;
+    std::uint64_t title_pool_idle_remade = 0, title_pool_idle_remade_bytes = 0;
+    std::unordered_set<std::uint64_t> title_pool_released_keys;  // chunk k | 1 << 63, or a span key
+    std::unordered_map<std::uint64_t, leonida::metal_pool_idle::State> title_pool_idle_states;  // same keys
+    leonida::metal_pool_idle::Graveyard<std::unique_ptr<leonida::gpu::Buffer>,
+                                        std::vector<std::pair<leonida::gpu::Fence*, std::uint64_t>>>
+        title_pool_graveyard;
+    void title_pool_idle_pass() {
+        namespace pi = leonida::metal_pool_idle;
+        const double idle_s = pi::idle_seconds();
+        const double period = std::max(2.0, idle_s / 4);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (t0 - title_pool_idle_at < std::chrono::duration<double>(period)) return;
+        title_pool_idle_at = t0;
+        const double now = std::chrono::duration<double>(t0.time_since_epoch()).count();
+        std::unique_lock lock(title_window_mutex);
+        if (!title_pool_base || !context) return;
+        std::vector<leonida::TitleVaAliases::Mapping> maps;
+        leonida::title_va_aliases().mappings(maps);
+        title_pool_graveyard.collect(now, 2 * period, [&](const auto& marks) { return context->reached(marks); });
+        struct Ref {
+            TitlePoolChunk* chunk;
+            std::size_t first, blocks;
+            std::uint64_t key;
+            bool span;
+        };
+        std::vector<Ref> refs;
+        std::vector<pi::Namer::Buf> bufs;
+        const auto add = [&](TitlePoolChunk& c, std::size_t first, std::uint64_t key, bool span) {
+            if (!c.buffer) return;
+            const std::uint64_t size = c.buffer->size();
+            bufs.push_back({c.shader_va, c.shader_va + size, refs.size()});
+            refs.push_back({&c, first, std::size_t((size + title_pool_chunk_bytes - 1) / title_pool_chunk_bytes), key, span});
+        };
+        for (std::size_t k = 0; k < title_pool_chunks.size(); ++k) add(title_pool_chunks[k], k, k | (1ull << 63), false);
+        for (auto& [key, c] : title_pool_spans) add(c, std::size_t(key >> 16), key, true);
+        pi::Namer namer(std::move(bufs));
+        constexpr std::uint64_t mask = (1ull << 48) - 1, kTail = 64ull << 10, kMaxRange = 64ull << 20;
+        std::uint64_t halves = 0;
+        for (const auto& heap : console_heaps) {
+            if (heap->imported || !heap->resource_heap || !heap->copy) continue;
+            const std::size_t slots = std::size_t(heap->bytes / kDescriptorSize);
+            for (std::size_t slot = 0; slot < slots; ++slot) {
+                const auto* c = reinterpret_cast<const std::uint32_t*>(heap->copy + slot * kDescriptorSize);
+                for (int h = 0; h < 2; ++h) {
+                    const std::uint32_t* w = c + 4 * h;
+                    if ((w[3] >> 30) || !w[2]) continue;
+                    ++halves;
+                    const std::uint64_t base = (std::uint64_t(w[0]) | (std::uint64_t(w[1] & 0xffff) << 32)) & mask;
+                    const std::uint32_t stride = (w[1] >> 16) & 0x3fffu;
+                    const std::uint64_t range = std::min<std::uint64_t>(std::uint64_t(w[2]) * (stride ? stride : 1), kMaxRange);
+                    namer.name(base, base + range + kTail);
+                }
+            }
+        }
+        for (const auto& m : maps) namer.name(m.shader_va, m.shader_va + (m.end - m.title_va) + kTail);
+        std::vector<std::uint8_t> named(refs.size(), 0), going(refs.size(), 0);
+        for (std::size_t i = 0; i < namer.size(); ++i) named[namer.buf(i).index] = namer.named(i);
+        std::vector<pi::Cover> covers(refs.size());
+        std::uint64_t unnamed = 0, unnamed_bytes = 0, ripe = 0, ripe_bytes = 0;
+        for (std::size_t i = 0; i < refs.size(); ++i) {
+            covers[i] = {refs[i].first, refs[i].blocks};
+            const std::uint64_t bytes = refs[i].chunk->buffer->size();
+            if (named[i]) {
+                title_pool_idle_states.erase(refs[i].key);
+                continue;
+            }
+            ++unnamed, unnamed_bytes += bytes;
+            if (pi::step(title_pool_idle_states[refs[i].key], false, now, idle_s, 3)) going[i] = 1, ++ripe, ripe_bytes += bytes;
+        }
+        if (title_pool_idle_states.size() > refs.size()) {
+            std::unordered_set<std::uint64_t> live;
+            for (const Ref& r : refs) live.insert(r.key);
+            std::erase_if(title_pool_idle_states, [&](const auto& e) { return !live.count(e.first); });
+        }
+        const std::uint64_t freed = pi::freed_blocks(title_pool_covered.size(), covers, going);
+        const bool release = pi::release_on() && ripe;
+        if (release) {
+            for (std::size_t i = 0; i < refs.size(); ++i)
+                if (going[i]) {
+                    title_pool_idle_release(*refs[i].chunk, now);
+                    title_pool_released_keys.insert(refs[i].key);
+                    title_pool_idle_states.erase(refs[i].key);
+                }
+            for (std::size_t i = 0; i < refs.size(); ++i)
+                if (going[i] && refs[i].span) title_pool_spans.erase(refs[i].key);
+            std::vector<std::uint8_t> still(title_pool_covered.size(), 0);
+            for (std::size_t i = 0; i < refs.size(); ++i)
+                if (!going[i])
+                    for (std::size_t b = covers[i].first; b < covers[i].first + covers[i].blocks && b < still.size(); ++b) still[b] = 1;
+            std::uint64_t freed_bytes = 0;
+            for (std::size_t i = 0; i < refs.size(); ++i)
+                if (going[i])
+                    for (std::size_t b = covers[i].first; b < covers[i].first + covers[i].blocks && b < still.size(); ++b)
+                        if (title_pool_covered[b] && !still[b]) {
+                            title_pool_covered[b] = 0;
+                            freed_bytes += std::min<std::uint64_t>(title_pool_chunk_bytes, title_pool_size - b * title_pool_chunk_bytes);
+                        }
+            freed_bytes = std::min(freed_bytes, title_pool_wired);
+            title_pool_wired -= freed_bytes;
+            leonida::metal_ledger::remove_imported(freed_bytes);
+            title_pool_idle_freed += freed_bytes;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (release || t0 - title_pool_idle_logged >= std::chrono::seconds(10)) {
+            title_pool_idle_logged = t0;
+            std::fprintf(stderr, "[rt] d3d12-metal: title pool idle (%s, %.0f s): %zu chunk buffers (%llu MiB wired), %llu "
+                                 "V# halves and %zu aliases looked at; unnamed now %llu (%.0f MiB), unnamed %.0f s over 3 "
+                                 "passes %llu (%.0f MiB; %.0f MiB of pool only they cover); released so far %llu (%.0f MiB of "
+                                 "buffers, %.0f MiB unwired), made again %llu (%.0f MiB), %zu awaiting the queues; %.1f ms; "
+                                 "machine wired %.0f MiB\n",
+                         pi::release_on() ? "release" : "log only", idle_s, refs.size(),
+                         static_cast<unsigned long long>(title_pool_wired >> 20), static_cast<unsigned long long>(halves),
+                         maps.size(), static_cast<unsigned long long>(unnamed), double(unnamed_bytes) / 1048576.0, idle_s,
+                         static_cast<unsigned long long>(ripe), double(ripe_bytes) / 1048576.0,
+                         double(freed * title_pool_chunk_bytes) / 1048576.0,
+                         static_cast<unsigned long long>(title_pool_idle_released),
+                         double(title_pool_idle_released_bytes) / 1048576.0, double(title_pool_idle_freed) / 1048576.0,
+                         static_cast<unsigned long long>(title_pool_idle_remade),
+                         double(title_pool_idle_remade_bytes) / 1048576.0, title_pool_graveyard.size(), ms,
+                         machine_wired_mib());
+        }
+    }
+    // One idle chunk or span buffer out: its VA range leaves replay's table, its backing is logged as released (heaps
+    // re-fix any V# that still names it), the pool aliases into it go, and the buffer waits for the queues before Metal
+    // releases (and unwires) it. title_window_mutex held.
+    void title_pool_idle_release(TitlePoolChunk& c, double now) {
+        std::unique_ptr<leonida::gpu::Buffer> buffer = std::move(c.buffer);
+        const std::uint64_t size = buffer->size(), shader = c.shader_va;
+        if (title_pool_per_encoder()) gta6rt::metal::set_encoder_resource(gpu.get(), buffer.get(), false);
+        context->remove_va_range(shader, buffer.get());
+        backing(buffer->host_gpu_address(), size, shader, false);
+        std::erase_if(title_pool_aliases, [&](const auto& e) {
+            return e.second.second >= shader && e.second.second < shader + size;
+        });
+        c.shader_va = 0;
+        ++title_pool_idle_released;
+        title_pool_idle_released_bytes += size;
+        title_pool_graveyard.bury(std::move(buffer), context->submitted(), now);
     }
     // The live re-fix a console heap owes after a released backing or an alias invalidation visits only the slots it
     // can concern: those whose title V#s reach an alias gone from the table since the heap's last alias snapshot,
@@ -8271,6 +8423,30 @@ public:
         out.hi = alias_watch_->hi;
         return true;
     }
+    struct RtRow {
+        std::uint64_t width = 0, height = 0, layers = 0, mips = 0, samples = 0, bytes = 0, ledger_bytes = 0;
+        std::uint32_t flags = 0, metal_format = 0;
+        int format = 0;
+        bool made = false, watched = false, extent = false, depth = false, depth24 = false, uav_rt = false, title = false;
+    };
+    bool rt_row(RtRow& out) const {
+        if (ledger_ != leonida::metal_ledger::render_target) return false;
+        out.width = desc_.Width, out.height = desc_.Height, out.layers = desc_.DepthOrArraySize;
+        out.mips = desc_.MipLevels, out.samples = std::max(1u, desc_.SampleDesc.Count);
+        out.flags = std::uint32_t(desc_.Flags);
+        out.format = int(desc_.Format);
+        out.metal_format = binding_.format;
+        out.made = !deferred_.load(std::memory_order_acquire);
+        out.bytes = deferred_bytes_ ? deferred_bytes_ : ledger_bytes_;
+        out.ledger_bytes = ledger_bytes_;
+        out.watched = alias_watch_ != nullptr;
+        out.extent = alias_watch_ && alias_watch_->extent.load(std::memory_order_acquire);
+        out.depth = binding_.depth_stencil;
+        out.depth24 = binding_.depth24;
+        out.uav_rt = alias_uav_rt_;
+        out.title = title_texture_;
+        return true;
+    }
     std::uint64_t in_place_texture_bytes() const { return in_place_ ? in_place_bytes_ : 0; }
     void publish_streamed_texture() {}
     bool back_streamed_texture() { return back_title_texture(); }
@@ -12424,26 +12600,144 @@ public:
                      double(mirrors) / 1048576.0,
                      double(title_evicted_now_.load(std::memory_order_relaxed)) / 1048576.0, rts.c_str(),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (leonida::metal_rt_alias::table_on()) report_rt_table(seconds);
+    }
+
+    // GTA6RT_METAL_RT_TABLE=1 with the census (off): every render-target texture, grouped by shape. Title-page
+    // candidates (metal_rt_alias) with created / first / last use and whether placed in an extent; then the other
+    // textures the ledger counts as render targets (committed, under GTA6RT_METAL_RT_ALIAS_MIN_KB, UAV-only, 3D, depth
+    // UAV planes) by why they are private. Log only.
+    void report_rt_table(double seconds) {
+        namespace ra = leonida::metal_rt_alias;
+        auto& st = state_;
+        const std::int64_t now = ra::now_ns();
+        const auto age = [&](std::int64_t t) { return t ? double(now - t) / 1e9 : -1.0; };
+        struct Agg {
+            std::uint64_t n = 0, bytes = 0, used = 0, placed = 0, idle10 = 0;
+            double newest_created = -1, oldest_last = -1, newest_last = -1;
+        };
+        std::map<std::string, Agg> cands;
+        std::set<const void*> owners;
+        std::uint64_t c_n = 0, c_bytes = 0, c_placed_bytes = 0, c_unused_bytes = 0, c_idle_bytes = 0, c_depth_bytes = 0;
+        st.rt_alias.for_each([&](const void* owner, const ra::Pool::Candidate& c, std::uint64_t extent_bytes) {
+            owners.insert(owner);
+            const std::uint64_t reads = c.watch ? c.watch->reads.load(std::memory_order_relaxed) : 0;
+            const std::uint64_t writes = c.watch ? c.watch->writes.load(std::memory_order_relaxed) : 0;
+            const double last = c.watch ? age(c.watch->last_ns.load(std::memory_order_relaxed)) : -1;
+            char key[160];
+            std::snprintf(key, sizeof key, "%ux%u x%u mips %u fmt %u%s%s %s", c.width, c.height, c.layers, c.mips, c.format,
+                          c.depth ? " depth" : "", c.msaa ? " msaa" : "", c.placed ? "placed" : extent_bytes ? "reserved" : "unplaced");
+            Agg& a = cands[key];
+            ++a.n, a.bytes += c.size;
+            const bool used = reads || writes;
+            a.used += used;
+            a.placed += c.placed;
+            const bool idle = !used || last > 10;
+            a.idle10 += idle;
+            const double created = age(c.created_ns);
+            if (created >= 0 && (a.newest_created < 0 || created < a.newest_created)) a.newest_created = created;
+            if (last >= 0) {
+                a.oldest_last = std::max(a.oldest_last, last);
+                a.newest_last = a.newest_last < 0 ? last : std::min(a.newest_last, last);
+            }
+            ++c_n, c_bytes += c.size;
+            if (c.placed) c_placed_bytes += c.size;
+            if (!used) c_unused_bytes += c.size;
+            if (idle) c_idle_bytes += c.size;
+            if (c.depth) c_depth_bytes += c.size;
+        });
+        std::vector<std::pair<std::string, Agg>> rows(cands.begin(), cands.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+        std::fprintf(stderr, "[rt] rt-table t=%.0fs: title-page candidates %llu, %.1f MiB of textures (placed %.1f, never used %.1f, "
+                             "idle > 10 s or never used %.1f, depth %.1f); %zu shapes:\n",
+                     seconds, static_cast<unsigned long long>(c_n), double(c_bytes) / 1048576.0,
+                     double(c_placed_bytes) / 1048576.0, double(c_unused_bytes) / 1048576.0, double(c_idle_bytes) / 1048576.0,
+                     double(c_depth_bytes) / 1048576.0, rows.size());
+        for (const auto& [key, a] : rows)
+            std::fprintf(stderr, "[rt] rt-table cand %s: n %llu %.2f MiB used %llu placed %llu idle>10s %llu; newest made %.0f s ago, "
+                                 "last use %.1f..%.1f s ago\n",
+                         key.c_str(), static_cast<unsigned long long>(a.n), double(a.bytes) / 1048576.0,
+                         static_cast<unsigned long long>(a.used), static_cast<unsigned long long>(a.placed),
+                         static_cast<unsigned long long>(a.idle10), a.newest_created, a.newest_last, a.oldest_last);
+        std::map<std::string, Agg> others;
+        std::map<std::string, std::uint64_t> why_bytes;
+        std::uint64_t o_n = 0, o_bytes = 0;
+        {
+            std::lock_guard lock(st.descriptor_mutex);
+            std::set<const void*> seen;
+            for (const auto& [address, owner] : st.images_by_address) {
+                if (!owner || owners.count(owner) || !seen.insert(owner).second) continue;
+                Resource::RtRow r;
+                if (!static_cast<const Resource*>(owner)->rt_row(r)) continue;
+                const bool rt_ds = r.flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+                const char* why = !r.title                ? "not title-placed"
+                                  : r.layers > 1 && !rt_ds ? "array/3D UAV"
+                                  : !rt_ds                 ? "UAV only"
+                                  : r.watched              ? "title RT, not a candidate (small or no pages)"
+                                                           : "title RT, not watched";
+                char key[200];
+                std::snprintf(key, sizeof key, "%s: %llux%llu x%llu mips %llu s%llu fmt %d/%u flags 0x%x%s%s%s", why,
+                              static_cast<unsigned long long>(r.width), static_cast<unsigned long long>(r.height),
+                              static_cast<unsigned long long>(r.layers), static_cast<unsigned long long>(r.mips),
+                              static_cast<unsigned long long>(r.samples), r.format, r.metal_format, r.flags,
+                              r.depth ? " depth" : "", r.depth24 ? " (D24/D16S8 as D32S8)" : "", r.made ? "" : " deferred");
+                Agg& a = others[key];
+                ++a.n, a.bytes += r.bytes;
+                a.used += r.made;
+                why_bytes[why] += r.bytes;
+                ++o_n, o_bytes += r.bytes;
+            }
+        }
+        std::string whys;
+        for (const auto& [why, b] : why_bytes) {
+            char text[96];
+            std::snprintf(text, sizeof text, "%s%s %.1f MiB", whys.empty() ? "" : "; ", why.c_str(), double(b) / 1048576.0);
+            whys += text;
+        }
+        rows.assign(others.begin(), others.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+        std::fprintf(stderr, "[rt] rt-table t=%.0fs: other render-target textures %llu, %.1f MiB (%s); %zu shapes:\n", seconds,
+                     static_cast<unsigned long long>(o_n), double(o_bytes) / 1048576.0, whys.c_str(), rows.size());
+        std::size_t printed = 0;
+        for (const auto& [key, a] : rows) {
+            if (++printed > 200) break;
+            std::fprintf(stderr, "[rt] rt-table other %s: n %llu %.2f MiB made %llu\n", key.c_str(),
+                         static_cast<unsigned long long>(a.n), double(a.bytes) / 1048576.0, static_cast<unsigned long long>(a.used));
+        }
     }
 
     // GTA6RT_METAL_TITLE_EVICT_FRAMES=<n> (off; needs GTA6RT_METAL_DESC_STAMP=1): a title texture copy no GPU lookup
-    // stamped for n presents and none of whose T#s a console heap slot holds loses its Metal texture; its indices read
-    // the fallback, its keys and indices stay. A stamp at one of them, or a non-shader use (the replay backs it again),
-    // makes it again from title memory and its views go back at the same indices; frames in between read the fallback.
+    // stamped for n presents and none of whose T#s a console heap slot held at a heap sweep (every n/4 presents) in
+    // that time loses its Metal texture; its indices read the fallback, its keys and indices stay. A stamp at one of
+    // them, a heap T# naming it at a sweep, or a non-shader use (the replay backs it again) makes it again from title
+    // memory and its views go back at the same indices; frames in between read the fallback. With the slots table,
+    // fragment shaders do not stamp (a store there costs early-Z and HSR): a copy read only by fragment shaders through
+    // a title-memory table, with no heap T# for n presents, reads the fallback until a heap T# or a stamp names it.
     struct TitleEvicted {
         std::shared_ptr<TitleTexture> t;
         Resource* r = nullptr;
-        std::uint64_t bytes = 0, serial = 0;
-        bool wanted = false;
+        std::uint64_t bytes = 0;
     };
     std::mutex title_evict_mutex_;
-    std::map<std::uint64_t, TitleEvicted> title_evicted_;          // by image address
-    std::unordered_map<std::uint64_t, std::uint64_t> title_used_;  // image address -> present serial last stamped
+    std::map<std::uint64_t, TitleEvicted> title_evicted_;  // by image address
+    leonida::bindless::TitleEvictState title_state_{title_evict_frames()};
     std::vector<leonida::DescriptorKey> title_stamp_keys_;
     std::uint64_t title_evict_serial_ = 0, title_sweep_serial_ = 0;
     std::uint64_t title_evicts_ = 0, title_evict_bytes_ = 0, title_restores_ = 0, title_restore_bytes_ = 0;
     std::uint64_t title_restored_by_stamp_ = 0, title_restored_after_use_ = 0, title_restore_retries_ = 0;
+    std::uint64_t title_restored_by_heap_ = 0;
     std::uint64_t title_evict_refused_views_ = 0, title_evict_gone_ = 0, title_heap_sweeps_skipped_ = 0;
+    // GTA6RT_METAL_TITLE_EVICT_DRY=1: every decision is made and counted, no copy is released or swapped.
+    std::map<std::uint64_t, std::uint64_t> title_dry_;  // image address -> bytes it would hold off
+    std::uint64_t title_dry_now_ = 0, title_dry_peak_ = 0, title_dry_evicts_ = 0, title_dry_bytes_ = 0;
+    std::uint64_t title_dry_back_stamp_ = 0, title_dry_back_heap_ = 0;
+    static bool title_evict_dry() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_EVICT_DRY");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        return on;
+    }
     std::atomic<std::uint64_t> title_evicted_now_{0};
     std::chrono::steady_clock::time_point title_evict_report_at_{};
     static std::uint64_t title_evict_frames() {
@@ -12459,7 +12753,8 @@ public:
         if (!frames || t_in_title_textures || !state_.bindless) return;
         if (!state_.bindless->stamps()) {
             std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TITLE_EVICT_FRAMES needs GTA6RT_METAL_DESC_STAMP=1 and "
-                                 "stamped libraries (rehash_world.sh WORK planned with REHASH_STAMP=1)\n");
+                                 "stamped libraries (fmix32: rehash_world.sh WORK planned with REHASH_STAMP=1; slots: "
+                                 "desc_slots stamp)\n");
             std::abort();
         }
         std::unique_lock evict_lock(title_evict_mutex_, std::try_to_lock);
@@ -12472,10 +12767,7 @@ public:
             std::lock_guard lock(state_.descriptor_mutex);
             for (const auto& key : title_stamp_keys_) {
                 const auto e = state_.image_entries.find(key);
-                if (e == state_.image_entries.end()) continue;
-                title_used_[e->second.address] = serial;
-                const auto ev = title_evicted_.find(e->second.address);
-                if (ev != title_evicted_.end()) ev->second.wanted = true;
+                if (e != state_.image_entries.end()) title_state_.used(e->second.address, serial);
             }
         }
         const bool sweep = serial - title_sweep_serial_ >= std::max<std::uint64_t>(1, frames / 4);
@@ -12501,21 +12793,44 @@ public:
             std::sort(heap_keys.begin(), heap_keys.end());
             heap_keys.erase(std::unique(heap_keys.begin(), heap_keys.end()), heap_keys.end());
         }
+        std::unordered_set<std::uint64_t> in_heap;
+        if (sweep && heaps_seen) {
+            std::lock_guard descriptors(state_.descriptor_mutex);
+            for (const auto& [key, entry] : state_.image_entries)
+                if (std::binary_search(heap_keys.begin(), heap_keys.end(), key)) in_heap.insert(entry.address);
+        }
+        std::unordered_set<std::uint64_t> wanted_by_heap;
+        for (const std::uint64_t address : in_heap) {
+            if (title_state_.is_evicted(address) && !title_state_.wanted(address)) wanted_by_heap.insert(address);
+            title_state_.used(address, serial);
+        }
         std::unique_lock lock(state_.title_texture_mutex, std::try_to_lock);
         if (!lock.owns_lock()) return;
         std::optional<InTitleTextures> inside(std::in_place);
         constexpr std::uint64_t kRestoreBytesPerFrame = 64ull << 20, kEvictBytesPerSweep = 256ull << 20;
         std::uint64_t restored_bytes = 0;
+        for (auto it = title_dry_.begin(); it != title_dry_.end();) {
+            if (!title_state_.wanted(it->first)) {
+                ++it;
+                continue;
+            }
+            ++(wanted_by_heap.count(it->first) ? title_dry_back_heap_ : title_dry_back_stamp_);
+            title_state_.restored(it->first, serial);
+            title_dry_now_ -= it->second;
+            it = title_dry_.erase(it);
+        }
         for (auto it = title_evicted_.begin(); it != title_evicted_.end();) {
             TitleEvicted& ev = it->second;
             if (ev.t->resource != ev.r) {
                 ++title_evict_gone_;
                 title_evicted_now_.fetch_sub(ev.bytes, std::memory_order_relaxed);
+                title_state_.gone(it->first);
                 it = title_evicted_.erase(it);
                 continue;
             }
             const bool backed = !ev.r->deferrable_sample();
-            if ((!ev.wanted && !backed) || restored_bytes >= kRestoreBytesPerFrame) {
+            const bool wanted = title_state_.wanted(it->first);
+            if ((!wanted && !backed) || restored_bytes >= kRestoreBytesPerFrame) {
                 ++it;
                 continue;
             }
@@ -12531,19 +12846,14 @@ public:
             restored_bytes += ev.bytes;
             ++title_restores_;
             title_restore_bytes_ += ev.bytes;
-            ++(backed && !ev.wanted ? title_restored_after_use_ : title_restored_by_stamp_);
-            title_used_[it->first] = serial;
+            ++(!wanted ? title_restored_after_use_ :
+               wanted_by_heap.count(it->first) ? title_restored_by_heap_ : title_restored_by_stamp_);
+            title_state_.restored(it->first, serial);
             title_evicted_now_.fetch_sub(ev.bytes, std::memory_order_relaxed);
             it = title_evicted_.erase(it);
         }
         if (sweep && heaps_seen) {
             title_sweep_serial_ = serial;
-            std::unordered_set<std::uint64_t> in_heap;
-            {
-                std::lock_guard descriptors(state_.descriptor_mutex);
-                for (const auto& [key, entry] : state_.image_entries)
-                    if (std::binary_search(heap_keys.begin(), heap_keys.end(), key)) in_heap.insert(entry.address);
-            }
             std::uint64_t evicted_bytes = 0;
             for (const auto& [title_address, t] : leonida::title_texture_snapshot(state_.title_textures)) {
                 if (evicted_bytes >= kEvictBytesPerSweep) break;
@@ -12553,11 +12863,22 @@ public:
                     continue;
                 const std::uint64_t address = r->image_address();
                 if (!address || title_evicted_.count(address) || in_heap.count(address)) continue;
-                const auto used = title_used_.try_emplace(address, serial).first;
-                if (serial - used->second < frames || !r->title_copy_evictable()) continue;
+                if (!title_state_.idle(address, serial) || !r->title_copy_evictable()) continue;
+                if (title_evict_dry()) {
+                    leonida::gpu::Texture* texture = r->image();
+                    const std::uint64_t bytes = texture ? texture->size() : 0;
+                    title_dry_[address] = bytes;
+                    title_state_.evicted(address);
+                    evicted_bytes += bytes;
+                    ++title_dry_evicts_;
+                    title_dry_bytes_ += bytes;
+                    title_dry_now_ += bytes;
+                    title_dry_peak_ = std::max(title_dry_peak_, title_dry_now_);
+                    continue;
+                }
                 if (!state_.swap_title_copy_views(address, nullptr)) {
                     ++title_evict_refused_views_;
-                    used->second = serial;
+                    title_state_.used(address, serial);
                     continue;
                 }
                 const std::uint64_t bytes = r->evict_title_copy();
@@ -12566,7 +12887,8 @@ public:
                     continue;
                 }
                 t->set_resource(r);
-                title_evicted_[address] = TitleEvicted{t, r, bytes, serial, false};
+                title_evicted_[address] = TitleEvicted{t, r, bytes};
+                title_state_.evicted(address);
                 evicted_bytes += bytes;
                 ++title_evicts_;
                 title_evict_bytes_ += bytes;
@@ -12581,7 +12903,8 @@ public:
             title_evict_report_at_ = now;
             std::fprintf(stderr,
                          "[rt] gpu-memory title-copy eviction (frames %llu): evicted now %zu (%.1f MiB); evicted %llu "
-                         "(%.1f MiB) and restored %llu (%.1f MiB: %llu by a stamp, %llu after a non-shader use) in all; "
+                         "(%.1f MiB) and restored %llu (%.1f MiB: %llu by a stamp, %llu by a heap T#, %llu after a "
+                         "non-shader use) in all; "
                          "restore retries %llu, refused for storage/shared views %llu, gone %llu, heap sweeps skipped "
                          "%llu, textures watched %zu, present %llu\n",
                          static_cast<unsigned long long>(frames), title_evicted_.size(),
@@ -12589,12 +12912,22 @@ public:
                          static_cast<unsigned long long>(title_evicts_), double(title_evict_bytes_) / 1048576.0,
                          static_cast<unsigned long long>(title_restores_), double(title_restore_bytes_) / 1048576.0,
                          static_cast<unsigned long long>(title_restored_by_stamp_),
+                         static_cast<unsigned long long>(title_restored_by_heap_),
                          static_cast<unsigned long long>(title_restored_after_use_),
                          static_cast<unsigned long long>(title_restore_retries_),
                          static_cast<unsigned long long>(title_evict_refused_views_),
                          static_cast<unsigned long long>(title_evict_gone_),
-                         static_cast<unsigned long long>(title_heap_sweeps_skipped_), title_used_.size(),
+                         static_cast<unsigned long long>(title_heap_sweeps_skipped_), title_state_.watched(),
                          static_cast<unsigned long long>(serial));
+            if (title_evict_dry())
+                std::fprintf(stderr,
+                             "[rt] gpu-memory title-copy eviction DRY (frames %llu): would hold off %zu copies (%.1f MiB) "
+                             "now, peak %.1f MiB; would evict %llu (%.1f MiB) and take back %llu by a stamp, %llu by a "
+                             "heap T# in all\n",
+                             static_cast<unsigned long long>(frames), title_dry_.size(), double(title_dry_now_) / 1048576.0,
+                             double(title_dry_peak_) / 1048576.0, static_cast<unsigned long long>(title_dry_evicts_),
+                             double(title_dry_bytes_) / 1048576.0, static_cast<unsigned long long>(title_dry_back_stamp_),
+                             static_cast<unsigned long long>(title_dry_back_heap_));
         }
     }
 

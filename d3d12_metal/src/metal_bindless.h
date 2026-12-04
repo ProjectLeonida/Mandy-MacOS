@@ -507,6 +507,64 @@ inline InPlaceResult write_slots_in_place(std::uint32_t* gpu, const SlotTable& t
     return out;
 }
 
+// A slot generation's GPU use stamps (desc_slots stamp: word 10 of a slot set by a hit): the key of every stamped slot
+// with an index goes to `out`, every stamp word is cleared. `bytes` bounds the read. Returns the keys added.
+inline std::size_t harvest_slot_stamps(std::uint32_t* words, std::uint64_t bytes, std::vector<DescriptorKey>& out) {
+    if (!words || bytes < kSlotHeaderWords * 4 || words[2] != kSlotMagic) return 0;
+    const std::uint64_t slots = std::uint64_t(words[0]) + 1;
+    if (bytes < (kSlotHeaderWords + slots * kSlotWords) * 4) return 0;
+    std::size_t n = 0;
+    std::uint32_t* w = words + kSlotHeaderWords;
+    for (std::uint64_t s = 0; s < slots; ++s, w += kSlotWords) {
+        if (!w[10]) continue;
+        w[10] = 0;
+        if (!w[8]) continue;
+        DescriptorKey key{};
+        std::memcpy(key.data(), w, sizeof(key));
+        out.push_back(key);
+        ++n;
+    }
+    return n;
+}
+
+// The title-copy eviction's decisions by image address (GTA6RT_METAL_TITLE_EVICT_FRAMES, the device shim keeps the
+// textures): a copy is watched from the first frame it is offered, idle once nothing used it for `frames` presents
+// (a GPU stamp, a console-heap T# naming it, a refused eviction or a restore count as uses), and an evicted copy is
+// wanted back at its next use.
+class TitleEvictState {
+public:
+    explicit TitleEvictState(std::uint64_t frames) : frames_(frames) {}
+    void used(std::uint64_t address, std::uint64_t serial) {
+        std::uint64_t& last = used_[address];
+        last = std::max(last, serial);
+        const auto e = evicted_.find(address);
+        if (e != evicted_.end()) e->second = true;
+    }
+    bool idle(std::uint64_t address, std::uint64_t serial) {
+        if (evicted_.count(address)) return false;
+        const std::uint64_t last = used_.try_emplace(address, serial).first->second;
+        return serial >= last && serial - last >= frames_;
+    }
+    void evicted(std::uint64_t address) { evicted_[address] = false; }
+    bool is_evicted(std::uint64_t address) const { return evicted_.count(address) != 0; }
+    bool wanted(std::uint64_t address) const {
+        const auto e = evicted_.find(address);
+        return e != evicted_.end() && e->second;
+    }
+    void restored(std::uint64_t address, std::uint64_t serial) {
+        evicted_.erase(address);
+        used(address, serial);
+    }
+    void gone(std::uint64_t address) { evicted_.erase(address); }
+    std::size_t watched() const { return used_.size(); }
+    std::size_t evicted_count() const { return evicted_.size(); }
+
+private:
+    std::uint64_t frames_;
+    std::unordered_map<std::uint64_t, std::uint64_t> used_;
+    std::unordered_map<std::uint64_t, bool> evicted_;
+};
+
 }  // namespace bindless
 
 class MetalBindless {
@@ -530,10 +588,11 @@ public:
     // GTA6RT_METAL_TABLE_KIND=slots: the table binding 2 holds is a bindless::SlotTable (table() then stays empty).
     bool slot_kind() const { return slots_ != nullptr; }
 
-    // GTA6RT_METAL_DESC_STAMP=1 (off, fnv1a_fmix32 only): the libraries in use write one byte a slot, after the slots in
-    // the generation buffer itself, at every hit (shaderc_msl desc_stamp). The bytes exist in every fnv1a_fmix32
-    // generation, stamping or not, so a stamped library never writes past a buffer. take_stamp_uses returns the keys
-    // stamped since its last call and clears them; nothing without GTA6RT_METAL_DESC_STAMP.
+    // GTA6RT_METAL_DESC_STAMP=1 (off; fnv1a_fmix32 or the slots kind): the libraries in use mark the slot of every hit
+    // (shaderc_msl desc_stamp: one byte a slot after the slots in the generation buffer itself; desc_slots stamp:
+    // word 10 of the slot, set when it reads 0). The fmix32 bytes exist in every fnv1a_fmix32 generation, stamping or
+    // not, so a stamped library never writes past a buffer. take_stamp_uses returns the keys stamped since its last
+    // call and clears them; nothing without GTA6RT_METAL_DESC_STAMP.
     bool stamps() const { return stamps_; }
     std::uint64_t stamp_bytes() const {
         return table_.hash_kind() == DescriptorHashKind::fnv1a_fmix32 ? table_.capacity() : 0;
@@ -621,6 +680,9 @@ private:
     std::deque<EmptyRecord> empty_records_;
     std::uint64_t next_record_ = 1;
     bindless::InPlaceRefills refills_;
+    // Slots kind with stamps: the untracked placement heap of each generation buffer (a GPU store into a tracked buffer
+    // orders every later encoder that binds it); declared before generations_ so it outlives their buffers.
+    std::unordered_map<const gpu::Buffer*, std::unique_ptr<gpu::Heap>> stamp_heaps_;
     std::chrono::steady_clock::time_point last_report_{};
     void report_in_place(std::chrono::steady_clock::time_point now);
     std::vector<Generation> generations_;
@@ -633,6 +695,11 @@ private:
     std::uint64_t slot_rebuilds_ = 0;
     bool flush_slots(std::unique_lock<std::mutex>& lock);
     void report_slots(std::chrono::steady_clock::time_point now);
+    // Slots kind with stamps: the keys stamped in `g` go to stamp_pending_ and its stamp words are cleared, before
+    // the generation is written over or freed and at every take_stamp_uses.
+    void harvest_slot_stamps(Generation& g);
+    std::vector<DescriptorKey> stamp_pending_;
+    std::uint64_t stamp_harvests_ = 0, stamp_keys_ = 0, stamp_harvest_us_ = 0;
     mutable std::mutex mutex_;
 };
 

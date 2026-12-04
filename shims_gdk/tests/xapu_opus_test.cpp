@@ -170,6 +170,26 @@ int main() {
     check(onset >= 4795 && onset <= 4810, "output aligned with the input after the pre-skip");
     check(std::fabs(amp - 0.4) < 0.02, "tone level");
 
+    const uint32_t reset[16] = {5, slot};
+    enqueue(h, reset, 0);
+    check(count(h, 0) == 1 && dequeue(h, res) == S_OK && res[0] == 5 && res[4] == slot, "reset: one type 5 result");
+    std::memcpy(base + slot * 0x280, packets[0].data(), packets[0].size());
+    Decode again{};
+    again.type = 3;
+    again.slot = slot;
+    again.rate = 48000.0f;
+    again.pre_skip = 312;
+    again.frames = 960;
+    again.bytes = static_cast<uint32_t>(packets[0].size());
+    again.input = reinterpret_cast<uint64_t>(base + slot * 0x280);
+    again.output_bytes = 0xf00;
+    again.output = reinterpret_cast<uint64_t>(base + 0x14000 + slot * 0x1e00);
+    enqueue(h, reinterpret_cast<const uint32_t*>(&again), 0);
+    uint32_t after_reset = 0;
+    std::memset(res, 0, sizeof res);
+    if (count(h, 0) == 1 && dequeue(h, res) == S_OK) std::memcpy(&after_reset, res + 0x34, 4);
+    check(after_reset == first_bytes, "after a reset the first packet is decoded as a stream's first again");
+
     const uint32_t close[16] = {2, slot};
     enqueue(h, close, 0);
     check(count(h, 0) == 1 && dequeue(h, res) == S_OK && res[0] == 2, "close: one type 2 result");

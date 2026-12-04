@@ -994,7 +994,10 @@ private:
         f.HResult = E_DSTORAGE_QUEUE_CLOSED;
         describe(e, f);
         record_failure(f);
-        log_once("closed", "an entry was enqueued on a closed queue (E_DSTORAGE_QUEUE_CLOSED); it never completes");
+        log_once("closed", "an entry was enqueued on a closed queue (E_DSTORAGE_QUEUE_CLOSED); a status entry "
+                           "completes with that error, anything else never completes");
+        if (e.type == Entry::Type::Status && e.status && e.index < e.status->capacity())
+            e.status->complete(e.index, E_DSTORAGE_QUEUE_CLOSED);
         release_references(e);
     }
 
@@ -1231,6 +1234,8 @@ private:
                 if (SUCCEEDED(hr)) {
                     e.status->complete(e.index, result);
                     since_notify_ = S_OK;
+                } else if (e.status && e.index < e.status->capacity()) {
+                    e.status->complete(e.index, hr);
                 }
                 notify_us = Timing::elapsed(begin);
                 if (leonida::dstorage::trace_enabled())

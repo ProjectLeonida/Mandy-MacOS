@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +52,17 @@ inline int mode() {
 }
 inline bool enabled() { return mode() == 2; }
 inline bool watching() { return mode() != 0; }
+// GTA6RT_METAL_RT_TABLE=1 (off): targets stamp their first and last use, for the census's per-target table.
+inline bool table_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_RT_TABLE");
+        return v && *v == '1';
+    }();
+    return on;
+}
+inline std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 inline bool poison() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_RT_ALIAS_POISON");
@@ -148,6 +160,7 @@ struct Watch {
     const Watch* clobbered_by = nullptr;
     std::vector<Watch*> overlaps;
     std::atomic<std::uint64_t> reads{0}, writes{0};
+    std::atomic<std::int64_t> first_ns{0}, last_ns{0};
 };
 
 struct Counters {
@@ -186,6 +199,12 @@ enum Action : int { act_none = 0, act_poison = 1, act_zero = 2 };
 // (compute writes through descriptors are not seen otherwise).
 inline int note_use(const void* opaque, int use) {
     auto* w = const_cast<Watch*>(static_cast<const Watch*>(opaque));
+    if (table_on() && use != use_common) {
+        const std::int64_t t = now_ns();
+        std::int64_t none = 0;
+        w->first_ns.compare_exchange_strong(none, t, std::memory_order_relaxed);
+        w->last_ns.store(t, std::memory_order_relaxed);
+    }
     if (use == use_read) w->reads.fetch_add(1, std::memory_order_relaxed);
     else if (use != use_common) w->writes.fetch_add(1, std::memory_order_relaxed);
     Extent* x = w->extent.load(std::memory_order_acquire);
@@ -249,6 +268,7 @@ public:
         std::weak_ptr<Extent> extent;
         std::uint64_t offset = 0;
         bool reserved = false, placed = false;
+        std::int64_t created_ns = 0;
     };
 
     void add(const void* owner, Candidate c) {
@@ -266,6 +286,7 @@ public:
                              c.watch ? c.watch->shape : "?", static_cast<unsigned long long>(c.size >> 10));
             return;
         }
+        if (table_on()) c.created_ns = now_ns();
         Runs runs;
         c.mapped = title_runs(c.cpu, c.span, runs);
         c.runs = std::move(runs);
@@ -338,6 +359,16 @@ public:
         it->second.extent.reset();
         it->second.placed = it->second.reserved = false;
         ++refused_, refused_bytes_ += it->second.size;
+    }
+
+    // Read-only walk for the census table: f(owner, candidate, extent bytes or 0).
+    template <class F>
+    void for_each(F&& f) {
+        std::lock_guard lock(mutex_);
+        for (auto& [owner, c] : candidates_) {
+            const auto x = c.extent.lock();
+            f(owner, static_cast<const Candidate&>(c), x ? x->bytes : 0);
+        }
     }
 
     Stats stats() {
@@ -574,3 +605,129 @@ private:
 };
 
 }  // namespace leonida::metal_rt_alias
+
+// Title pool chunk buffers no descriptor names any more (the device shim's title_pool_idle_pass). A chunk buffer wires
+// its pool pages while it lives; one that no live heap V# and no title alias reaches for `idle_s` seconds, over at
+// least `min_passes` passes, may be released and is made again (over the same pool bytes) at the next resolve that
+// names it. Released buffers wait in a graveyard until the queues reach the marks taken at release.
+namespace leonida::metal_pool_idle {
+
+inline double idle_seconds() {
+    static const double s = [] {
+        const char* v = std::getenv("GTA6RT_METAL_TITLE_POOL_IDLE_S");
+        return v && *v ? std::strtod(v, nullptr) : 0.0;
+    }();
+    return s > 0 ? s : 0.0;
+}
+inline bool release_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_TITLE_POOL_IDLE_RELEASE");
+        return v && *v == '1';
+    }();
+    return on && idle_seconds() > 0;
+}
+
+struct State {
+    double unnamed_since = -1;
+    unsigned passes = 0;
+};
+
+// One pass over a buffer: true when it has been unnamed for idle_s seconds and min_passes passes in a row.
+inline bool step(State& s, bool named, double now, double idle_s, unsigned min_passes) {
+    if (named) {
+        s = {};
+        return false;
+    }
+    if (s.unnamed_since < 0) {
+        s.unnamed_since = now;
+        s.passes = 1;
+    } else {
+        ++s.passes;
+    }
+    return now - s.unnamed_since >= idle_s && s.passes >= min_passes;
+}
+
+// Buffers as shader-VA intervals, sorted by start; name(lo, hi) marks every one [lo, hi) overlaps.
+class Namer {
+public:
+    struct Buf {
+        std::uint64_t va = 0, end = 0;
+        std::size_t index = 0;
+    };
+    explicit Namer(std::vector<Buf> bufs) : bufs_(std::move(bufs)), named_(bufs_.size(), 0) {
+        std::sort(bufs_.begin(), bufs_.end(), [](const Buf& a, const Buf& b) { return a.va < b.va; });
+        std::uint64_t reach = 0;
+        reach_.reserve(bufs_.size());
+        for (const Buf& b : bufs_) reach_.push_back(reach = std::max(reach, b.end));
+    }
+    std::size_t name(std::uint64_t lo, std::uint64_t hi) {
+        if (hi <= lo || bufs_.empty()) return 0;
+        auto it = std::lower_bound(bufs_.begin(), bufs_.end(), hi, [](const Buf& b, std::uint64_t v) { return b.va < v; });
+        std::size_t n = 0;
+        for (std::size_t i = std::size_t(it - bufs_.begin()); i-- > 0;) {
+            if (reach_[i] <= lo) break;
+            if (bufs_[i].end > lo && !named_[i]) {
+                named_[i] = 1;
+                ++n;
+            }
+        }
+        return n;
+    }
+    std::size_t size() const { return bufs_.size(); }
+    const Buf& buf(std::size_t i) const { return bufs_[i]; }
+    bool named(std::size_t i) const { return named_[i] != 0; }
+
+private:
+    std::vector<Buf> bufs_;
+    std::vector<std::uint64_t> reach_;
+    std::vector<std::uint8_t> named_;
+};
+
+// Pool blocks [first, first + n) of each buffer: how many blocks only buffers in `going` cover (their pages unwire
+// when those buffers go). cover[b] counts the live buffers over block b.
+struct Cover {
+    std::size_t first = 0, blocks = 0;
+};
+inline std::uint64_t freed_blocks(std::size_t total_blocks, const std::vector<Cover>& live, const std::vector<std::uint8_t>& going) {
+    std::vector<std::uint16_t> all(total_blocks, 0), gone(total_blocks, 0);
+    for (std::size_t i = 0; i < live.size(); ++i)
+        for (std::size_t b = live[i].first; b < live[i].first + live[i].blocks && b < total_blocks; ++b) {
+            if (all[b] < 0xffff) ++all[b];
+            if (going[i] && gone[b] < 0xffff) ++gone[b];
+        }
+    std::uint64_t n = 0;
+    for (std::size_t b = 0; b < total_blocks; ++b) n += all[b] && all[b] == gone[b];
+    return n;
+}
+
+// Released objects kept until `reached(marks)` and `min_age` seconds have passed (a replay that looked a buffer up
+// before its VA range went may still hold the pointer).
+template <class T, class Marks>
+class Graveyard {
+public:
+    void bury(T object, Marks marks, double now) { items_.push_back({std::move(object), std::move(marks), now}); }
+    template <class Reached>
+    std::size_t collect(double now, double min_age, Reached&& reached) {
+        std::size_t n = 0;
+        for (auto it = items_.begin(); it != items_.end();) {
+            if (now - it->at >= min_age && reached(it->marks)) {
+                it = items_.erase(it);
+                ++n;
+            } else {
+                ++it;
+            }
+        }
+        return n;
+    }
+    std::size_t size() const { return items_.size(); }
+
+private:
+    struct Item {
+        T object;
+        Marks marks;
+        double at;
+    };
+    std::vector<Item> items_;
+};
+
+}  // namespace leonida::metal_pool_idle

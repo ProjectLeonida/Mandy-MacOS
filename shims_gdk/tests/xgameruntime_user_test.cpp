@@ -212,9 +212,26 @@ int main(int argc, char** argv) {
     using TokenAsync = HRESULT(STDMETHODCALLTYPE*)(void*, XUserHandle, uint32_t, const char*, const char*, size_t,
                                                    const void*, size_t, const void*, XAsyncBlock*);
     XAsyncBlock token{};
-    check(at<TokenAsync>(user, 23)(user, h, 0, "GET", "https://example.invalid/", 0, nullptr, 0, nullptr, &token) ==
-              E_GAMEUSER_FAILED_TO_GET_TOKEN,
-          "XUserGetTokenAndSignatureAsync fails before starting: E_GAMEUSER_FAILED_TO_GET_TOKEN");
+    check(at<TokenAsync>(user, 23)(user, h, 0, "GET", "https://example.invalid/", 0, nullptr, 0, nullptr, &token) == S_OK &&
+              finished(&token) && XAsyncGetStatus(&token, false) == E_GAMEUSER_FAILED_TO_GET_TOKEN,
+          "XUserGetTokenAndSignatureAsync starts and completes with E_GAMEUSER_FAILED_TO_GET_TOKEN");
+    check(at<TokenAsync>(user, 23)(user, h, 0, "GET", "https://example.invalid/", 0, nullptr, 0, nullptr, nullptr) ==
+              E_POINTER,
+          "a null XAsyncBlock is E_POINTER");
+    using PictureAsync = HRESULT(STDMETHODCALLTYPE*)(void*, XUserHandle, uint32_t, XAsyncBlock*);
+    XAsyncBlock picture{};
+    check(at<PictureAsync>(user, 16)(user, h, 0, &picture) == S_OK && finished(&picture) &&
+              XAsyncGetStatus(&picture, false) == E_FAIL,
+          "XUserGetGamerPictureAsync completes with its error");
+    using ResolveIssueAsync = HRESULT(STDMETHODCALLTYPE*)(void*, XUserHandle, const char*, XAsyncBlock*);
+    XAsyncBlock issue{};
+    check(at<ResolveIssueAsync>(user, 29)(user, h, "https://example.invalid/", &issue) == S_OK && finished(&issue),
+          "XUserResolveIssueWithUiAsync completes");
+    using MsaAsync = HRESULT(STDMETHODCALLTYPE*)(void*, XUserHandle, uint32_t, const char*, XAsyncBlock*);
+    XAsyncBlock msa{};
+    check(at<MsaAsync>(user, 39)(user, h, 0, "scope", &msa) == S_OK && finished(&msa) &&
+              XAsyncGetStatus(&msa, false) == E_GAMEUSER_FAILED_TO_GET_TOKEN,
+          "XUserGetMsaTokenSilentlyAsync completes with the token error");
 
     // ---- change events, sign-out deferral (33-36) ----
     using Register = HRESULT(STDMETHODCALLTYPE*)(void*, XTaskQueueHandle, void*, void(CALLBACK*)(void*, XUserLocalId, uint32_t),

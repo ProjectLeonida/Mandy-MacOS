@@ -88,10 +88,18 @@ DescriptorHashKind table_hash_kind() {
 }
 
 // GTA6RT_METAL_DESC_STAMP=1 (off): the libraries in use carry shaderc_msl's desc_stamp pass (a rehash_world.sh WORK
-// planned with REHASH_STAMP=1), so the store's on-demand builds get SHADERC_DESC_STAMP too. Only with fnv1a_fmix32.
-bool desc_stamp_on(DescriptorHashKind kind) {
+// planned with REHASH_STAMP=1), so the store's on-demand builds get SHADERC_DESC_STAMP too. Only with fnv1a_fmix32,
+// or with GTA6RT_METAL_TABLE_KIND=slots: libraries whose desc_slots lookups stamp (non-fragment stages only; the
+// store's on-demand builds get SHADERC_SLOTS_STAMP, which shaderc_msl must register before they stamp).
+bool desc_stamp_on(DescriptorHashKind kind, bool slot_kind) {
     const char* v = std::getenv("GTA6RT_METAL_DESC_STAMP");
     if (!v || std::strcmp(v, "1") != 0) return false;
+    if (slot_kind) {
+        setenv("SHADERC_SLOTS_STAMP", "nonpixel", 0);
+        std::fprintf(stderr, "[rt] d3d12-metal: descriptor table (slots): GPU use stamps read (GTA6RT_METAL_DESC_STAMP; "
+                             "fragment stages do not stamp)\n");
+        return true;
+    }
     if (kind != DescriptorHashKind::fnv1a_fmix32) {
         std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_DESC_STAMP=1 needs the fnv1a_fmix32 table "
                              "(GTA6RT_METAL_TABLE_HASH): stamped libraries are fmix32 libraries\n");
@@ -105,16 +113,11 @@ bool desc_stamp_on(DescriptorHashKind kind) {
 // GTA6RT_METAL_TABLE_KIND=slots (off; unset or "hash": the hash table above): binding 2 holds a bindless::SlotTable,
 // which only libraries built with shaderc_msl's desc_slots pass read (an overlay of them first, SHADERC_TABLE_KIND for
 // the store's on-demand builds). A library without the pass finds no key in it (every lookup reads the fallback).
-bool table_kind_slots(bool stamps) {
+bool table_kind_slots() {
     const char* v = std::getenv("GTA6RT_METAL_TABLE_KIND");
     if (!v || !*v || std::strcmp(v, "hash") == 0) return false;
     if (std::strcmp(v, "slots") != 0) {
         std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TABLE_KIND=%s is not a table kind (hash, slots)\n", v);
-        std::abort();
-    }
-    if (stamps) {
-        std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TABLE_KIND=slots has no stamp bytes "
-                             "(GTA6RT_METAL_DESC_STAMP needs the fnv1a_fmix32 hash table)\n");
         std::abort();
     }
     setenv("SHADERC_TABLE_KIND", "slots", 0);
@@ -126,8 +129,9 @@ bool table_kind_slots(bool stamps) {
 
 MetalBindless::MetalBindless(gpu::Device& device, MetalContext& context)
     : device_(device), context_(context), table_(16, table_hash_kind()) {
-    stamps_ = desc_stamp_on(table_.hash_kind());
-    if (table_kind_slots(stamps_)) slots_ = std::make_unique<bindless::SlotTable>(16);
+    const bool slot_kind = table_kind_slots();
+    stamps_ = desc_stamp_on(table_.hash_kind(), slot_kind);
+    if (slot_kind) slots_ = std::make_unique<bindless::SlotTable>(16);
     counts_ = kCounts;
     // GTA6RT_METAL_BINDLESS_WIDE (on; =0 off): the 1D bindings and the 2D storage bindings get the 2D sampled count. A
     // 2D index with a storage view must lie below the storage count, so 4,096 title UAV T#s filled the 2D index space
@@ -297,6 +301,14 @@ void MetalBindless::take_stamp_uses(std::vector<DescriptorKey>& out) {
     std::lock_guard lock(mutex_);
     out.clear();
     if (!stamps_) return;
+    if (slots_) {
+        for (Generation& g : generations_) harvest_slot_stamps(g);
+        out.swap(stamp_pending_);
+        stamp_pending_.clear();
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return;
+    }
     for (Generation& g : generations_) {
         if (!g.buffer || !g.written) continue;
         auto* base = static_cast<std::uint8_t*>(g.buffer->cpu_pointer());
@@ -478,10 +490,27 @@ void MetalBindless::free_settled_generations(std::chrono::steady_clock::time_poi
             generation_bytes_ -= g.buffer->size();
             metal_ledger::remove(metal_ledger::descriptor, g.buffer->size());
         }
+        harvest_slot_stamps(g);
+        const gpu::Buffer* gone = g.buffer.get();
         generations_.erase(generations_.begin() + std::ptrdiff_t(i));
+        if (!stamp_heaps_.empty()) stamp_heaps_.erase(gone);
         ++generations_freed_;
         if (current_ != SIZE_MAX && current_ > i) --current_;
     }
+}
+
+void MetalBindless::harvest_slot_stamps(Generation& g) {
+    if (!stamps_ || !slots_ || !g.buffer || !g.written) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    stamp_keys_ += bindless::harvest_slot_stamps(static_cast<std::uint32_t*>(g.buffer->cpu_pointer()), g.buffer->size(),
+                                                 stamp_pending_);
+    if (stamp_pending_.size() > (std::size_t(1) << 20)) {
+        std::sort(stamp_pending_.begin(), stamp_pending_.end());
+        stamp_pending_.erase(std::unique(stamp_pending_.begin(), stamp_pending_.end()), stamp_pending_.end());
+    }
+    ++stamp_harvests_;
+    stamp_harvest_us_ += std::uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 
 bool MetalBindless::generation_free(Generation& g, std::chrono::steady_clock::time_point now) {
@@ -747,6 +776,11 @@ void MetalBindless::report_slots(std::chrono::steady_clock::time_point now) {
                  double(slots_->size_bytes()) / 1048576.0, slots_->tombstones(),
                  static_cast<unsigned long long>(slot_rebuilds_), st.by_displacement[0], st.by_displacement[1], far,
                  st.flag1, st.flag2);
+    if (stamps_)
+        std::fprintf(stderr, "[rt] d3d12-metal: descriptor table (slots) stamps: %llu harvests, %llu stamped slots read, "
+                             "%.1f ms reading them in all, %zu keys pending, %zu untracked heaps\n",
+                     static_cast<unsigned long long>(stamp_harvests_), static_cast<unsigned long long>(stamp_keys_),
+                     double(stamp_harvest_us_) / 1000.0, stamp_pending_.size(), stamp_heaps_.size());
 }
 
 // flush() for the slot kind: the same in-place rules (bindless::write_slots_in_place) and generations, over the
@@ -824,7 +858,10 @@ bool MetalBindless::flush_slots(std::unique_lock<std::mutex>& lock) {
                 generation_bytes_ -= g.buffer->size();
                 metal_ledger::remove(metal_ledger::descriptor, g.buffer->size());
             }
+            harvest_slot_stamps(g);
+            const gpu::Buffer* gone = g.buffer.get();
             generations_.erase(generations_.begin() + std::ptrdiff_t(i));
+            if (!stamp_heaps_.empty()) stamp_heaps_.erase(gone);
             ++generations_freed_;
             if (current_ != SIZE_MAX && current_ > i) --current_;
             if (pick != SIZE_MAX && pick > i) --pick;
@@ -859,7 +896,17 @@ bool MetalBindless::flush_slots(std::unique_lock<std::mutex>& lock) {
         bd.memory = gpu::MemoryKind::shared;
         bd.usage = gpu::usage::shader_read;
         bd.label = "descriptor hash table";
-        g.buffer = device_.create_buffer(bd);
+        std::unique_ptr<gpu::Heap> stamp_heap;
+        if (stamps_) {
+            gpu::HeapDesc heap_desc;
+            heap_desc.size = bd.size;
+            heap_desc.memory = gpu::MemoryKind::shared;
+            heap_desc.label = "descriptor table (slots, stamped)";
+            stamp_heap = device_.create_heap(heap_desc);
+            if (stamp_heap) g.buffer = device_.create_placed_buffer(stamp_heap.get(), 0, bd);
+        } else {
+            g.buffer = device_.create_buffer(bd);
+        }
         gpu::DescriptorHeapDesc hd;
         hd.kind = gpu::DescriptorKind::buffer;
         hd.count = 1;
@@ -870,6 +917,7 @@ bool MetalBindless::flush_slots(std::unique_lock<std::mutex>& lock) {
             return false;
         }
         g.binding->write_buffer(0, g.buffer.get(), 0);
+        if (stamp_heap) stamp_heaps_[g.buffer.get()] = std::move(stamp_heap);
         generation_bytes_ += g.buffer->size();
         ++generations_made_;
         metal_ledger::add(metal_ledger::descriptor, g.buffer->size());
@@ -893,6 +941,7 @@ bool MetalBindless::flush_slots(std::unique_lock<std::mutex>& lock) {
         return false;
     }
     g.retired = g.settled = false;
+    harvest_slot_stamps(g);
     auto* words = static_cast<std::uint32_t*>(g.buffer->cpu_pointer());
     if (g.epoch != table_epoch_ || !g.written || g.synced < journal_base_) {
         slots_->write_to_buffer(words);

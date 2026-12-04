@@ -318,15 +318,33 @@ template <int Slot> uint64_t STDMETHODCALLTYPE private_slot(void*) {
     return 0;
 }
 
-// An operation that needs the network or a system UI the offline runtime doesn't have. The *Async function fails
-// before starting, so the XAsyncBlock is never used and no callback runs; its Result/ResultSize partners return the
-// same error. Their arguments don't matter, so the functions take none (x64: the caller owns the argument area).
+// A Result/ResultSize partner of an operation that needs the network or a system UI the offline runtime doesn't have:
+// it returns the error the operation completed with. Its arguments don't matter, so the function takes none (x64: the
+// caller owns the argument area).
 template <int Slot, HRESULT Error> HRESULT STDMETHODCALLTYPE offline_failure(void*) {
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true))
         std::fprintf(stderr, "[rt] xgameruntime: XUserImpl slot %d is not available offline (HRESULT 0x%08x)\n", Slot,
                      static_cast<unsigned>(Error));
     return Error;
+}
+
+// The *Async half of such an operation. The block is started and completed with the error on its queue, so a caller
+// that waits on it or relies on its callback gets an answer; the Result partners keep returning the same error.
+// `AsyncArg` is the 1-based position of the XAsyncBlock* among the arguments after `this` (from the GDK signature).
+// Arguments past the fourth are on the caller's stack, where x64 callers always reserve the space.
+template <int Slot, int AsyncArg, HRESULT Error>
+HRESULT STDMETHODCALLTYPE offline_failure_async(void*, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+                                                uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) {
+    static_assert(AsyncArg >= 1 && AsyncArg <= 9, "the XAsyncBlock* is one of the nine declared arguments");
+    const uint64_t words[] = {a1, a2, a3, a4, a5, a6, a7, a8, a9};
+    auto* const async = reinterpret_cast<XAsyncBlock*>(words[AsyncArg - 1]);
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true))
+        std::fprintf(stderr, "[rt] xgameruntime: XUserImpl slot %d is not available offline: started and completed with "
+                             "HRESULT 0x%08x\n", Slot, static_cast<unsigned>(Error));
+    if (!async) return E_POINTER;
+    return XAsyncRun(async, [](XAsyncBlock*) CALLBACK -> HRESULT { return Error; });
 }
 
 // 19: HRESULT XUserGetAgeGroup(XUserHandle user, XUserAgeGroup* ageGroup)
@@ -556,22 +574,22 @@ const void* const kUserVtable[] = {
     FN(user_get_is_guest),                                                      // 13 XUserGetIsGuest
     FN(user_get_state),                                                         // 14 XUserGetState
     FN(unknown_slot<15>),                                                       // 15 (unknown in the docs)
-    FN((offline_failure<16, E_FAIL>)),                                          // 16 XUserGetGamerPictureAsync
+    FN((offline_failure_async<16, 3, E_FAIL>)),                                        // 16 XUserGetGamerPictureAsync
     FN((offline_failure<17, E_FAIL>)),                                          // 17 XUserGetGamerPictureResultSize
     FN((offline_failure<18, E_FAIL>)),                                          // 18 XUserGetGamerPictureResult
     FN(user_get_age_group),                                                     // 19 XUserGetAgeGroup
     FN(user_check_privilege),                                                   // 20 XUserCheckPrivilege
     FN(user_resolve_privilege_async),                                           // 21 XUserResolvePrivilegeWithUiAsync
     FN(user_resolve_privilege_result),                                          // 22 XUserResolvePrivilegeWithUiResult
-    FN((offline_failure<23, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 23 XUserGetTokenAndSignatureAsync
+    FN((offline_failure_async<23, 9, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 23 XUserGetTokenAndSignatureAsync
     FN((offline_failure<24, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 24 ...ResultSize
     FN((offline_failure<25, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 25 ...Result
-    FN((offline_failure<26, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 26 XUserGetTokenAndSignatureUtf16Async
+    FN((offline_failure_async<26, 9, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 26 XUserGetTokenAndSignatureUtf16Async
     FN((offline_failure<27, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 27 ...Utf16ResultSize
     FN((offline_failure<28, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 28 ...Utf16Result
-    FN((offline_failure<29, E_GAMEUSER_FAILED_TO_RESOLVE>)),                    // 29 XUserResolveIssueWithUiAsync
+    FN((offline_failure_async<29, 3, E_GAMEUSER_FAILED_TO_RESOLVE>)),                    // 29 XUserResolveIssueWithUiAsync
     FN((offline_failure<30, E_GAMEUSER_FAILED_TO_RESOLVE>)),                    // 30 XUserResolveIssueWithUiResult
-    FN((offline_failure<31, E_GAMEUSER_FAILED_TO_RESOLVE>)),                    // 31 XUserResolveIssueWithUiUtf16Async
+    FN((offline_failure_async<31, 3, E_GAMEUSER_FAILED_TO_RESOLVE>)),                    // 31 XUserResolveIssueWithUiUtf16Async
     FN((offline_failure<32, E_GAMEUSER_FAILED_TO_RESOLVE>)),                    // 32 XUserResolveIssueWithUiUtf16Result
     FN(user_register_change),                                                   // 33 XUserRegisterForChangeEvent
     FN(user_unregister_change),                                                 // 34 XUserUnregisterForChangeEvent
@@ -579,7 +597,7 @@ const void* const kUserVtable[] = {
     FN(user_close_signout_deferral),                                            // 36 XUserCloseSignOutDeferralHandle
     FN(user_add_by_id_async),                                                   // 37 XUserAddByIdWithUiAsync (2)
     FN(user_add_by_id_result),                                                  // 38 XUserAddByIdWithUiResult (2)
-    FN((offline_failure<39, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 39 XUserGetMsaTokenSilentlyAsync (3)
+    FN((offline_failure_async<39, 4, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 39 XUserGetMsaTokenSilentlyAsync (3)
     FN((offline_failure<40, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 40 ...Result (3)
     FN((offline_failure<41, E_GAMEUSER_FAILED_TO_GET_TOKEN>)),                  // 41 ...ResultSize (3)
     FN(user_is_store_user),                                                     // 42 XUserIsStoreUser (4)

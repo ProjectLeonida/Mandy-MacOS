@@ -35,7 +35,10 @@
 // written as {base, size}; only the base is measured.
 // HYPOTHESIS: a type 1 (open) or type 2 (close) command produces one result of the same type for the same slot; the
 // title's state machine fits that, the console is not measured. Without the close result the title's 256 stream ids
-// run out. Only the two dwords are written; other command types are accepted with S_OK and produce no result.
+// run out. Only the two dwords are written. A type 5 (Reset: the reference returns the stream's decoder to its freshly
+// activated state) recreates the slot's decoder and yields a result of the same type and slot, as does type 4; a
+// type 0 or above 5 is refused with XAPU_E_INVALID_COMMAND. The 16-byte connect output is {base, result event}; the
+// event is null (the reference's answer when the result-ready option is not set; the title polls the result count).
 // HYPOTHESIS: XDspActivate's outputs point at zeroed memory owned by the connection. XDspSubmitCommand leaves *id at
 // the title's 0, so the zeroed status reads as "command 0 done, no error" and the title does not wait.
 #include <windows.h>
@@ -70,6 +73,9 @@ constexpr size_t kApuBufferSize = 0x14000 + 128 * 0x1E00;
 // shortcut: results past this cap are dropped (each leaks one stream id); raise it if a title that never dequeues
 // must still work.
 constexpr size_t kMaxResults = 4096;
+
+constexpr HRESULT kXapuPendingResults = static_cast<HRESULT>(0x8AC81001);
+constexpr HRESULT kXapuInvalidCommand = static_cast<HRESULT>(0x8AC81002);
 
 // The title reads the type at +0, the stream slot at +4 and, for a decode (type 3), the bytes of float PCM written at
 // +0x34 (exe+0x4eaa8d5 stores it, exe+0x4e64b3e converts that many bytes of the slot's output to 16-bit).
@@ -117,6 +123,9 @@ struct ApuConnection {
     std::mutex mutex;
     std::deque<ApuResult> results;
     ApuVoice voices[kApuSlots];
+    std::atomic<uint64_t> commands[8]{};
+    std::atomic<uint64_t> posted{0};
+    std::atomic<uint64_t> dropped{0};
 };
 
 std::atomic<int> g_logged_decode{0};
@@ -233,9 +242,14 @@ HRESULT __stdcall XApuConnect(void* block24, void* out16, void** handle) {
     }
     c->buffer = buffer;
     *handle = c;
-    (void)block24;
+    if (block24) {
+        uint32_t in[6];
+        std::memcpy(in, block24, sizeof in);
+        std::fprintf(stderr, "[rt] xapu: connect block process=%u streams=%u queued=%u base_bytes=%u frames=%u options=0x%x "
+                             "(buffer kept at %zu bytes)\n", in[0], in[1], in[2], in[3], in[4], in[5], kApuBufferSize);
+    }
     if (out16) {
-        const uint64_t info[2] = {reinterpret_cast<uint64_t>(buffer), kApuBufferSize};
+        const uint64_t info[2] = {reinterpret_cast<uint64_t>(buffer), 0};
         std::memcpy(out16, info, sizeof info);
     }
     return S_OK;
@@ -246,6 +260,12 @@ HRESULT __stdcall XApuDisconnect(void* handle) {
     auto* c = static_cast<ApuConnection*>(handle);
     if (!c) return E_INVALIDARG;
     for (ApuVoice& v : c->voices) close_voice(v);
+    std::fprintf(stderr, "[rt] xapu: disconnect: commands by type 1..5 = %llu %llu %llu %llu %llu, other %llu, results "
+                         "posted %llu, dropped %llu\n", static_cast<unsigned long long>(c->commands[1].load()),
+                 static_cast<unsigned long long>(c->commands[2].load()), static_cast<unsigned long long>(c->commands[3].load()),
+                 static_cast<unsigned long long>(c->commands[4].load()), static_cast<unsigned long long>(c->commands[5].load()),
+                 static_cast<unsigned long long>(c->commands[0].load() + c->commands[6].load()),
+                 static_cast<unsigned long long>(c->posted.load()), static_cast<unsigned long long>(c->dropped.load()));
     ::munmap(c->buffer, kApuBufferSize);
     delete c;
     return S_OK;
@@ -256,10 +276,16 @@ HRESULT __stdcall XApuEnqueueCommand(void* handle, const uint32_t* command, uint
     (void)flags;
     auto* c = static_cast<ApuConnection*>(handle);
     if (!c || !command) return E_INVALIDARG;
+    if (command[0] == 0 || command[0] > 5) {
+        c->commands[command[0] == 0 ? 0 : 6].fetch_add(1, std::memory_order_relaxed);
+        log_once(7, "[rt] xapu: command type %ld is not a valid XApuCommandType: XAPU_E_INVALID_COMMAND\n", long(command[0]));
+        return kXapuInvalidCommand;
+    }
+    c->commands[command[0]].fetch_add(1, std::memory_order_relaxed);
     ApuResult r{};
     r.type = command[0];
     r.slot = command[1];
-    bool post = command[0] == 1 || command[0] == 2;
+    bool post = command[0] == 1 || command[0] == 2 || command[0] == 4 || command[0] == 5;
     if (command[0] == 3) {
         if (decode_enabled()) {
             ApuDecodeCommand cmd;
@@ -270,18 +296,21 @@ HRESULT __stdcall XApuEnqueueCommand(void* handle, const uint32_t* command, uint
         } else {
             log_once(5, "[rt] xapu: Opus decode (command 3) off (GTA6RT_AUDIO=off): no result, the voice stays silent\n");
         }
-    } else if (command[0] == 1 || command[0] == 2) {
+    } else if (command[0] == 1 || command[0] == 2 || command[0] == 5) {
         if (command[1] < kApuSlots) {
             const std::lock_guard lock(c->mutex);
             close_voice(c->voices[command[1]]);
         }
-    } else {
-        log_once(6, "[rt] xapu: command type %ld not implemented: accepted, no result\n", long(command[0]));
     }
     if (post) {
         try {
             const std::lock_guard lock(c->mutex);
-            if (c->results.size() < kMaxResults) c->results.push_back(r);
+            if (c->results.size() < kMaxResults) {
+                c->results.push_back(r);
+                c->posted.fetch_add(1, std::memory_order_relaxed);
+            } else if (c->dropped.fetch_add(1, std::memory_order_relaxed) == 0) {
+                std::fprintf(stderr, "[rt] xapu: result queue full (%zu): results are dropped\n", kMaxResults);
+            }
         } catch (...) {  // out of memory: the result is lost, nothing may unwind into the title
         }
     }
@@ -302,7 +331,7 @@ HRESULT __stdcall XApuDequeueResult(void* handle, void* result) {
     auto* c = static_cast<ApuConnection*>(handle);
     if (!c || !result) return E_INVALIDARG;
     const std::lock_guard lock(c->mutex);
-    if (c->results.empty()) return E_FAIL;
+    if (c->results.empty()) return kXapuPendingResults;
     std::memcpy(result, &c->results.front(), sizeof(ApuResult));  // the rest stays as the caller zeroed it
     c->results.pop_front();
     return S_OK;

@@ -826,6 +826,7 @@ void test_close_and_release(Env& env) {
     q->RetrieveErrorRecord(&rec);
     check(rec.FailureCount == 2 && rec.FirstFailure.HResult == E_DSTORAGE_QUEUE_CLOSED,
           "enqueues after Close are recorded");
+    check_hr(s->GetHResult(0), E_DSTORAGE_QUEUE_CLOSED, "a status entry enqueued after Close completes with the error");
     check(q->Release() == 0, "a closed queue is freed by its last Release");
 
     // The last Release with requests in flight finishes them first.
