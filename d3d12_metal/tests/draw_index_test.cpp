@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -17,6 +18,8 @@
 #include <span>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace leonida;
 
@@ -65,7 +68,58 @@ void self_test() {
     Slot w;
     check(parse_slot("4 W 1 146|1 12582912|1 340787200|1 0", w) && !w.block && w.n == 4, "parse words");
     check(slot_key(w, user, 0, read, key) && key[0] == 146 && key[3] == 0 && key[4] == kNone && key[7] == kNone, "words key");
+    Written& wr = Written::get();
+    int buf_a = 0, buf_b = 0;
+    check(!wr.overlaps(&buf_a, 0, 4), "nothing written");
+    wr.note(&buf_a, 0x5010, 8);
+    check(wr.overlaps(&buf_a, 0x5000, 4) && wr.overlaps(&buf_a, 0x5ffc, 4), "written page");
+    check(!wr.overlaps(&buf_a, 0x4ffc, 4) && !wr.overlaps(&buf_a, 0x6000, 4) && !wr.overlaps(&buf_b, 0x5000, 4),
+          "other pages and buffers");
+    wr.note(&buf_a, 0x7000, 0x1000);
+    wr.note(&buf_a, 0x6000, 0x10);
+    check(wr.overlaps(&buf_a, 0x6800, 4) && wr.overlaps(&buf_a, 0x7ffc, 4) && !wr.overlaps(&buf_a, 0x8000, 4),
+          "merged pages");
+    check(wr.overlaps(&buf_a, 0x4000, 0x2000), "a read across a written page");
     std::printf("self test: %s\n", failures ? "FAIL" : "PASS");
+}
+
+// The encoder on a two-slot table: a plain table slot is resolved, a slot through constant-buffer data is hashed
+// (GTA6RT_METAL_DRAW_INDEX_CB unset), and written() makes the next draw read memory again.
+void encode_test() {
+    using namespace draw_index;
+    const std::string path =
+        (std::filesystem::temp_directory_path() / ("draw_index_test_" + std::to_string(getpid()) + ".tsv")).string();
+    {
+        std::ofstream f(path);
+        f << "T\t12345\t8 B 0 0|2 4|1 0|1 0;8 B 0 0|2 4|1 0|2 4 1 0 1 64 1 0 23 0 0 1 0 5\n";
+    }
+    setenv("GTA6RT_METAL_DRAW_INDEX", "1", 1);
+    setenv("GTA6RT_METAL_DRAW_INDEX_TABLE", path.c_str(), 1);
+    unsetenv("GTA6RT_METAL_DRAW_INDEX_CB");
+    check(Table::get().on() && Table::get().find("T") && !Table::get().buffer_data_on(), "table, constant-buffer slots off");
+    std::remove(path.c_str());
+    std::uint32_t user[32] = {0, 0, 0, 0, 0x100};
+    std::vector<std::uint32_t> mem(0x100, 0);
+    mem[0x40] = 0x1234;
+    auto read = [&](std::uint64_t va, std::uint32_t* to, std::uint32_t n) {
+        if (va % 4 || va / 4 + n > mem.size()) return false;
+        for (std::uint32_t i = 0; i < n; ++i) to[i] = mem[va / 4 + i];
+        return true;
+    };
+    auto lookup = [](const DescriptorKey* keys, std::size_t n, std::uint32_t* out) {
+        for (std::size_t i = 0; i < n; ++i) out[i] = keys[i][0] & 0xFFFF;
+    };
+    Out out;
+    Encoder e;
+    e.encode(out, "T", true, false, false, user, 0, read, lookup);
+    check(out.words[2] == std::vector<std::uint32_t>({12345, 0x1234, kNone}), "table slot resolved, buffer-data slot hashed");
+    mem[0x40] = 0x5678;
+    e.encode(out, "T", true, false, false, user, 0, read, lookup);
+    check(out.words[2][1] == 0x1234, "same user data in a list: the words read before");
+    e.written();
+    e.encode(out, "T", true, false, false, user, 0, read, lookup);
+    check(out.words[2][1] == 0x5678, "after a GPU write: read again");
+    std::printf("encode test: %s\n", failures ? "FAIL" : "PASS");
 }
 
 std::vector<char> slurp(const char* path) {
@@ -77,7 +131,10 @@ std::vector<char> slurp(const char* path) {
 
 int main(int argc, char** argv) {
     self_test();
-    if (argc < 7) return failures ? 1 : 0;
+    if (argc < 7) {
+        encode_test();
+        return failures ? 1 : 0;
+    }
     std::uint64_t seg_bytes = 0;
     std::size_t world_keys = 0, iters = 20000;
     for (int i = 7; i + 1 < argc; i += 2) {

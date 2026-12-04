@@ -7,6 +7,11 @@
 // resolved in the bindless table (MetalBindless::lookup_keys) and the backend gets them per stage (set_draw_index).
 // An unreadable slot gets 0xFFFFFFFF (that site hashes, as before); a key the table does not hold gets 0 (what the
 // GPU lookup answers then). Unset, nothing here runs.
+// The words are read at encode, the GPU reads them when the draw runs (0.5-3 s later in the world). So a program reads
+// only bytes the GPU reads at heap_base + VA (a layer buffer the CPU maps), never bytes a GPU command of the layer wrote
+// (Written), and a slot whose address goes through constant-buffer data (s_buffer_load: the per-draw material records
+// of the mesh and pixel shaders) is hashed unless GTA6RT_METAL_DRAW_INDEX_CB=1: resolved at encode, the material
+// textures came out black and the world washed out.
 #pragma once
 
 #include <algorithm>
@@ -18,8 +23,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -236,7 +244,7 @@ public:
     }
 
     std::atomic<std::uint64_t> draws{0}, stages{0}, slots{0}, hits{0}, misses{0}, unreadable{0}, cached{0}, ns{0};
-    std::atomic<std::uint64_t> repeats{0};
+    std::atomic<std::uint64_t> repeats{0}, buffer_data_hashed{0}, written_reads{0};
 
     void report() {
         const auto now = std::chrono::steady_clock::now();
@@ -246,12 +254,15 @@ public:
         const std::uint64_t d = draws.load(), s = slots.load();
         std::fprintf(stderr, "[rt] d3d12-metal: draw index: %llu draws/dispatches, %llu stages (%llu as the list's last draw "
                              "of the layout), %llu slots (%llu found, %llu not in the table, %llu unreadable: hashed; "
-                             "%llu from the list's cache), %.0f ns a draw (%zu shaders in the table)\n",
+                             "%llu from the list's cache; %llu on constant-buffer data: hashed), %llu reads refused (bytes "
+                             "a GPU command wrote), %.0f ns a draw (%zu shaders in the table)\n",
                      static_cast<unsigned long long>(d), static_cast<unsigned long long>(stages.load()),
                      static_cast<unsigned long long>(repeats.load()),
                      static_cast<unsigned long long>(s), static_cast<unsigned long long>(hits.load()),
                      static_cast<unsigned long long>(misses.load()), static_cast<unsigned long long>(unreadable.load()),
-                     static_cast<unsigned long long>(cached.load()), d ? double(ns.load()) / double(d) : 0.0,
+                     static_cast<unsigned long long>(cached.load()),
+                     static_cast<unsigned long long>(buffer_data_hashed.load()),
+                     static_cast<unsigned long long>(written_reads.load()), d ? double(ns.load()) / double(d) : 0.0,
                      layouts_.size());
     }
 
@@ -294,17 +305,62 @@ private:
         }
         on_ = true;
         const char* cbv = std::getenv("GTA6RT_METAL_DRAW_INDEX_CB");
-        buffer_data_ = !cbv || std::strcmp(cbv, "0") != 0;
+        buffer_data_ = cbv && std::strcmp(cbv, "1") == 0;
         std::fprintf(stderr, "[rt] d3d12-metal: draw index on (GTA6RT_METAL_DRAW_INDEX): %zu shaders from %s%s; slots "
-                             "indexed by constant-buffer data %s (GTA6RT_METAL_DRAW_INDEX_CB)\n",
+                             "indexed by constant-buffer data %s (GTA6RT_METAL_DRAW_INDEX_CB=1 resolves them)\n",
                      layouts_.size(), files ? files : "(no GTA6RT_METAL_DRAW_INDEX_TABLE)",
                      bad ? " (some lines unreadable, skipped)" : "", buffer_data_ ? "resolved" : "hashed");
     }
     bool on_ = false;
-    bool buffer_data_ = true;
+    bool buffer_data_ = false;
     std::unordered_map<std::string, Layout> layouts_;
     std::mutex report_mutex_;
     std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+};
+
+// Bytes of backend buffers that GPU commands of the layer's lists write (buffer copies, texture-to-buffer copies, UAV
+// buffer clears, immediate writes, query resolves), in 4 KiB pages, for the run: a program does not read them at
+// encode. Shader UAV writes are not seen here.
+class Written {
+public:
+    static Written& get() {
+        static Written w;
+        return w;
+    }
+    void note(const void* buffer, std::uint64_t offset, std::uint64_t bytes) {
+        if (!buffer || !bytes) return;
+        std::uint64_t b = offset & ~kPageMask, e = (offset + bytes + kPageMask) & ~kPageMask;
+        std::unique_lock lock(mutex_);
+        auto& m = ranges_[buffer];
+        auto it = m.upper_bound(b);
+        if (it != m.begin() && std::prev(it)->second >= b) {
+            --it;
+            b = it->first;
+            e = std::max(e, it->second);
+            it = m.erase(it);
+        }
+        while (it != m.end() && it->first <= e) {
+            e = std::max(e, it->second);
+            it = m.erase(it);
+        }
+        m.emplace(b, e);
+        any_.store(true, std::memory_order_release);
+    }
+    bool overlaps(const void* buffer, std::uint64_t offset, std::uint64_t bytes) const {
+        if (!any_.load(std::memory_order_acquire)) return false;
+        std::shared_lock lock(mutex_);
+        const auto f = ranges_.find(buffer);
+        if (f == ranges_.end()) return false;
+        const auto it = f->second.upper_bound(offset);
+        if (it != f->second.begin() && std::prev(it)->second > offset) return true;
+        return it != f->second.end() && it->first < offset + bytes;
+    }
+
+private:
+    static constexpr std::uint64_t kPageMask = 4095;
+    mutable std::shared_mutex mutex_;
+    std::unordered_map<const void*, std::map<std::uint64_t, std::uint64_t>> ranges_;
+    std::atomic<bool> any_{false};
 };
 
 struct KeyHash {
@@ -321,10 +377,14 @@ struct Stages {
     std::array<const Layout*, 5> by_stage{};
 };
 
-// One list's replay: pipelines seen, memory already read and keys already resolved (a list's memory does not change
-// while it is replayed, and the table at this submission's flush is what its GPU lookups see).
+// One list's replay: pipelines seen, memory already read and keys already resolved (the table at this submission's
+// flush is what its GPU lookups see). A GPU write recorded in the list drops what was read before it (written()).
 class Encoder {
 public:
+    void written() {
+        reads_.clear();
+        memo_.clear();
+    }
     template <class Out, class Read, class Lookup>
     void encode(Out& out, const char* name, bool compute, bool mesh, bool split, const std::uint32_t* user,
                 std::uint64_t code_base, Read&& raw_read, Lookup&& lookup) {
@@ -366,7 +426,10 @@ public:
             at_.clear();
             for (std::size_t k = 0; k < l->slots.size(); ++k) {
                 std::array<std::uint32_t, 8> key;
-                if (l->slots[k].buffer_data && !t.buffer_data_on()) continue;
+                if (l->slots[k].buffer_data && !t.buffer_data_on()) {
+                    t.buffer_data_hashed.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 if (!slot_key(l->slots[k], user, code_base, read, key.data())) {
                     t.unreadable.fetch_add(1, std::memory_order_relaxed);
                     continue;

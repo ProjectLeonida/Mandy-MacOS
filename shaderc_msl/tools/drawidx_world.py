@@ -19,6 +19,8 @@ the same passes and linked into the library.
 Rows skipped (kept as shipped): vertex-stage rows (DRAWIDX_SKIP_STAGES, default "vs": rows of ms + vs wash the world out
 in 101 of 102 presents, ms rows alone in none; r26-diequiv); no slot; split64 / mesh-as-compute / dual-source rows; hand-written
 MSL overrides; and a row whose recipe, run on the corpus SPIR-V, does not give back the row's own kept MSL text.
+`overlay` leaves out a built row whose source is no longer the layer's first match under the defaults manifest (a
+default overlay added since the plan, e.g. r26-pslink's linked pixel rows): placed first, it would undo that row's fix.
 """
 import argparse
 import gzip
@@ -449,6 +451,7 @@ def overlay(work):
     rows = []
     stats = {}
     table = []
+    stale = []
     for f in sorted(os.listdir(os.path.join(work, "done"))):
         r = json.load(open(os.path.join(work, "done", f)))
         st = stats.setdefault(r["stage"], {"shaders": 0, "with_slots": 0, "ok": 0, "sites": 0, "kept": 0,
@@ -462,13 +465,18 @@ def overlay(work):
             st["with_slots"] += 1
         if r["status"] != "ok":
             continue
+        ri = p["rows"][r["name"]]
+        mf, now = first_match(r["name"])
+        if mf is None or os.path.normpath(mf) != os.path.normpath(ri["manifest"]) or now != ri["row"]:
+            st["status"]["stale_source"] = st["status"].get("stale_source", 0) + 1
+            stale.append(r["name"])
+            continue
         st["ok"] += 1
         st["sites"] += di["sites"]
         st["kept"] += di["kept"]
         st["slots"] += len(di["slots"])
         for c in di.get("classes", []):
             st["classes"][c] = st["classes"].get(c, 0) + 1
-        ri = p["rows"][r["name"]]
         row = list(ri["row"])
         row[1] = hashlib.sha256(("drawidx:" + r["key"]).encode()).hexdigest()
         row[4] = os.path.relpath(r["metallib"], P.STORE_ROOT)
@@ -494,6 +502,9 @@ def overlay(work):
     json.dump(stats, open(os.path.join(work, "report.json"), "w"), indent=1)
     print(json.dumps(stats, indent=1))
     print("rows %d -> %s; table %s" % (len(rows), os.path.join(work, "overlay.tsv"), os.path.join(work, "drawidx.tsv")))
+    if stale:
+        print("%d rows left out: the layer's first match for them is no longer the row they were built from, e.g. %s"
+              % (len(stale), stale[0]))
 
 
 def main():

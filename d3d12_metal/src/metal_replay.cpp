@@ -601,6 +601,7 @@ private:
         if (!buffer_of(c.dst, c.dst_offset, c.size, d) || !buffer_of(c.src, c.src_offset, c.size, s))
             return unsupported("CopyBufferRegion outside a known buffer");
         out_.copy_buffer(d.buffer, d.offset, s.buffer, s.offset, c.size);
+        draw_index_wrote(d.buffer, d.offset, c.size);
         context_.stats().copies.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -652,6 +653,7 @@ private:
             if (to_texture) out_.copy_buffer_to_texture(k);
             else out_.copy_texture_to_buffer(k);
         }
+        if (!to_texture) draw_index_wrote(f->buffer, f->buffer_offset + foot.offset, slice_bytes * std::max(1u, d));
         context_.stats().copies.fetch_add(1, std::memory_order_relaxed);
     }
     // Texture to texture: one subresource region, between textures of the same DXGI format (Metal copies texels
@@ -782,6 +784,7 @@ private:
             if (!bytes) return;
             if (b->size && (first > b->size || bytes > b->size - first)) bytes = first < b->size ? (b->size - first) & ~3ull : 0;
             if (bytes) out_.fill_buffer_u32(b->buffer, b->buffer_offset + first, bytes, c.values[0]);
+            if (bytes) draw_index_wrote(b->buffer, b->buffer_offset + first, bytes);
         };
         if (c.rects.empty()) {
             fill(c.view.offset, c.view.size);
@@ -870,6 +873,7 @@ private:
         if (!context_.resolve_write(c.address, buffer, offset)) return unsupported("WriteBufferImmediate to an unknown VA");
         if (c.mode == write_immediate_mode::marker_out) barrier_all(d3d12_state::unordered_access, d3d12_state::copy_dest);
         out_.write_value(buffer, offset, c.value, 4);
+        draw_index_wrote(buffer, offset, 4);
     }
     void record(const label::Write& c) {
         if (c.clock == 2) return unsupported("GPU label with the system clock");
@@ -881,6 +885,7 @@ private:
             return unsupported("AtomicCopyBufferUINT outside a known buffer");
         barrier_all(d3d12_state::unordered_access, d3d12_state::copy_source);
         out_.copy_buffer(d.buffer, d.offset, s.buffer, s.offset, c.bytes);
+        draw_index_wrote(d.buffer, d.offset, c.bytes);
     }
     void record(const BeginQuery& c) {
         QueryHeapEntry e;
@@ -899,6 +904,7 @@ private:
         const std::uint64_t bytes = std::uint64_t(c.count) * std::max(8u, query_result_size(c.type));
         if (!buffer_of(c.dst, c.offset, bytes, d)) return unsupported("ResolveQueryData into an unknown buffer");
         out_.resolve_queries(e.heap, c.first, c.count, d.buffer, d.offset);
+        draw_index_wrote(d.buffer, d.offset, bytes);
     }
     void record(const DebugMarker& c) {
         switch (c.kind) {
@@ -1175,10 +1181,27 @@ private:
         if (!draw_index::Table::get().on()) return;
         draw_index_.encode(
             out_, name, compute, mesh, split, user.data(), code_base,
-            [&](std::uint64_t va, std::uint32_t* to, std::uint32_t n) {
-                return capture_read(va, reinterpret_cast<std::uint8_t*>(to), 4ull * n, draw_index_titles_);
-            },
+            [&](std::uint64_t va, std::uint32_t* to, std::uint32_t n) { return draw_index_read(va, to, n); },
             [](const DescriptorKey* keys, std::size_t n, std::uint32_t* out) { MetalBindless::lookup_current(keys, n, out); });
+    }
+    // What a shader reads at heap_base + va: a layer buffer the CPU maps (no title alias, pool view or title mapping,
+    // which the GPU does not read there), and no bytes a GPU command of the layer wrote.
+    bool draw_index_read(std::uint64_t va, std::uint32_t* to, std::uint32_t n) {
+        const std::uint64_t bytes = 4ull * n;
+        std::uint64_t got = bytes, off = 0;
+        gpu::Buffer* b = nullptr;
+        if (!context_.buffer_at(va, got, b, off) || !b || got < bytes || !b->cpu_pointer()) return false;
+        if (draw_index::Written::get().overlaps(b, off, bytes)) {
+            draw_index::Table::get().written_reads.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        std::memcpy(to, static_cast<const std::uint8_t*>(b->cpu_pointer()) + off, std::size_t(bytes));
+        return true;
+    }
+    void draw_index_wrote(gpu::Buffer* b, std::uint64_t offset, std::uint64_t bytes) {
+        if (!b || !draw_index::Table::get().on()) return;
+        draw_index::Written::get().note(b, offset, bytes);
+        draw_index_.written();
     }
     draw_index::Encoder draw_index_;
     // The producer guard (MetalContext::guard_mode): a compute pass not recorded marks the buffer ranges its
@@ -1265,7 +1288,6 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         bool loaded = false;
     };
-    CaptureTitles draw_index_titles_;  // GTA6RT_METAL_DRAW_INDEX: the title ranges, read once a list
     static std::uint64_t capture_pool(std::uint64_t va, std::uint64_t want, std::uint8_t* to) {
         std::uint64_t got = 0;
         for (int k = 0; got < want && k < 4096; ++k) {
