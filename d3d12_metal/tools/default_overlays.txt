@@ -14,7 +14,10 @@
 # path that does not exist is skipped. fmix32-*: every library of the overlays above rebuilt with fnv1a_fmix32 lookups
 # (d3d12_metal/tools/rehash_world.sh). When that overlay exists the table hashes with fnv1a_fmix32, the overlay goes
 # first and its tier is added; rebuild it after any change to the overlay lines (it was built from them).
+# The r28-drawidx overlay holds the per-draw descriptor-index rows (shaderc_msl/tools/drawidx_world.py); its table
+# build/r28-drawidx-x86_64/drawidx.tsv turns GTA6RT_METAL_DRAW_INDEX on when present. setup.sh does not build it yet.
 
+overlay build/r28-drawidx-x86_64/overlay.tsv
 overlay build/r26-pslink-x86_64/overlay.tsv
 overlay build/sstruct-x86_64/mesh/overlay.tsv
 overlay build/wired2-x86_64/psni/overlay.tsv
@@ -27,6 +30,7 @@ overlay build/mcc-x86_64/overlay.tsv
 overlay build/d3d12_metal-msl-overrides/manifest.tsv
 overlay build/uintps-x86_64/overlay.tsv
 
+tier build/r26-diequiv-x86_64/world/arch
 tier build/pc7/arch-world
 tier build/wired2-x86_64/csov/arch
 tier build/wired2-x86_64/psni/arch

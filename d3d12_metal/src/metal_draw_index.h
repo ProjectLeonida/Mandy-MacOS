@@ -1,4 +1,5 @@
-// GTA6RT_METAL_DRAW_INDEX=1 (off): per-draw descriptor resolution for libraries translated with translator-fork
+// GTA6RT_METAL_DRAW_INDEX (unset: on when the default set's table build/r28-drawidx-x86_64/drawidx.tsv exists; 0: off;
+// 1: on): per-draw descriptor resolution for libraries translated with translator-fork
 // --draw-index (shaders_vk/translator-fork/tools/draw_index.py). Such a library reads, at each lookup site whose
 // descriptor words are a function of the user data and memory, the bindless index from push word 37 + slot when push
 // word 36 holds its layout hash, and hashes the words itself otherwise. Here, at encode, the exported word programs
@@ -30,6 +31,7 @@
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -269,8 +271,19 @@ public:
 private:
     Table() {
         const char* v = std::getenv("GTA6RT_METAL_DRAW_INDEX");
-        if (!v || std::strcmp(v, "1") != 0) return;
+        if (v && *v && std::strcmp(v, "1") != 0) return;
         const char* files = std::getenv("GTA6RT_METAL_DRAW_INDEX_TABLE");
+        std::string fallback;
+        if (!files || !*files) {
+#ifdef GTA6RT_D3D12_METAL_PORT_ROOT
+            const char* r = std::getenv("GTA6RT_SOURCE_ROOT");
+            fallback = std::string(r && *r ? r : GTA6RT_D3D12_METAL_PORT_ROOT) + "/build/r28-drawidx-x86_64/drawidx.tsv";
+#endif
+            if (!fallback.empty() && ::access(fallback.c_str(), R_OK) == 0)
+                files = fallback.c_str();
+            else if (!v || !*v)
+                return;
+        }
         std::size_t bad = 0;
         for (const std::string& path : split(files ? files : "", ':')) {
             if (path.empty()) continue;
