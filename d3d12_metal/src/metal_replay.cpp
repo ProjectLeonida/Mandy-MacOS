@@ -348,9 +348,27 @@ private:
                                     d3d12_access::raytracing_acceleration_structure_write;
         return access == d3d12_access::common || (access & w);
     }
+    static bool precise_barriers() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_PRECISE_BARRIERS");
+            return v && *v && *v != '0';
+        }();
+        return on;
+    }
     void enhanced(std::uint32_t access_before, std::uint32_t access_after, ResourceId id) {
         if (access_before == d3d12_access::no_access && access_after == d3d12_access::no_access) return;
         if (!writes(access_before) && !writes(access_after)) return;
+        if (id && precise_barriers()) {
+            constexpr std::uint32_t written = d3d12_access::render_target | d3d12_access::depth_stencil_write |
+                                              d3d12_access::copy_dest | d3d12_access::resolve_dest;
+            if (access_before && !(access_before & ~written)) {
+                const std::uint32_t before = (access_before & d3d12_access::render_target ? d3d12_state::render_target : 0u) |
+                                             (access_before & d3d12_access::depth_stencil_write ? d3d12_state::depth_write : 0u) |
+                                             (access_before & d3d12_access::copy_dest ? d3d12_state::copy_dest : 0u) |
+                                             (access_before & d3d12_access::resolve_dest ? d3d12_state::resolve_dest : 0u);
+                return barrier_all(before, d3d12_state::unordered_access, resource(id));
+            }
+        }
         barrier_all(d3d12_state::unordered_access, d3d12_state::unordered_access, id ? resource(id) : nullptr);
     }
 

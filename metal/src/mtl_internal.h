@@ -679,6 +679,11 @@ public:
     // epoch without starting one. Untracked render targets already attached in this epoch force a join.
     enum class Join : std::uint32_t { none, join, observe };
     EncoderFences open_encoder(Join mode, std::span<const void* const> untracked_targets);
+    // GTA6RT_METAL_PRECISE_BARRIERS: the encoders of this epoch that wrote a texture, and a join on those only.
+    void note_writer(const void* resource, id<MTLFence> encoder_update);
+    std::uint32_t writers_of(const void* resource) const;
+    std::uint32_t epoch_bits() const { return epoch_; }
+    void join_partial(std::uint32_t bits) { waits_ |= bits & epoch_; }
     MetalDevice* device() const { return device_; }
     id<MTLSharedEvent> timeline() const { return timeline_; }
     std::uint64_t last_serial() {
@@ -707,6 +712,7 @@ private:
     std::uint32_t epoch_ = 0;  // fences of the encoders since the last join
     std::uint32_t next_fence_ = 0;
     std::unordered_set<const void*> epoch_targets_;
+    std::unordered_map<const void*, std::uint32_t> epoch_writers_;
     std::mutex mutex_;
     std::mutex submit_mutex_;
     std::uint64_t serial_ = 0;

@@ -166,6 +166,7 @@ EncoderFences MetalQueue::open_encoder(Join mode, std::span<const void* const> u
         }
         epoch_ = 0;
         epoch_targets_.clear();
+        epoch_writers_.clear();
         out.joined = true;
     }
     const std::uint32_t wait = waits_ | (mode == Join::observe ? epoch_ : 0u);
@@ -181,6 +182,18 @@ EncoderFences MetalQueue::open_encoder(Join mode, std::span<const void* const> u
     out.update = fences_[slot];
     for (const void* t : untracked_targets) epoch_targets_.insert(t);
     return out;
+}
+
+void MetalQueue::note_writer(const void* resource, id<MTLFence> encoder_update) {
+    std::uint32_t bit = 0;
+    for (std::uint32_t i = 0; i < kFencePool; ++i)
+        if (encoder_update && fences_[i] == encoder_update) bit = 1u << i;
+    epoch_writers_[resource] |= bit & epoch_ ? bit : 0xffffffffu;
+}
+
+std::uint32_t MetalQueue::writers_of(const void* resource) const {
+    auto it = epoch_writers_.find(resource);
+    return it == epoch_writers_.end() ? 0u : it->second;
 }
 
 namespace {
@@ -1807,6 +1820,52 @@ struct DiscardMarks {
     }
 };
 
+// GTA6RT_METAL_PRECISE_BARRIERS=1 (off by default; 2 also takes placed textures): a transition barrier whose `before` states
+// are all written by the backend's own commands (render target, depth write, copy dest, resolve dest) on a texture
+// no longer joins every encoder of the epoch. It is dropped when no encoder of the epoch wrote that texture, and
+// otherwise later encoders wait for the encoders that wrote it only. Everything else (UAV, aliasing, null resource,
+// buffers, a read state before, COMMON) joins as before. The line is log only.
+struct PreciseBarriers {
+    int level = 0;
+    std::atomic<std::uint64_t> batches{0}, elided{0}, kept_open{0}, partial{0}, waits_saved{0}, waits_total{0}, full{0};
+    std::atomic<std::uint64_t> by_state[4]{}, why[8]{};
+    std::atomic<std::int64_t> next_ns{0};
+    static constexpr const char* kStates[4] = {"rt", "depth", "copy", "resolve"};
+    static constexpr const char* kWhy[8] = {"uav", "aliasing", "null", "buffer", "placed", "read-before", "uav/common-before", "mixed"};
+    static PreciseBarriers& get() {
+        static PreciseBarriers m;
+        return m;
+    }
+    PreciseBarriers() {
+        if (const char* v = std::getenv("GTA6RT_METAL_PRECISE_BARRIERS"); v && *v && *v != '0') {
+            level = *v == '2' ? 2 : 1;
+            log("GTA6RT_METAL_PRECISE_BARRIERS=%d: transitions out of render target, depth write, copy dest and resolve "
+                "dest join the writers of the texture only%s",
+                level, level == 2 ? " (placed textures too)" : "");
+        }
+    }
+    void report() {
+        const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::int64_t due = next_ns.load(std::memory_order_relaxed);
+        if (now < due || !next_ns.compare_exchange_strong(due, now + 10'000'000'000ll)) return;
+        char st[96] = "", wy[192] = "";
+        int n = 0, m = 0;
+        for (int i = 0; i < 4; ++i)
+            n += std::snprintf(st + n, sizeof st - std::size_t(n), "%s%s %llu", i ? ", " : "", kStates[i],
+                               (unsigned long long)by_state[i].load());
+        for (int i = 0; i < 8; ++i)
+            m += std::snprintf(wy + m, sizeof wy - std::size_t(m), "%s%s %llu", i ? ", " : "", kWhy[i],
+                               (unsigned long long)why[i].load());
+        log("precise barriers (level %d): %llu barrier batches, %llu dropped with no writer in the epoch (%llu encoders kept "
+            "open), %llu joined on the writers only (%llu of %llu encoder waits saved), %llu joined as before; narrowed "
+            "from [%s]; kept for [%s]",
+            level, (unsigned long long)batches.load(), (unsigned long long)elided.load(), (unsigned long long)kept_open.load(),
+            (unsigned long long)partial.load(), (unsigned long long)waits_saved.load(), (unsigned long long)waits_total.load(),
+            (unsigned long long)full.load(), st, wy);
+    }
+};
+
 class Encoder {
 public:
     Encoder(MetalQueue* queue) : q_(queue), d_(queue->device()) {}
@@ -1823,7 +1882,13 @@ private:
                 MTLStoreAction store, const std::array<float, 4>& clear);
     void note_target(MetalTexture* t) {
         if (t && !t->tracked()) rp_targets_.push_back(t);
+        if (t && precise_) rp_written_.push_back(static_cast<const gpu::Resource*>(t));
     }
+    void note_write(const gpu::Texture* t) {
+        if (t && precise_) q_->note_writer(static_cast<const gpu::Resource*>(t), update_);
+    }
+    bool precise_ = PreciseBarriers::get().level != 0;
+    std::vector<const void*> rp_written_;
     void begin_render(MTLRenderPassDescriptor* rp, std::uint32_t w, std::uint32_t h);
     id<MTLBlitCommandEncoder> blit();
     id<MTLComputeCommandEncoder> compute();
@@ -1850,6 +1915,7 @@ private:
     void write_timestamp(const CmdWriteTimestamp& c);
     void split_after_completion();
     void barrier(const CmdBarrier& c);
+    bool precise_barrier(const CmdBarrier& c);
     void scan_prepasses(std::size_t from, bool explicit_pass);
     bool needs_prepass(const Cmd& c) const;
     Prepared run_prepass(const Cmd& c);
@@ -2224,6 +2290,8 @@ void Encoder::copy_plane(const PlaneCopy& k) {
     join_ = true;
     const auto depth_blit = [&] {
         id<MTLBlitCommandEncoder> b = blit();
+        note_write(k.depth);
+        note_write(k.colour);
         for (std::uint32_t l = 0; l < layers; ++l) {
             if (k.to_colour)
                 [b copyFromTexture:depth->mtl() sourceSlice:k.first_layer + l sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -2239,6 +2307,8 @@ void Encoder::copy_plane(const PlaneCopy& k) {
     };
     const auto colour_blit = [&] {
         id<MTLBlitCommandEncoder> b = blit();
+        note_write(k.depth);
+        note_write(k.colour);
         for (std::uint32_t l = 0; l < layers; ++l) {
             if (k.to_colour)
                 [b copyFromBuffer:buffer sourceOffset:colour_at + colour_slice * l sourceBytesPerRow:colour_pitch
@@ -2285,6 +2355,75 @@ void Encoder::copy_plane(const PlaneCopy& k) {
     step();
 }
 
+bool Encoder::precise_barrier(const CmdBarrier& c) {
+    PreciseBarriers& st = PreciseBarriers::get();
+    constexpr std::uint32_t kWritten = 0x4u | 0x10u | 0x400u | 0x1000u;
+    std::uint32_t kinds = 0;
+    int narrow = 0, wide = 0;
+    bool reasons[8] = {};
+    const auto texture_bits = [&](const Barrier& b) {
+        if (b.type == BarrierType::uav) return 0;
+        if (b.type == BarrierType::aliasing) return 1;
+        if (!b.resource) return 2;
+        if (b.resource->kind() != ResourceKind::texture) return 3;
+        if (b.resource->placed() && st.level < 2) return 4;
+        if (b.before && !(b.before & ~kWritten)) return -1;
+        return b.before && !(b.before & ~kReadOnlyStates) ? 5 : 6;
+    };
+    for (const Barrier& b : c.barriers) {
+        if (barrier_is_noop(b)) continue;
+        const int why = texture_bits(b);
+        if (why < 0) {
+            ++narrow;
+            kinds |= (b.before & 0x4u ? 1u : 0u) | (b.before & 0x10u ? 2u : 0u) | (b.before & 0x400u ? 4u : 0u) |
+                     (b.before & 0x1000u ? 8u : 0u);
+        } else {
+            ++wide;
+            reasons[why] = true;
+        }
+    }
+    st.batches.fetch_add(1, std::memory_order_relaxed);
+    if (wide) {
+        st.full.fetch_add(1, std::memory_order_relaxed);
+        for (int i = 0; i < 7; ++i)
+            if (reasons[i]) st.why[i].fetch_add(1, std::memory_order_relaxed);
+        if (narrow) st.why[7].fetch_add(1, std::memory_order_relaxed);
+        st.report();
+        return false;
+    }
+    for (int i = 0; i < 4; ++i)
+        if (kinds & (1u << i)) st.by_state[i].fetch_add(1, std::memory_order_relaxed);
+    const auto writers = [&] {
+        std::uint32_t bits = 0;
+        for (const Barrier& b : c.barriers)
+            if (!barrier_is_noop(b)) bits |= q_->writers_of(b.resource);
+        return bits;
+    };
+    std::uint32_t bits = writers();
+    const bool open = render_ || blit_ || compute_;
+    if (!bits && pending_.empty()) {
+        st.elided.fetch_add(1, std::memory_order_relaxed);
+        if (open) st.kept_open.fetch_add(1, std::memory_order_relaxed);
+        st.report();
+        return true;
+    }
+    end_encoder();
+    flush_clears();
+    bits = writers();
+    if (!bits) {
+        st.elided.fetch_add(1, std::memory_order_relaxed);
+        st.report();
+        return true;
+    }
+    const std::uint32_t epoch = q_->epoch_bits();
+    q_->join_partial(bits);
+    st.partial.fetch_add(1, std::memory_order_relaxed);
+    st.waits_total.fetch_add(std::uint64_t(__builtin_popcount(epoch)), std::memory_order_relaxed);
+    st.waits_saved.fetch_add(std::uint64_t(__builtin_popcount(epoch & ~bits)), std::memory_order_relaxed);
+    st.report();
+    return true;
+}
+
 void Encoder::barrier(const CmdBarrier& c) {
     bool fenced = false;
     for (const Barrier& b : c.barriers) {
@@ -2297,6 +2436,7 @@ void Encoder::barrier(const CmdBarrier& c) {
     }
     if (!fenced) return;
     if (census_ && render_) barrier_cause(c);
+    if (precise_ && precise_barrier(c)) return;
     if (compute_ && compute_joined_ && pending_.empty()) {
         [compute_ memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
         d_->counters().barriers_in_encoder++;
@@ -2389,7 +2529,9 @@ void Encoder::visit(const Cmd& cmd) {
         const NSUInteger z = volume ? k.layer : 0;
         if (c->to_texture) {
             discarded_.erase(k.texture);
-            [blit() copyFromBuffer:b->mtl()
+            id<MTLBlitCommandEncoder> bl = blit();
+            note_write(k.texture);
+            [bl copyFromBuffer:b->mtl()
                        sourceOffset:k.offset
                   sourceBytesPerRow:pitch
                 sourceBytesPerImage:std::size_t(pitch) * rows
@@ -2421,7 +2563,9 @@ void Encoder::visit(const Cmd& cmd) {
         auto* dst = static_cast<MetalTexture*>(k.dst);
         const bool src3 = src->mtl().textureType == MTLTextureType3D, dst3 = dst->mtl().textureType == MTLTextureType3D;
         discarded_.erase(k.dst);
-        [blit() copyFromTexture:src->mtl()
+        id<MTLBlitCommandEncoder> bl = blit();
+        note_write(k.dst);
+        [bl copyFromTexture:src->mtl()
                      sourceSlice:src3 ? 0 : k.src_layer
                      sourceLevel:k.src_mip
                     sourceOrigin:MTLOriginMake(k.src_x, k.src_y, src3 ? k.src_layer : 0)
@@ -2725,6 +2869,8 @@ void Encoder::begin_render(MTLRenderPassDescriptor* rp, std::uint32_t w, std::ui
         q_->open_encoder(join_ || pass_serial() ? MetalQueue::Join::join : MetalQueue::Join::none, rp_targets_);
     rp_targets_.clear();
     join_ = false;
+    for (const void* w : rp_written_) q_->note_writer(w, f.update);
+    rp_written_.clear();
     for (std::uint32_t i = 0; i < f.wait_count; ++i) [render_ waitForFence:f.wait[i] beforeStages:kWaitStages];
     if (extra) [render_ waitForFence:extra beforeStages:kWaitStages];
     prepass_fence_ = nil;

@@ -821,6 +821,8 @@ int main(int argc, char** argv) {
     if (opt.wants("same_list")) render_then_sample(e, "same_list (committed R, barrier)", false, false, false);
     if (opt.wants("two_executes"))
         render_then_sample(e, "two_executes (committed R, no barrier, execute boundary)", false, true, false);
+    if (opt.wants("committed_gap"))
+        render_then_sample(e, "committed_gap (committed R, other pass between write and barrier)", false, false, true);
     if (opt.wants("placed")) render_then_sample(e, "placed (placed R, barrier)", true, false, false);
     if (opt.wants("placed_gap"))
         render_then_sample(e, "placed_gap (placed R, other pass between write and barrier)", true, false, true);
