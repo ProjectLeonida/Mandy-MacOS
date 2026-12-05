@@ -5,7 +5,7 @@
 #   slot_copy BIN         the binary copied to a path of this run alone (SLOT_BIN), so two runs never share a path
 #   slot_env              the environment every run gets (cap, CB abort 2000 ms, first-GPU-error stop, machine guard)
 #   slot_collided         after the start: another gta6rt* exists (a launcher without the lock): ours is killed
-#   slot_guard PID LOG META [WORLD_S] [NOWORLD_S]   in the background: the 4 Hz machine-wired stop (9,728 MiB), the
+#   slot_guard PID LOG META [WORLD_S] [NOWORLD_S]   in the background: the 4 Hz machine-wired stop (10,752 MiB), the
 #                         machine guard (wired + compressor 15,360 MiB), the first [metal] GPU error in LOG, the world
 #                         watchdog; each stop is written to META
 #   slot_finish           gpuEvent-gta6rt* count before/after into META (exit status 3 when it grew), lock released,
@@ -15,7 +15,7 @@
 
 SLOT_PORT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SLOT_LOCK="$SLOT_PORT/build/tmem-x86_64/.probe.lock"
-SLOT_WIRED_STOP_MB=9728
+SLOT_WIRED_STOP_MB=10752  # 9,728 until Dec 5; raised for longer test runs (owner's call), still under the 10.7 GiB of the panic
 SLOT_GUARD_MB=15360
 SLOT_CB_ABORT_MS=2000
 SLOT_HEAVY_RE='prepare_shaders|ninja|clang|cc1plus|swift-frontend|metal-objdump|metal-ar|metallib'
