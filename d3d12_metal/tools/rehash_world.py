@@ -781,6 +781,10 @@ def msl_lookup_to_python(fn_text):
             continue
         if t == "for (;;)":
             pending = "while True:"
+        elif re.match(r"if \(\+\+(\w+) > (\d+)u\)$", t):
+            v, n = re.match(r"if \(\+\+(\w+) > (\d+)u\)$", t).groups()
+            out.append("    " * depth + "%s = %s + U32(1)" % (v, v))
+            pending = "if %s > U32(%s):" % (v, n)
         elif t.startswith("if (") and t.endswith(")"):
             pending = "if %s:" % expr(t[3:])
         elif t == "else":
