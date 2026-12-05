@@ -2,9 +2,12 @@
 """The Metal store's descriptor-table lookups from bare FNV-1a to fnv1a_fmix32 (portable/src/descriptor_table.h), for
 every library a world run loads, as one overlay placed first.
 
-  rehash_world.py plan WORK [--limit N] [--sample N] [--names-from PCACHE_MANIFEST ...]
+  rehash_world.py plan WORK [--limit N] [--sample N] [--names-from PCACHE_MANIFEST ...] [--msl-from DIR ...]
                                                        resolve the shaders of the default tiers' pipelines (and of the
-                                                       pcache manifests named) through the default overlay list
+                                                       pcache manifests named) through the default overlay list; a
+                                                       library with no MSL beside it takes its <key>.metal.gz from
+                                                       DIR/cas/<key[:2]>/ (mesh_tg_pack.py's OUT: its libraries are
+                                                       named by the hash of the MSL they hold)
   rehash_world.py build WORK [--jobs J]                one job per library (resumable: a finished job is skipped)
   rehash_world.py variants WORK                        give libraries of an older WORK their output-type entries
   rehash_world.py overlay WORK                         WORK/overlay.tsv (rows whose libraries changed) + WORK/report.json
@@ -85,6 +88,27 @@ KNOWN_PASSES = {"split_bindings", "x_buf_device", "dual_source", "output_variant
 
 
 FNV_WORD = 0x811C9DC5
+MSL_DIRS = []
+
+
+def sibling(lib, ext):
+    """The file with the library's name and EXT: beside it, else in an --msl-from directory's cas."""
+    stem = lib[:-9] if lib.endswith(".metallib") else lib
+    cands = [stem + ext] + [os.path.join(d, "cas", os.path.basename(os.path.dirname(stem)), os.path.basename(stem) + ext)
+                            for d in MSL_DIRS]
+    return next((c for c in cands if os.path.exists(c)), None)
+
+
+def load_msl_dirs(work):
+    p = os.path.join(work, "plan.json")
+    if os.path.exists(p):
+        MSL_DIRS[:] = json.load(open(p)).get("msl_dirs", [])
+
+
+def read_text(lib, kind):
+    if kind == "msl":
+        return open(sibling(lib, ".msl")).read()
+    return gzip.open(sibling(lib, ".metal.gz"), "rt").read()
 
 
 def spv_of(meta, names):
@@ -98,10 +122,8 @@ def spv_of(meta, names):
 def lookup_count(lib, names):
     """Cheap: FNV basis sites in the MSL, or 1/0 for its presence in the corpus SPIR-V."""
     stem, kind = lib[:-9], source_kind(lib)
-    if kind == "msl":
-        return open(stem + ".msl").read().count(R.FNV_BASIS)
-    if kind == "metal.gz":
-        return gzip.open(stem + ".metal.gz", "rt").read().count(R.FNV_BASIS)
+    if kind in ("msl", "metal.gz"):
+        return read_text(lib, kind).count(R.FNV_BASIS)
     if kind == "spirv":
         meta = json.load(open(stem + ".json"))
         raw = open(spv_of(meta, names), "rb").read()
@@ -144,8 +166,9 @@ def tier_names(sources=None):
     return names
 
 
-def plan(work, limit, sample, names_from=(), stamp=False):
+def plan(work, limit, sample, names_from=(), stamp=False, msl_from=()):
     os.makedirs(work, exist_ok=True)
+    MSL_DIRS[:] = [os.path.abspath(d) for d in msl_from]
     sources = tier_manifests() + [os.path.abspath(p) for p in names_from]
     names = tier_names(sources)
     won, jobs = {}, {}
@@ -180,7 +203,7 @@ def plan(work, limit, sample, names_from=(), stamp=False):
         order = order[:limit]
     p = {"names": len(names), "resolved": len(won), "unresolved": missing, "rows": won,
          "jobs": [jobs[l] for l in order], "created": time.time(), "sources": sources,
-         "overlays": DEFAULT_OVERLAYS, "defaults": DEFAULTS, "stamp": stamp}
+         "overlays": DEFAULT_OVERLAYS, "defaults": DEFAULTS, "stamp": stamp, "msl_dirs": list(MSL_DIRS)}
     json.dump(p, open(os.path.join(work, "plan.json"), "w"))
     kinds = {}
     for j in p["jobs"]:
@@ -191,9 +214,9 @@ def plan(work, limit, sample, names_from=(), stamp=False):
 
 def source_kind(lib):
     stem = lib[:-9] if lib.endswith(".metallib") else lib
-    if os.path.exists(stem + ".msl"):
+    if sibling(lib, ".msl"):
         return "msl"
-    if os.path.exists(stem + ".metal.gz"):
+    if sibling(lib, ".metal.gz"):
         return "metal.gz"
     if os.path.exists(stem + ".json"):
         return "spirv"
@@ -314,7 +337,7 @@ def rebuild_variants(r, work, tmp):
         raise RuntimeError("desc_stamp is not supported for libraries with output-type entries")
     lib = r["lib"]
     stem = lib[:-9]
-    kept = open(stem + ".msl").read() if r["source"] == "msl" else gzip.open(stem + ".metal.gz", "rt").read()
+    kept = read_text(lib, r["source"])
     codes = entry_codes(lib)
     store = store_rows()
     slib = next((store[n] for n in r["names"] if n in store), None)
@@ -384,6 +407,8 @@ def rebuild_variants(r, work, tmp):
 
 
 def one(job, work):
+    if not MSL_DIRS:
+        load_msl_dirs(work)
     lib = job["lib"]
     key = hashlib.sha256(lib.encode()).hexdigest()[:24]
     done = os.path.join(work, "done", key + ".json")
@@ -400,7 +425,7 @@ def one(job, work):
     try:
         stem = lib[:-9]
         if r["source"] in ("msl", "metal.gz"):
-            text = open(stem + ".msl").read() if r["source"] == "msl" else gzip.open(stem + ".metal.gz", "rt").read()
+            text = read_text(lib, r["source"])
             new, sites = R.hash_fmix32(text)
             if sites and job.get("stamp"):
                 new, r["stamp_sites"] = R.desc_stamp(new)
@@ -823,7 +848,7 @@ def probetest(work, keys_n, spirv_sample=0):
             continue
         stem = r["lib"][:-9]
         if r["source"] == "metal.gz":
-            text, _ = R.hash_fmix32(gzip.open(stem + ".metal.gz", "rt").read())
+            text, _ = R.hash_fmix32(read_text(r["lib"], "metal.gz"))
         elif r["source"] == "msl":
             text = open(r["new_lib"][:-9] + ".msl").read()
         else:
@@ -890,11 +915,14 @@ def main():
     ap.add_argument("--sample", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--names-from", action="append", default=[])
+    ap.add_argument("--msl-from", action="append", default=[])
     ap.add_argument("--keys", type=int, default=40000)
     ap.add_argument("--spirv-sample", type=int, default=0)
     a = ap.parse_args()
+    if a.cmd != "plan":
+        load_msl_dirs(a.work)
     if a.cmd == "plan":
-        plan(a.work, a.limit, a.sample, a.names_from, os.environ.get("REHASH_STAMP") == "1")
+        plan(a.work, a.limit, a.sample, a.names_from, os.environ.get("REHASH_STAMP") == "1", a.msl_from)
     elif a.cmd == "coverage":
         return coverage(a.work, a.extra)
     elif a.cmd == "build":
