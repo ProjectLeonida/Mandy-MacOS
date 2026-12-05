@@ -42,6 +42,8 @@ set(_fex_configure_args
   "-DFEX_DARWIN_COMPAT_DIR=${_fex_compat}"
   -DENABLE_LTO=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_FEX_ALLOCATOR=OFF -DENABLE_CCACHE=OFF
   -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DTUNE_CPU=none
+  # fex.cmake links the vendored fmt and xxhash archives: never let FEX pick installed copies instead
+  -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_xxhash=ON
   -DENABLE_GDB_SYMBOLS=OFF -DOVERRIDE_VERSION=FEX-3ee2539-gta6rt -DOVERRIDE_HASH=3ee25399232a6431c77c6314c437ea523ec29d0c)
 
 # Re-run the configure-time build whenever the vendored tree's inputs that we control change.
