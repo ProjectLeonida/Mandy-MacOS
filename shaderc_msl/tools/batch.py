@@ -399,34 +399,20 @@ def summarize(a, index, done, run_dir, wall, new, cached, jobs):
     man = {}
     for r in rows:
         if r.get("key"):
-            man[r["stem"]] = {"key": r["key"], "stage": index[r["stem"]]["stage"], "status": r["status"],
-                              "metallib": f"cas/{r['key'][:2]}/{r['key']}.metallib" if r["status"] == "ok" else None,
-                              "entry": (r.get("plan") or {}).get("entry"), "sets": (r.get("plan") or {}).get("sets"),
-                              "push": (r.get("plan") or {}).get("push"), "passes": [p["pass"] for p in r.get("passes", [])], "passes_full": r.get("passes", []), "x_buf_buffer": xbuf_buffer(r.get("plan") or {}),
-                              "descriptor_arrays": discrete_of(r.get("plan") or {}),
-                              "mesh_route": (mesh_route.get(r["stem"], {}).get("route") or route_of.get(mesh_step.get(r["stem"]))) if index[r["stem"]]["stage"] == "ms" else None,
-                              "mesh_info": mesh_route.get(r["stem"]) if index[r["stem"]]["stage"] == "ms" else None,
-                              "vertex_as_kernel": "--msl-vertex-for-tessellation" in r.get("cross_extra", [])}
+            ms = index[r["stem"]]["stage"] == "ms"
+            man[r["stem"]] = manifest_entry(
+                r, index[r["stem"]]["stage"],
+                (mesh_route.get(r["stem"], {}).get("route") or route_of.get(mesh_step.get(r["stem"]))) if ms else None,
+                mesh_route.get(r["stem"]) if ms else None)
     json.dump(man, open(os.path.join(run_dir, "manifest.json"), "w"))
     with open(os.path.join(run_dir, "manifest.tsv"), "w") as f:
         f.write("# shaderc_msl manifest v3 root=../..\n")
-        f.write("# name key stage entry metallib push tables(binding:buffer) vertex_as_kernel passes "
-                "descriptor_arrays(binding:buffer) mesh_route(hw|split64|mesh_as_compute|unresolved) "
-                "split_metallib split_object_metallib split_chunks split_vmax split_pmax split_push split_tables "
-                "msc_cs_metallib msc_vs_metallib msc_cs_push msc_vs_push msc_cs_tables msc_vs_tables "
-                "msc_layout(slot_bytes,vertices,vertex_stride,primitives,primitive_stride,max_vertices,max_primitives,"
-                "address_dword,push_bytes,local_x) msc_params(loc:offset;...) cs_route(x_buf_device|-) x_buf_words\n")
+        f.write(MANIFEST_COLUMNS)
         for name in sorted(man):
             m = man[name]
             if m["status"] != "ok" or "\t" in name or "\n" in name:
                 continue
-            sets = m.get("sets") or {}
-            tables = ",".join(f"{int(s) - 1}:{i}" for s, i in sorted(sets.items(), key=lambda kv: int(kv[0])))
-            f.write("\t".join([name, m["key"], m["stage"], m["entry"] or "-", m["metallib"],
-                                str(m["push"]) if m["push"] is not None else "-", tables or "-",
-                                "1" if m["vertex_as_kernel"] else "0", ",".join(m["passes"]) or "-",
-                                ",".join(f"{int(k) - 1}:{v}" for k, v in sorted(m["descriptor_arrays"].items(), key=lambda kv: int(kv[0]))) or "-",
-                                m["mesh_route"] or "-"] + mesh_cols(m.get("mesh_info")) + cs_cols(m)) + "\n")
+            f.write("\t".join(manifest_fields(name, m)) + "\n")
     with open(os.path.join(run_dir, "unsupported.tsv"), "w") as f:
         f.write("# shaders with no manifest row: name, stage, status, reason (geometry shaders: no Metal stage; a PSO naming one "
                 "is refused with this reason)\n")
@@ -436,6 +422,36 @@ def summarize(a, index, done, run_dir, wall, new, cached, jobs):
                     if index[r["stem"]]["stage"] == "gs" else (r.get("error") or r["status"])[:160]
                 f.write("\t".join([r["stem"], index[r["stem"]]["stage"], r["status"], why.replace("\n", " ")]) + "\n")
     print(json.dumps({k: res[k] for k in ("rows", "by_stage", "this_invocation", "projection")}, indent=1))
+
+
+MANIFEST_COLUMNS = (
+    "# name key stage entry metallib push tables(binding:buffer) vertex_as_kernel passes "
+    "descriptor_arrays(binding:buffer) mesh_route(hw|split64|mesh_as_compute|unresolved) "
+    "split_metallib split_object_metallib split_chunks split_vmax split_pmax split_push split_tables "
+    "msc_cs_metallib msc_vs_metallib msc_cs_push msc_vs_push msc_cs_tables msc_vs_tables "
+    "msc_layout(slot_bytes,vertices,vertex_stride,primitives,primitive_stride,max_vertices,max_primitives,"
+    "address_dword,push_bytes,local_x) msc_params(loc:offset;...) cs_route(x_buf_device|-) x_buf_words\n")
+
+
+def manifest_entry(r, stage, mesh_route=None, mesh_info=None):
+    """manifest.json entry of one result row (compile_one); mesh_route / mesh_info: the mesh_route.json decision."""
+    plan = r.get("plan") or {}
+    return {"key": r["key"], "stage": stage, "status": r["status"],
+            "metallib": f"cas/{r['key'][:2]}/{r['key']}.metallib" if r["status"] == "ok" else None,
+            "entry": plan.get("entry"), "sets": plan.get("sets"), "push": plan.get("push"),
+            "passes": [p["pass"] for p in r.get("passes", [])], "passes_full": r.get("passes", []),
+            "x_buf_buffer": xbuf_buffer(plan), "descriptor_arrays": discrete_of(plan),
+            "mesh_route": mesh_route, "mesh_info": mesh_info,
+            "vertex_as_kernel": "--msl-vertex-for-tessellation" in r.get("cross_extra", [])}
+
+
+def manifest_fields(name, m):
+    """The manifest.tsv columns of one manifest_entry (paths relative to the build folder)."""
+    return [name, m["key"], m["stage"], m["entry"] or "-", m["metallib"],
+            str(m["push"]) if m["push"] is not None else "-", tables_of(m.get("sets")),
+            "1" if m["vertex_as_kernel"] else "0", ",".join(m["passes"]) or "-",
+            ",".join(f"{int(k) - 1}:{v}" for k, v in sorted(m["descriptor_arrays"].items(), key=lambda kv: int(kv[0]))) or "-",
+            m["mesh_route"] or "-"] + mesh_cols(m.get("mesh_info")) + cs_cols(m)
 
 
 def lib_path(key):
