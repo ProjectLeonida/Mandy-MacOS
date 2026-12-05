@@ -53,7 +53,7 @@ def main():
             t = l.rstrip("\n").split("\t")
             if len(t) < 5:
                 continue
-            n = dec(t[0])
+            n = t[0] if t[0] in want else dec(t[0])
             if n in want and n not in won:
                 won[n] = (ov, l if l.endswith("\n") else l + "\n")
     os.makedirs(a.out, exist_ok=True)
