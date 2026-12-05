@@ -1887,6 +1887,8 @@ private:
     }
     void note_work(const PipelineCore* p, id pso) {
         note_work(pso);
+        if (p && scratch_trace::on() && !p->trace_used.exchange(true))
+            first_uses_.push_back(p->label_text + (p->trace_info.empty() ? "" : " {" + p->trace_info + "}"));
         if (!p || p->label_text.empty()) return;
         if (label_first_name_.empty()) label_first_name_ = p->label_text;
         label_last_name_ = p->label_text;
@@ -1919,6 +1921,7 @@ private:
     std::uint64_t scratch_total_ = 0, prepass_records_ = 0;
     std::uint32_t prepass_largest_ = 0;
     std::string summary_;
+    std::vector<std::string> first_uses_;
     MetalDevice* d_;
     id<MTLCommandBuffer> cb_ = nil;
     id<MTLRenderCommandEncoder> render_ = nil;
@@ -2145,6 +2148,14 @@ void Encoder::close_command_buffer() {
     prepass_largest_ = 0;
     finish_timing();
     finish_pass_timing();
+    if (scratch_trace::on()) {
+        const std::uint64_t group = scratch_trace::begin(std::move(first_uses_));
+        first_uses_.clear();
+        id<MTLDevice> dev = d_->mtl();
+        [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+          scratch_trace::completed(dev, group);
+        }];
+    }
     q_->end_command_buffer(cb_, {}, std::move(summary_));
     summary_.clear();
     label_index_ = 0;

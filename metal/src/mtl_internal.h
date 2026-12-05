@@ -295,6 +295,23 @@ struct StagePlan {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> tables;  // (contract binding, buffer index)
 };
 
+// GTA6RT_METAL_SCRATCH_TRACE=1: Metal's allocated size, the process graphics ledger and machine wired around every
+// pipeline build and at every command-buffer completion. The driver's thread-private (scratch) pools grow when a
+// pipeline first runs and are charged to the graphics ledger outside Metal's allocated size, so a window between two
+// completions whose ledger grew more than Metal's allocated size names the first uses in flight during it.
+namespace scratch_trace {
+bool on();
+struct Sample {
+    std::int64_t allocated = 0, graphics = 0, wired = 0;
+    double t = 0;
+};
+Sample sample(id<MTLDevice> device);
+void build_done(const std::string& name, const std::string& info, const Sample& before, const Sample& after);
+std::uint64_t begin(std::vector<std::string> first_uses);  // 0 when there are none
+void completed(id<MTLDevice> device, std::uint64_t group);
+std::string private_arrays(const std::string& msl);  // thread-scope arrays declared in the MSL ("" without source)
+}  // namespace scratch_trace
+
 // Compile state shared by render, compute and mesh pipelines. Whoever claims a pipeline builds it: a compile
 // worker that pops it from the queue, or a caller of wait() (lazy, or taken off the queue). DESIGN.md 3.7.
 class PipelineCore {
@@ -315,6 +332,8 @@ public:
     std::atomic<bool> queued{false};
     std::size_t cost_bytes = 0;  // library bytes of its stages (CompileQueue: large builds are capped)
     std::string label_text;  // the description's label (Metal pipeline states carry none): encoder labels name it
+    std::string trace_info;  // GTA6RT_METAL_SCRATCH_TRACE: threads and private arrays, set by build()
+    mutable std::atomic<bool> trace_used{false};
 
 protected:
     virtual void build() = 0;

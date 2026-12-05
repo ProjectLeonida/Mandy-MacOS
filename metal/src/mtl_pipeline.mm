@@ -1,11 +1,14 @@
 #include "mtl_internal.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <regex>
 #include <set>
@@ -450,6 +453,257 @@ PipelineState PipelineCore::core_state() const {
     return queued.load() ? PipelineState::queued : s;
 }
 
+namespace scratch_trace {
+
+bool on() {
+    static const bool v = [] {
+        const char* e = std::getenv("GTA6RT_METAL_SCRATCH_TRACE");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
+Sample sample(id<MTLDevice> device) {
+    static const mach_port_t host = mach_host_self();
+    Sample s;
+    s.t = now_seconds();
+    s.allocated = std::int64_t(device.currentAllocatedSize);
+    task_vm_info_data_t vi{};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS)
+        s.graphics = std::int64_t(vi.ledger_tag_graphics_footprint);
+    vm_statistics64_data_t hs{};
+    mach_msg_type_number_t hn = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&hs, &hn) == KERN_SUCCESS)
+        s.wired = std::int64_t(hs.wire_count) * std::int64_t(vm_kernel_page_size);
+    return s;
+}
+
+namespace {
+
+constexpr double kMiB = 1048576.0;
+
+struct Event {
+    double t = 0, driver = 0, graphics = 0, allocated = 0, wired = 0;
+    std::size_t in_flight = 0;
+    std::string names;
+};
+
+struct BuildRow {
+    double allocated = 0, graphics = 0, wired = 0;
+    std::string name;
+};
+
+struct State {
+    std::mutex m;
+    std::uint64_t next_group = 1;
+    std::map<std::uint64_t, std::vector<std::string>> in_flight;
+    Sample last;
+    bool have_last = false;
+    double steps = 0, net = 0, next_report = 0, first_t = 0;
+    std::uint64_t windows = 0, first_uses = 0;
+    std::vector<Event> events;
+    std::vector<BuildRow> builds;
+    std::uint64_t built = 0;
+    double built_allocated = 0, built_graphics = 0;
+};
+
+State& state() {
+    static State* s = new State;
+    return *s;
+}
+
+std::uint32_t type_bytes(const std::string& t) {
+    static const std::pair<const char*, std::uint32_t> table[] = {
+        {"bool", 1},    {"char", 1},    {"uchar", 1},  {"short", 2},  {"ushort", 2},  {"half", 2},    {"int", 4},
+        {"uint", 4},    {"float", 4},   {"long", 8},   {"ulong", 8},  {"half2", 4},   {"short2", 4},  {"ushort2", 4},
+        {"int2", 8},    {"uint2", 8},   {"float2", 8}, {"half3", 8},  {"half4", 8},   {"short4", 8},  {"ushort4", 8},
+        {"int3", 16},   {"uint3", 16},  {"float3", 16}, {"int4", 16}, {"uint4", 16},  {"float4", 16}, {"float4x4", 64},
+        {"float3x3", 48}, {"float2x2", 16}};
+    for (const auto& [n, b] : table)
+        if (t == n) return b;
+    return 4;
+}
+
+std::uint64_t parse_array(const char*& p, std::string& elem) {
+    while (*p == ' ') ++p;
+    if (!std::strncmp(p, "spvUnsafeArray<", 15)) {
+        p += 15;
+        std::uint64_t inner = parse_array(p, elem);
+        while (*p == ' ' || *p == ',') ++p;
+        const std::uint64_t n = std::strtoull(p, const_cast<char**>(&p), 10);
+        while (*p == ' ') ++p;
+        if (*p == '>') ++p;
+        return inner * n;
+    }
+    const char* s = p;
+    while (*p && (std::isalnum(static_cast<unsigned char>(*p)) || *p == '_')) ++p;
+    elem.assign(s, p);
+    return type_bytes(elem);
+}
+
+std::string fit(const std::string& s, std::size_t n) { return s.size() <= n ? s : s.substr(0, n) + "..."; }
+
+void report_locked(State& st, const Sample& s) {
+    std::vector<const Event*> top;
+    for (const Event& e : st.events) top.push_back(&e);
+    std::sort(top.begin(), top.end(), [](const Event* a, const Event* b) { return a->driver > b->driver; });
+    std::string text;
+    char buf[256];
+    for (std::size_t i = 0; i < top.size() && i < 12; ++i) {
+        std::snprintf(buf, sizeof buf, "%s+%.1f MiB at t=%.1f (%zu in flight): ", i ? " | " : "", top[i]->driver,
+                      top[i]->t, top[i]->in_flight);
+        text += buf;
+        text += fit(top[i]->names, 300);
+    }
+    std::vector<const BuildRow*> b;
+    for (const BuildRow& r : st.builds) b.push_back(&r);
+    std::sort(b.begin(), b.end(), [](const BuildRow* x, const BuildRow* y) { return x->allocated > y->allocated; });
+    std::string builds;
+    for (std::size_t i = 0; i < b.size() && i < 8; ++i) {
+        std::snprintf(buf, sizeof buf, "%s%+.1f/%+.1f/%+.1f ", i ? "; " : "", b[i]->allocated, b[i]->graphics, b[i]->wired);
+        builds += buf;
+        builds += fit(b[i]->name, 160);
+    }
+    std::fprintf(stderr,
+                 "[metal] scratch trace summary t=%.0fs: driver memory steps +%.1f MiB in %zu events (net %+.1f over %llu "
+                 "windows, %llu first uses since t=%.0fs); graphics ledger %.0f MiB, Metal allocated %.0f MiB, ledger less "
+                 "allocated %.0f MiB, machine wired %.0f MiB | builds %llu: Metal allocated %+.1f, graphics %+.1f MiB; "
+                 "largest (allocated/graphics/wired MiB): %s | largest steps: %s\n",
+                 s.t, st.steps, st.events.size(), st.net, (unsigned long long)st.windows,
+                 (unsigned long long)st.first_uses, st.first_t, s.graphics / kMiB, s.allocated / kMiB,
+                 (s.graphics - s.allocated) / kMiB, s.wired / kMiB, (unsigned long long)st.built, st.built_allocated,
+                 st.built_graphics, builds.c_str(), text.c_str());
+}
+
+}  // namespace
+
+void build_done(const std::string& name, const std::string& info, const Sample& a, const Sample& b) {
+    const double da = (b.allocated - a.allocated) / kMiB, dg = (b.graphics - a.graphics) / kMiB,
+                 dw = (b.wired - a.wired) / kMiB;
+    State& st = state();
+    std::lock_guard lock(st.m);
+    ++st.built;
+    st.built_allocated += da;
+    st.built_graphics += dg;
+    st.builds.push_back({da, dg, dw, name + (info.empty() ? "" : " {" + info + "}")});
+    std::sort(st.builds.begin(), st.builds.end(), [](const BuildRow& x, const BuildRow& y) { return x.allocated > y.allocated; });
+    if (st.builds.size() > 16) st.builds.resize(16);
+    if (std::fabs(da) >= 8 || dg - da >= 4)
+        std::fprintf(stderr,
+                     "[metal] scratch trace build t=%.1f %.1f ms: Metal allocated %+.1f MiB, graphics %+.1f, machine wired "
+                     "%+.1f: %s {%s}\n",
+                     a.t, (b.t - a.t) * 1e3, da, dg, dw, fit(name, 200).c_str(), info.c_str());
+}
+
+std::uint64_t begin(std::vector<std::string> first_uses) {
+    if (first_uses.empty()) return 0;
+    State& st = state();
+    std::lock_guard lock(st.m);
+    st.first_uses += first_uses.size();
+    const std::uint64_t id = st.next_group++;
+    st.in_flight.emplace(id, std::move(first_uses));
+    return id;
+}
+
+void completed(id<MTLDevice> device, std::uint64_t group) {
+    State& st = state();
+    std::lock_guard lock(st.m);
+    const Sample s = sample(device);
+    if (st.have_last) {
+        const double dg = (s.graphics - st.last.graphics) / kMiB, da = (s.allocated - st.last.allocated) / kMiB;
+        const double driver = dg - std::max(da, 0.0);
+        st.net += dg - da;
+        ++st.windows;
+        if (dg >= 4 && driver >= 4) {
+            st.steps += driver;
+            Event e{s.t, driver, dg, da, s.wired / kMiB, st.in_flight.size(), {}};
+            std::size_t listed = 0, total = 0;
+            for (const auto& [id, names] : st.in_flight) {
+                for (const std::string& n : names) {
+                    ++total;
+                    if (listed >= 12) continue;
+                    if (listed++) e.names += ", ";
+                    e.names += fit(n, 220);
+                }
+            }
+            if (total > listed) e.names += ", and " + std::to_string(total - listed) + " more";
+            if (!total) e.names = "no first use in flight";
+            std::fprintf(stderr,
+                         "[metal] scratch trace step t=%.1f: ledger less allocated +%.1f MiB (graphics %+.1f, Metal "
+                         "allocated %+.1f, machine wired %.0f MiB) over %.1f ms; first uses in flight (%zu command "
+                         "buffers): %s\n",
+                         s.t, driver, dg, da, e.wired, (s.t - st.last.t) * 1e3, st.in_flight.size(), e.names.c_str());
+            st.events.push_back(std::move(e));
+        }
+    } else {
+        st.first_t = s.t;
+        st.next_report = s.t + 10;
+    }
+    st.last = s;
+    st.have_last = true;
+    if (group) st.in_flight.erase(group);
+    if (s.t >= st.next_report) {
+        st.next_report = s.t + 10;
+        report_locked(st, s);
+    }
+}
+
+std::string private_arrays(const std::string& msl) {
+    if (msl.empty()) return "";
+    std::uint64_t total = 0, largest = 0, count = 0;
+    std::string largest_text;
+    std::size_t pos = 0;
+    while (pos < msl.size()) {
+        std::size_t end = msl.find('\n', pos);
+        if (end == std::string::npos) end = msl.size();
+        const char* p = msl.data() + pos;
+        const char* e = msl.data() + end;
+        pos = end + 1;
+        if (e - p < 8 || std::strncmp(p, "    ", 4)) continue;
+        while (p < e && *p == ' ') ++p;
+        if (!std::strncmp(p, "thread ", 7)) p += 7;
+        if (!std::strncmp(p, "const ", 6)) p += 6;
+        if (!std::strncmp(p, "threadgroup", 11) || !std::strncmp(p, "constant", 8) || !std::strncmp(p, "device", 6) ||
+            !std::strncmp(p, "return", 6) || !std::strncmp(p, "static", 6))
+            continue;
+        std::uint64_t bytes = 0;
+        std::string elem, decl;
+        if (!std::strncmp(p, "spvUnsafeArray<", 15)) {
+            const char* q = p;
+            bytes = parse_array(q, elem);
+            decl = std::string(p, std::min<std::ptrdiff_t>(q - p, 60));
+        } else {
+            const char* q = p;
+            while (q < e && (std::isalnum(static_cast<unsigned char>(*q)) || *q == '_')) ++q;
+            if (q == p || q >= e || *q != ' ') continue;
+            elem.assign(p, q);
+            const char* name = q + 1;
+            const char* r = name;
+            while (r < e && (std::isalnum(static_cast<unsigned char>(*r)) || *r == '_')) ++r;
+            if (r == name || r >= e || *r != '[') continue;
+            const std::uint64_t n = std::strtoull(r + 1, nullptr, 10);
+            if (!n) continue;
+            bytes = type_bytes(elem) * n;
+            decl = std::string(p, std::min<std::ptrdiff_t>(e - p, 60));
+        }
+        if (!bytes) continue;
+        ++count;
+        total += bytes;
+        if (bytes > largest) {
+            largest = bytes;
+            largest_text = decl;
+        }
+    }
+    if (!count) return "private arrays 0";
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "private arrays %llu, %llu B, largest %llu B ", (unsigned long long)count,
+                  (unsigned long long)total, (unsigned long long)largest);
+    return buf + largest_text;
+}
+
+}  // namespace scratch_trace
+
 // GTA6RT_METAL_PIPELINE_MEM_LOG=1: one line a build with Metal's allocated size before and after it (other threads'
 // allocations land in the difference too; the world runs one background compile at a time).
 void PipelineCore::run_build() {
@@ -457,6 +711,15 @@ void PipelineCore::run_build() {
         const char* v = std::getenv("GTA6RT_METAL_PIPELINE_MEM_LOG");
         return v && v[0] == '1';
     }();
+    if (scratch_trace::on() && !mem_log) {
+        const scratch_trace::Sample a = scratch_trace::sample(device_->mtl());
+        @autoreleasepool {
+            build();
+        }
+        if (state_.load() == PipelineState::ready)
+            scratch_trace::build_done(label_text, trace_info, a, scratch_trace::sample(device_->mtl()));
+        return;
+    }
     if (!mem_log) {
         @autoreleasepool {
             build();
@@ -899,6 +1162,13 @@ void MetalRenderPipeline::build() {
         if (rp) rect_dummy_ = [device_->mtl() newBufferWithLength:16 options:MTLResourceStorageModeShared];
     }
     depth_state_ = make_depth_state(device_->mtl(), desc_.depth_stencil);
+    if (scratch_trace::on()) {
+        trace_info = "render";
+        for (const auto& [stage, lib] : {std::pair{"vs", desc_.vs.library}, std::pair{"ps", desc_.ps.library}}) {
+            const std::string a = lib ? scratch_trace::private_arrays(lib->source()) : std::string();
+            if (!a.empty()) trace_info += std::string(", ") + stage + " " + a;
+        }
+    }
     pso_ = pso;
     finish_ok(now_seconds() - t0);
 }
@@ -1002,6 +1272,15 @@ void MetalComputePipeline::build() {
     c.root = desc_.root ? &desc_.root->desc() : nullptr;
     c.refl = &reflection_;
     plan_stage(reflection_.kernel, 2, c, plan_);
+    if (scratch_trace::on()) {
+        char buf[200];
+        std::snprintf(buf, sizeof buf, "cs %ux%ux%u, max threads %lu, simd %lu, threadgroup memory %lu B", threads_[0],
+                      threads_[1], threads_[2], (unsigned long)pso.maxTotalThreadsPerThreadgroup,
+                      (unsigned long)pso.threadExecutionWidth, (unsigned long)pso.staticThreadgroupMemoryLength);
+        trace_info = buf;
+        const std::string a = desc_.cs.library ? scratch_trace::private_arrays(desc_.cs.library->source()) : std::string();
+        if (!a.empty()) trace_info += ", " + a;
+    }
     pso_ = pso;
     finish_ok(now_seconds() - t0);
 }
@@ -1126,6 +1405,21 @@ void MetalMeshPipeline::build() {
     plan_stage(reflection_.mesh, 4, c, mesh_plan_);
     plan_stage(reflection_.fragment, 1, c, fragment_plan_);
     depth_state_ = make_depth_state(device_->mtl(), desc_.depth_stencil);
+    if (scratch_trace::on()) {
+        char buf[240];
+        std::snprintf(buf, sizeof buf,
+                      "mesh %ux%ux%u object %ux%ux%u payload %u B, max threads mesh %lu object %lu, simd mesh %lu object %lu",
+                      mesh_threads_[0], mesh_threads_[1], mesh_threads_[2], object_threads_[0], object_threads_[1],
+                      object_threads_[2], desc_.payload_bytes, (unsigned long)pso.maxTotalThreadsPerMeshThreadgroup,
+                      (unsigned long)pso.maxTotalThreadsPerObjectThreadgroup, (unsigned long)pso.meshThreadExecutionWidth,
+                      (unsigned long)pso.objectThreadExecutionWidth);
+        trace_info = buf;
+        for (const auto& [stage, lib] : {std::pair{"ms", desc_.mesh.library}, std::pair{"os", desc_.object.library},
+                                         std::pair{"ps", desc_.ps.library}}) {
+            const std::string a = lib ? scratch_trace::private_arrays(lib->source()) : std::string();
+            if (!a.empty()) trace_info += std::string(", ") + stage + " " + a;
+        }
+    }
     pso_ = pso;
     finish_ok(now_seconds() - t0);
 }
