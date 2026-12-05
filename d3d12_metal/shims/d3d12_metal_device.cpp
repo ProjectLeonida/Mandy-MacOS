@@ -1539,6 +1539,42 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
 void install_capture_hooks(DeviceState& device);
 struct TitleTexture;  // a texture the title keeps in its own memory (TitleTexture, after Resource)
 
+// GTA6RT_METAL_TITLE_ALIAS=1 (off when unset or "0"): linear uncompressed one-mip 2D title textures under
+// GTA6RT_METAL_IN_PLACE_MIN_KB are read in place too (up to GTA6RT_METAL_TITLE_ALIAS_MAX live windows, default 4096),
+// and the title-class census prints how much each kind still copies. Swizzled and compressed textures stay copies.
+bool title_alias_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_TITLE_ALIAS");
+        const bool set = v && *v && std::strcmp(v, "0") != 0;
+        if (set) std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TITLE_ALIAS on: small linear title textures are read in place\n");
+        return set;
+    }();
+    return on;
+}
+struct TitleAliasStats {
+    std::atomic<std::int64_t> small_live{0}, cap_refused{0};
+    std::array<std::atomic<std::int64_t>, 2> bytes{}, count{};
+    std::atomic<std::int64_t> small_made{0};
+    static std::int64_t cap() {
+        static const std::int64_t n = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_ALIAS_MAX");
+            return v && *v ? std::int64_t(std::strtoll(v, nullptr, 10)) : std::int64_t(4096);
+        }();
+        return n;
+    }
+    bool take_small() {
+        std::int64_t live = small_live.load(std::memory_order_relaxed);
+        while (live < cap())
+            if (small_live.compare_exchange_weak(live, live + 1, std::memory_order_relaxed)) return true;
+        cap_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+};
+TitleAliasStats& title_alias_stats() {
+    static TitleAliasStats s;
+    return s;
+}
+
 // GTA6RT_METAL_MALLOC_CUT=1 (off when unset or "0"): host allocations that grow in the world without being used are
 // not kept: the refused-T# tracker counts refusals without a set of every slot, the title texture fill scratch is
 // freed after a fill above 4 MiB, a pipeline state allocates only the Metal description its kind uses, and a command
@@ -8597,6 +8633,12 @@ public:
         if (ledger_bytes_) leonida::metal_ledger::remove(ledger_, ledger_bytes_);
         if (deferred_.load()) leonida::metal_ledger::add_deferred(deferred_bytes_, -1);
         if (in_place_) leonida::metal_ledger::remove_imported(in_place_bytes_);
+        if (in_place_ && title_alias_on()) {
+            auto& st = title_alias_stats();
+            st.bytes[alias_small_].fetch_sub(std::int64_t(alias_saved_), std::memory_order_relaxed);
+            st.count[alias_small_].fetch_sub(1, std::memory_order_relaxed);
+            if (alias_small_) st.small_live.fetch_sub(1, std::memory_order_relaxed);
+        }
         if (mip_base_ && texture_) device_.set_mip_base(texture_.get(), 0);
         if (rebase_texture_) device_.set_mip_base(rebase_texture_.get(), 0);
     }
@@ -9695,9 +9737,10 @@ private:
         }();
         if (!on || !cpu) return false;
         const auto& mip = layout.layout.plane[0].mips[0];
+        const bool small = layout.layout.size < min_bytes;
         if (layout.mode != xg::kLinear || layout.format.side != 1 || layout.layout.mips != 1 || layout.array > 1 ||
             layout.layout.dimension != xg::kTexture2D || deferred_desc_.dimension != gpu::TextureDimension::tex2d ||
-            deferred_desc_.mip_levels != 1 || layout.layout.size < min_bytes || mip.width_texels != deferred_desc_.width ||
+            deferred_desc_.mip_levels != 1 || (small && !title_alias_on()) || mip.width_texels != deferred_desc_.width ||
             mip.height_texels != deferred_desc_.height || !mip.pitch_bytes)
             return false;
         const std::uint64_t page = device_.gpu->caps().host_page_size ? device_.gpu->caps().host_page_size : 4096;
@@ -9712,6 +9755,16 @@ private:
                 region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
                 return false;
             at = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize - base;
+        }
+        struct SmallSlot {
+            bool held = false;
+            ~SmallSlot() {
+                if (held) title_alias_stats().small_live.fetch_sub(1, std::memory_order_relaxed);
+            }
+        } slot;
+        if (small) {
+            if (!title_alias_stats().take_small()) return false;
+            slot.held = true;
         }
         gpu::HostBufferDesc hd;
         hd.cpu = reinterpret_cast<void*>(static_cast<std::uintptr_t>(base));
@@ -9739,6 +9792,15 @@ private:
         in_place_ = true;
         in_place_bytes_ = bytes;
         leonida::metal_ledger::add_imported(bytes);
+        alias_small_ = slot.held;
+        slot.held = false;
+        alias_saved_ = deferred_bytes_;
+        if (title_alias_on()) {
+            auto& st = title_alias_stats();
+            st.bytes[small].fetch_add(std::int64_t(alias_saved_), std::memory_order_relaxed);
+            st.count[small].fetch_add(1, std::memory_order_relaxed);
+            if (small) st.small_made.fetch_add(1, std::memory_order_relaxed);
+        }
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
             std::fprintf(stderr, "[rt] d3d12-metal: title texture in place: DXGI %d %llux%u, pitch %u, at CPU 0x%llx\n",
@@ -9770,7 +9832,9 @@ private:
     const leonida::gpu::Buffer* external_buffer_ = nullptr;  // a range of an external block (arena full)
     std::uint64_t external_offset_ = 0, external_bytes_ = 0;
     bool in_place_ = false;
+    bool alias_small_ = false;
     std::uint64_t in_place_bytes_ = 0;
+    std::uint64_t alias_saved_ = 0;
     Resource* storage_ = nullptr;
     bool title_image_registered_ = false;
     D3D12_HEAP_PROPERTIES heap_;
@@ -14108,6 +14172,29 @@ public:
                      seconds, registry, text.c_str(), retired_count, L::mib(std::int64_t(retired)),
                      static_cast<unsigned long long>(gone_retired_), L::mib(std::int64_t(gone_retired_bytes_)),
                      static_cast<unsigned long long>(overlap_retired_), L::mib(std::int64_t(overlap_retired_bytes_)));
+        if (title_alias_on()) {
+            const auto& st = title_alias_stats();
+            Row sum[6];
+            for (int owned = 0; owned < 2; ++owned)
+                for (int c = 0; c < 6; ++c) {
+                    sum[c].n += rows[owned][c].n;
+                    sum[c].backed += rows[owned][c].backed;
+                }
+            const auto m = [](const std::atomic<std::int64_t>& v) { return L::mib(v.load(std::memory_order_relaxed)); };
+            std::fprintf(stderr,
+                         "[rt] gpu-memory title alias t=%.0fs: not copied (live): linear 2D from the size floor up %lld, "
+                         "%.1f MiB; linear 2D below it %lld, %.1f MiB (windows %lld of %lld, made %lld, refused by the "
+                         "cap %lld); still copies: linear uncompressed 1-mip 2D %llu, %.1f MiB; linear other %llu, %.1f "
+                         "MiB; swizzled uncompressed %llu, %.1f MiB; swizzled BC %llu, %.1f MiB (console tiling: kept)\n",
+                         seconds, static_cast<long long>(st.count[0].load()), m(st.bytes[0]),
+                         static_cast<long long>(st.count[1].load()), m(st.bytes[1]),
+                         static_cast<long long>(st.small_live.load()), static_cast<long long>(TitleAliasStats::cap()),
+                         static_cast<long long>(st.small_made.load()), static_cast<long long>(st.cap_refused.load()),
+                         static_cast<unsigned long long>(sum[0].n), L::mib(std::int64_t(sum[0].backed)),
+                         static_cast<unsigned long long>(sum[1].n), L::mib(std::int64_t(sum[1].backed)),
+                         static_cast<unsigned long long>(sum[2].n), L::mib(std::int64_t(sum[2].backed)),
+                         static_cast<unsigned long long>(sum[3].n), L::mib(std::int64_t(sum[3].backed)));
+        }
     }
 
     // LEONIDA_ARENA_MB sets its size (src/arena_size.h, default 256 MiB, at most 4095: every console VA fits 32
