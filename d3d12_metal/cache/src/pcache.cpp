@@ -628,13 +628,13 @@ void set_phase_locked(State& s, Phase p) {
 
 std::vector<std::string>& tier_dirs();
 
-// GTA6RT_METAL_PCACHE_EVICT_S=N (off by default): every N s the page-cache pages of the pipeline archives (the tiers,
-// and this directory's archives untouched for 120 s) are dropped. A lookup reads its binary once; left cached, ~3 GiB
-// of archive pages stay recently used and the kernel compresses the title's memory instead (spike/r27-mem).
+// GTA6RT_METAL_PCACHE_EVICT_S=N (5 by default, 0 = off): every N s the page-cache pages of the pipeline archives (the
+// tiers, and this directory's archives untouched for 120 s) are dropped. A lookup reads its binary once; left cached,
+// ~3 GiB of archive pages stay recently used and the kernel compresses the title's memory instead (spike/r27-mem).
 double evict_period_s() {
     static const double v = [] {
         const char* e = std::getenv("GTA6RT_METAL_PCACHE_EVICT_S");
-        return e && *e ? std::max(0.0, std::atof(e)) : 0.0;
+        return e && *e ? std::max(0.0, std::atof(e)) : 5.0;
     }();
     return v;
 }

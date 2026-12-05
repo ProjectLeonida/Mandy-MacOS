@@ -3082,13 +3082,13 @@ struct DeviceState {
         return va < it->second.first && va + want > it->second.first;
     }
     std::uint64_t title_pool_unions = 0, title_pool_union_absorbed = 0, title_pool_union_refused = 0;
-    // GTA6RT_METAL_TITLE_POOL_UNION_KB (256 by default, 0 = off): a union is widened to the pool's naturally aligned
+    // GTA6RT_METAL_TITLE_POOL_UNION_KB (64 by default, 0 = off): a union is widened to the pool's naturally aligned
     // blocks of that size around it where the title's view of those bytes is consecutive and no other kind of alias is
     // in the way, so the ranges that follow in the same block find an alias instead of each making a buffer.
     static std::uint64_t title_pool_union_grain() {
         static const std::uint64_t grain = [] {
             const char* v = std::getenv("GTA6RT_METAL_TITLE_POOL_UNION_KB");
-            const std::uint64_t kib = v && *v ? std::strtoull(v, nullptr, 10) : 256;
+            const std::uint64_t kib = v && *v ? std::strtoull(v, nullptr, 10) : 64;
             return kib && !(kib & (kib - 1)) ? kib << 10 : 0;
         }();
         return grain;
@@ -3468,10 +3468,10 @@ struct DeviceState {
         lock.unlock();
         title_pool_texture_census(heap_keys);
     }
-    // GTA6RT_METAL_TITLE_POOL_IDLE_S=<s> (off): every max(2, s/4) s, chunk and span buffers by whether anything the GPU
-    // can reach names them: any V#-shaped half of any slot in a resource heap's GPU copy (its range up to 64 MiB, plus
-    // 64 KiB) or a title alias (its shader range plus the 64 KiB tail resolve hands out). Logged. With
-    // GTA6RT_METAL_TITLE_POOL_IDLE_RELEASE=1 a buffer unnamed for s seconds over 3 passes is released; the next resolve
+    // GTA6RT_METAL_TITLE_POOL_IDLE_S=<s> (12 by default, 0 = off): every max(2, s/4) s, chunk and span buffers by
+    // whether anything the GPU can reach names them: any V#-shaped half of any slot in a resource heap's GPU copy (its range up to 64 MiB, plus
+    // 64 KiB) or a title alias (its shader range plus the 64 KiB tail resolve hands out). Logged. Unless
+    // GTA6RT_METAL_TITLE_POOL_IDLE_RELEASE=0, a buffer unnamed for s seconds over 3 passes is released; the next resolve
     // that names its pool bytes makes a new one over the same bytes. console_heap_mutex held (title_pool_sync).
     std::chrono::steady_clock::time_point title_pool_idle_at{}, title_pool_idle_logged{};
     std::uint64_t title_pool_idle_released = 0, title_pool_idle_released_bytes = 0, title_pool_idle_freed = 0;

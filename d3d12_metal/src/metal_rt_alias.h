@@ -849,14 +849,14 @@ namespace leonida::metal_pool_idle {
 inline double idle_seconds() {
     static const double s = [] {
         const char* v = std::getenv("GTA6RT_METAL_TITLE_POOL_IDLE_S");
-        return v && *v ? std::strtod(v, nullptr) : 0.0;
+        return v && *v ? std::strtod(v, nullptr) : 12.0;
     }();
     return s > 0 ? s : 0.0;
 }
 inline bool release_on() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_TITLE_POOL_IDLE_RELEASE");
-        return v && *v == '1';
+        return !(v && *v == '0');
     }();
     return on && idle_seconds() > 0;
 }
