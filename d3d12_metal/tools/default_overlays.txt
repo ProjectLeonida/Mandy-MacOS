@@ -18,7 +18,12 @@
 # build/r28-drawidx-x86_64/drawidx.tsv turns GTA6RT_METAL_DRAW_INDEX on when present. setup.sh does not build it yet.
 # The r29-gpu overlay holds 3 compute rows (shadow tiles lib_cs_00977/00974 lanes-in-thread, lib_cs_01921 lookup_once:
 # about -50 ms of GPU a world frame, about +250 MiB driver scratch). setup.sh does not build it yet.
+# The r44-skin overlay moves the two split64 vehicle-skin mesh shaders to the hw mesh route (six interpolants as half4,
+# so the outputs fit 32 KiB); their 8 paired pixel shaders read half4 inputs, so those rows live in its copy of the
+# fmix32 overlay (which goes first) and its tier holds their pipelines. About -35 ms of GPU a world frame.
+# setup.sh does not build it yet.
 
+overlay build/r44-skin-x86_64/half/overlay.tsv
 overlay build/r29-gpu-x86_64/overlay.tsv
 overlay build/r28-drawidx-x86_64/overlay.tsv
 overlay build/r26-pslink-x86_64/overlay.tsv
@@ -39,8 +44,9 @@ tier build/wired2-x86_64/csov/arch
 tier build/wired2-x86_64/psni/arch
 tier build/defaults-x86_64/tier-sstruct
 tier build/r26-pslink-x86_64/tier
+tier build/r44-skin-x86_64/tier/arch
 
 # fmix32 (stage rehash, then drawidx_fmix32.py for the r28-drawidx pixel libraries): descriptor table 160 -> 5-10 MiB,
 # about -300 MiB footprint in the world, GPU time unchanged (3 A/B pairs, Dec 6).
-fmix32-overlay build/r40-fmix32-x86_64/fmix32/overlay.tsv
+fmix32-overlay build/r44-skin-x86_64/half-ps/fmix32-overlay.tsv
 fmix32-tier build/r40-fmix32-x86_64/fmix32/arch
