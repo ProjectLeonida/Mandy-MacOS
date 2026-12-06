@@ -11970,6 +11970,7 @@ struct TitleTexture {
     bool mapped = false;                    // a slot-133 texture the title mapped: checked before submissions
     bool stale = false;                     // changed bytes not uploaded yet (budget, or no host copy then)
     bool budget_skipped = false;            // a T# named it while GTA6RT_METAL_FILL_TSHARP_MB was spent
+    bool fill_charged = false;              // its bytes are counted against GTA6RT_METAL_FILL_TSHARP_MB
     leonida::TextureReadability memory;     // protected by title_texture_mutex
     std::vector<DXGI_FORMAT> formats;       // owned: the image's format and castable view formats
     std::uint64_t hash = 0;                 // hash_guarded (sampled) of the bytes the image was last filled from
@@ -14813,6 +14814,7 @@ public:
                 }
             }
         }
+        if (map_recheck_on()) defer_map_recheck(now, map_all);
         // Merged from d3d12_vulkan (16:05+): an image made for a view, filled before, whose title memory the title
         // has since unmapped or decommitted (a map change over it, then a probe that finds it unreadable): the title
         // freed that texture, and its copy goes.
@@ -14904,6 +14906,7 @@ public:
                          static_cast<unsigned long long>(state_.depth_uav_requests[0].load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(state_.depth_uav_requests[1].load(std::memory_order_relaxed)));
         }
+        if (map_recheck_on()) defer_map_recheck_log(now);
         inside.reset();
         lock.unlock();
         state_.drain_titles_gone();
@@ -16759,6 +16762,7 @@ private:
                 if (!skip) {
                     t.stale = true;
                     tsharp_fill_bytes_ += bytes;
+                    t.fill_charged = true;
                     ++tsharp_fill_queued_;
                     ++tsharp_fill_by_layout_[t.layout_from_xg ? 1 : t.layout_guessed ? 2 : 0];
                     continue;
@@ -16828,6 +16832,202 @@ private:
             tsharp_retry_bytes_ += bytes;
             it = tsharp_overflow_.erase(it);
         }
+    }
+
+    // GTA6RT_METAL_DEFER_MAP_RECHECK=1 (off by default): a deferred texture a T# or view names, whose title memory the
+    // title maps later than the texture's registration, is marked for a visit when the memory map changes over its
+    // pages. Only the textures overlapping a changed range are looked up (the registry is ordered by address: the
+    // range, moved to the GPU names of its view pairs and widened by the longest texture, is walked from lower_bound).
+    // A found texture waits in recheck_pending_ and is marked (stale: the pass's fill visits it, within its own byte
+    // and time budget) at most GTA6RT_METAL_DEFER_MAP_RECHECK_MB MiB a second (64 by default), only when its memory
+    // reads now, only while GTA6RT_METAL_FILL_TSHARP_MB has room for it, and not while the process footprint is within
+    // a sixteenth of GTA6RT_METAL_FOOTPRINT_CAP_MB. Marking never makes or replaces a Metal texture: only a texture with
+    // no Metal texture yet (nothing recorded or submitted names one) is marked, and the existing fill makes it.
+    static bool map_recheck_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_DEFER_MAP_RECHECK");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+    static std::uint64_t map_recheck_rate() {
+        static const std::uint64_t mb = [] {
+            const char* v = std::getenv("GTA6RT_METAL_DEFER_MAP_RECHECK_MB");
+            return v && *v ? std::strtoull(v, nullptr, 10) : 64ull;
+        }();
+        return mb;
+    }
+    static constexpr std::uint64_t kRecheckLookback = 64ull << 20;
+    static constexpr std::size_t kRecheckProbesPerPass = 128;
+    std::set<std::uint64_t> recheck_pending_;          // under title_texture_mutex: found over a map change, not marked yet
+    std::map<std::uint64_t, std::uint64_t> recheck_marked_;  // marked, not seen made yet: address, bytes
+    double recheck_tokens_ = 0;
+    std::chrono::steady_clock::time_point recheck_at_{}, recheck_log_at_{}, recheck_footprint_at_{};
+    std::uint64_t recheck_footprint_ = 0;
+    std::uint64_t recheck_ranges_ = 0, recheck_found_ = 0, recheck_marked_count_ = 0, recheck_marked_bytes_ = 0,
+                  recheck_made_ = 0, recheck_made_bytes_ = 0, recheck_gone_ = 0, recheck_unreadable_ = 0,
+                  recheck_over_budget_ = 0, recheck_held_ = 0, recheck_all_ = 0;
+    bool recheck_announced_ = false;
+
+    bool recheck_candidate(const TitleTexture& t) const {
+        return t.resource && !t.gpu_written && t.layout_known && !t.layout_guessed && !t.stale && !t.over_budget &&
+               !t.bink && !t.resource->in_place() && t.resource->unbound_bytes() && t.resource->shader_views() &&
+               !(t.base_floor_made && tsharp_worker_on() && !t.twin_of);
+    }
+    static std::uint64_t recheck_bytes(const TitleTexture& t) {
+        const std::uint64_t full = t.resource->unbound_bytes();
+        return full && t.resident_mip ? t.resource->levels_bytes(t.resident_mip) : full;
+    }
+
+    void recheck_collect(bool all) {
+        const auto& textures = state_.title_textures;
+        if (textures.empty()) return;
+        const auto add = [&](std::uint64_t address) {
+            if (recheck_pending_.insert(address).second) ++recheck_found_;
+        };
+        if (all) {
+            ++recheck_all_;
+            for (const auto& [address, e] : textures)
+                if (recheck_candidate(*e)) add(address);
+            return;
+        }
+        if (title_map_changes_.empty()) return;
+        recheck_ranges_ += title_map_changes_.size();
+        std::vector<leonida::title_gpu_views::View> views;
+        {
+            auto& pairs = leonida::title_gpu_views::state();
+            if (pairs.count.load(std::memory_order_acquire)) {
+                std::shared_lock lock(pairs.mutex);
+                views = pairs.views;
+            }
+        }
+        const std::uint64_t lookback = std::max(max_title_span_, kRecheckLookback);
+        leonida::TitleWriteRanges names;
+        const auto push = [&](std::uintptr_t begin, std::uintptr_t end) {
+            names.emplace_back(begin > lookback ? begin - lookback : 0, end);
+        };
+        for (const auto& [from, to] : title_map_changes_) {
+            push(from, to);
+            for (const auto& v : views) {
+                if (v.independent_pages || from >= v.cpu + v.size || to <= v.cpu) continue;
+                const std::uintptr_t begin = std::max(from, v.cpu), end = std::min(to, v.cpu + v.size);
+                push(v.gpu + (begin - v.cpu), v.gpu + (end - v.cpu));
+            }
+        }
+        leonida::merge_title_writes(names);
+        for (const auto& [begin, end] : names)
+            for (auto it = textures.lower_bound(begin); it != textures.end() && it->first < end; ++it) {
+                const TitleTexture& t = *it->second;
+                if (recheck_candidate(t) &&
+                    leonida::title_write_overlaps(title_map_changes_, t.cpu, t.cpu + t.layout.layout.size))
+                    add(it->first);
+            }
+    }
+
+    void defer_map_recheck(std::chrono::steady_clock::time_point now, bool all) {
+        using clock = std::chrono::steady_clock;
+        if (!recheck_announced_) {
+            recheck_announced_ = true;
+            std::fprintf(stderr, "[rt] d3d12-metal: defer map recheck on: marks at most %llu MiB a second, probes at most %zu "
+                                 "a pass\n",
+                         static_cast<unsigned long long>(map_recheck_rate()), kRecheckProbesPerPass);
+        }
+        const double rate = double(map_recheck_rate()) * 1048576.0;
+        if (recheck_at_ == clock::time_point{}) recheck_tokens_ = rate / 4;
+        else recheck_tokens_ += std::chrono::duration<double>(now - recheck_at_).count() * rate;
+        recheck_tokens_ = std::min(recheck_tokens_, rate / 4);
+        recheck_at_ = now;
+        recheck_collect(all);
+        if (recheck_pending_.empty()) return;
+        if (now - recheck_footprint_at_ >= std::chrono::seconds(1)) {
+            recheck_footprint_at_ = now;
+            recheck_footprint_ = state_.gpu->memory_budget().process_footprint;
+        }
+        static const std::uint64_t soft_cap = [] {
+            const char* v = std::getenv("GTA6RT_METAL_FOOTPRINT_CAP_MB");
+            const std::uint64_t cap = (v && *v ? std::strtoull(v, nullptr, 10) : 16384ull) << 20;
+            return cap - cap / 16;
+        }();
+        auto& textures = state_.title_textures;
+        std::size_t probes = 0;
+        for (auto it = recheck_pending_.begin();
+             it != recheck_pending_.end() && probes < kRecheckProbesPerPass && recheck_tokens_ > 0;) {
+            const auto found = textures.find(*it);
+            if (found == textures.end() || !recheck_candidate(*found->second)) {
+                it = recheck_pending_.erase(it);
+                continue;
+            }
+            TitleTexture& t = *found->second;
+            const std::uint64_t bytes = recheck_bytes(t);
+            if (soft_cap && recheck_footprint_ + bytes > soft_cap) {
+                ++recheck_held_;
+                break;
+            }
+            ++probes;
+            t.memory.retry();
+            if (!title_texture_readable(t)) {
+                ++recheck_unreadable_;
+                it = recheck_pending_.erase(it);
+                continue;
+            }
+            if (!t.fill_charged) {
+                if (tsharp_fill_bytes_ + bytes > tsharp_fill_budget()) {
+                    t.budget_skipped = true;
+                    ++recheck_over_budget_;
+                    it = recheck_pending_.erase(it);
+                    continue;
+                }
+                tsharp_fill_bytes_ += bytes;
+                t.fill_charged = true;
+            }
+            t.stale = true;
+            recheck_tokens_ -= double(bytes);
+            ++recheck_marked_count_;
+            recheck_marked_bytes_ += bytes;
+            recheck_marked_[found->first] = bytes;
+            it = recheck_pending_.erase(it);
+        }
+    }
+
+    void defer_map_recheck_log(std::chrono::steady_clock::time_point now) {
+        if (now - recheck_log_at_ < std::chrono::seconds(10)) return;
+        recheck_log_at_ = now;
+        const auto& textures = state_.title_textures;
+        for (auto it = recheck_marked_.begin(); it != recheck_marked_.end();) {
+            const auto found = textures.find(it->first);
+            if (found == textures.end() || !found->second->resource) {
+                ++recheck_gone_;
+                it = recheck_marked_.erase(it);
+            } else if (!found->second->resource->unbound_bytes()) {
+                ++recheck_made_;
+                recheck_made_bytes_ += it->second;
+                it = recheck_marked_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        std::uint64_t deferred = 0, deferred_bytes = 0;
+        for (const auto& [address, e] : textures) {
+            const TitleTexture& t = *e;
+            if (!t.resource || t.gpu_written || !t.resource->shader_views()) continue;
+            if (const std::uint64_t bytes = t.resource->unbound_bytes()) {
+                ++deferred;
+                deferred_bytes += bytes;
+            }
+        }
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: defer map recheck: map ranges %llu (full scans %llu), found %llu, waiting %zu, "
+                     "marked %llu (%.0f MiB), made %llu (%.0f MiB), marked and still deferred %zu, gone %llu, still "
+                     "deferred and named %llu (%.0f MiB); not marked: unreadable %llu, over FILL_TSHARP_MB %llu, "
+                     "held by footprint %llu\n",
+                     static_cast<unsigned long long>(recheck_ranges_), static_cast<unsigned long long>(recheck_all_),
+                     static_cast<unsigned long long>(recheck_found_), recheck_pending_.size(),
+                     static_cast<unsigned long long>(recheck_marked_count_), double(recheck_marked_bytes_) / 1048576.0,
+                     static_cast<unsigned long long>(recheck_made_), double(recheck_made_bytes_) / 1048576.0,
+                     recheck_marked_.size(), static_cast<unsigned long long>(recheck_gone_),
+                     static_cast<unsigned long long>(deferred), double(deferred_bytes) / 1048576.0,
+                     static_cast<unsigned long long>(recheck_unreadable_),
+                     static_cast<unsigned long long>(recheck_over_budget_), static_cast<unsigned long long>(recheck_held_));
     }
 
     // The bytes of a registered texture the title uses: a texture whose T#s name levels from b on (its resident
