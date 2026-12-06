@@ -794,6 +794,8 @@ def msl_lookup_to_python(fn_text):
         elif re.match(r"(\w+)\+\+;$", t):
             v = t[:-3]
             out.append("    " * depth + "%s = %s + U32(1)" % (v, v))
+        elif re.match(r"uint \w+;$", t):
+            out.append("    " * depth + "%s = U32(0)" % t[5:-1])
         elif re.match(r"return \w+;$", t):
             out.append("    " * depth + t[:-1])
         else:

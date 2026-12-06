@@ -726,6 +726,7 @@ st_rehash() {
     [ "$dry" = 1 ] || [ -f "$port/build/pc7/arch-world/pcache-tier.txt" ] || { skip "no world tier (stage tier) to take the shader names from"; return 0; }
     link_out "$(basename "$(dirname "$o")")"
     note "every library of the overlays above rebuilt with fnv1a_fmix32 lookups into $(dirname "$o"); its tier: $(manifest_paths fmix32-tier | tail -1)"
+    note "r28-drawidx pixel libraries with output-type entries stay on bare FNV-1a here; d3d12_metal/tools/drawidx_fmix32.py (DRAWIDX_PY names its python) rebuilds them into the same work dir, then run this stage again"
     run env REHASH_JOBS="$jobs" REHASH_PREPARE="$prep" "$D/rehash_world.sh" "$(dirname "$o")"
 }
 

@@ -39,3 +39,8 @@ tier build/wired2-x86_64/csov/arch
 tier build/wired2-x86_64/psni/arch
 tier build/defaults-x86_64/tier-sstruct
 tier build/r26-pslink-x86_64/tier
+
+# fmix32 (stage rehash, then drawidx_fmix32.py for the r28-drawidx pixel libraries): descriptor table 160 -> 5-10 MiB,
+# about -300 MiB footprint in the world, GPU time unchanged (3 A/B pairs, Dec 6).
+fmix32-overlay build/r40-fmix32-x86_64/fmix32/overlay.tsv
+fmix32-tier build/r40-fmix32-x86_64/fmix32/arch
