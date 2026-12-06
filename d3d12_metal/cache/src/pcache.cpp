@@ -1515,8 +1515,8 @@ gpu::Status open_archive(gpu::Device& device, const std::string& directory, cons
     std::replace(archive_version_text().begin(), archive_version_text().end(), '\n', ' ');
     if (log) {
         char buf[200];
-        std::snprintf(buf, sizeof buf, " (%u shards, %llu bytes, %.3f s%s)", stats.shards,
-                      static_cast<unsigned long long>(stats.file_bytes), stats.load_seconds,
+        std::snprintf(buf, sizeof buf, " (%u shards, %llu bytes, %.3f s, %u threads%s)", stats.shards,
+                      static_cast<unsigned long long>(stats.file_bytes), stats.load_seconds, stats.load_threads,
                       stats.shards_unreadable ? (", " + std::to_string(stats.shards_unreadable) + " unreadable moved aside").c_str() : "");
         *log = stats.path + "-*: " + gpu::status_name(status) + (stats.loaded ? ", loaded" : ", new") + buf;
         for (const auto& d : tier_dirs()) *log += "; read-only tier " + d;

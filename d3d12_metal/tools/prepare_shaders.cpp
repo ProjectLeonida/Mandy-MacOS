@@ -246,9 +246,9 @@ int main(int argc, char** argv) {
     std::printf("%s\n", open_log.c_str());
     const auto st0 = device->pipeline_cache_stats();
     const std::uint64_t fp_loaded = footprint();
-    std::printf("archive %s-*: %s, %u shards, %llu bytes, %.3f s to open; footprint %.1f -> %.1f MiB\nkey: %s\n",
+    std::printf("archive %s-*: %s, %u shards, %llu bytes, %.3f s to open (%u threads); footprint %.1f -> %.1f MiB\nkey: %s\n",
                 st0.path.c_str(), st0.loaded ? "loaded" : "new", st0.shards, (unsigned long long)st0.file_bytes,
-                st0.load_seconds, fp0 / 1048576.0, fp_loaded / 1048576.0, st0.key.c_str());
+                st0.load_seconds, st0.load_threads, fp0 / 1048576.0, fp_loaded / 1048576.0, st0.key.c_str());
 
     std::printf("%zu pipelines to build (%zu undecodable), %u compile threads; a pipeline the loaded archive holds is "
                 "a hit (about 1 ms), so a rerun resumes where the last flushed archive ended\n",

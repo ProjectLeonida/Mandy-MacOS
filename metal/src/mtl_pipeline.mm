@@ -1,6 +1,7 @@
 #include "mtl_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1673,17 +1675,56 @@ Status MetalDevice::open_pipeline_cache(const PipelineCacheDesc& desc, std::stri
     std::uint64_t bytes = 0;
     std::uint32_t unreadable = 0, seq = 0;
     const double t0 = now_seconds();
-    for (const Found& f : found) {
+    enum class Verdict : std::uint8_t { skipped, bad, ok };
+    struct Loaded {
+        Verdict verdict = Verdict::skipped;
+        id<MTLBinaryArchive> archive = nil;
+        NSError* error = nil;
+    };
+    std::vector<Loaded> loaded(found.size());
+    for (const Found& f : found)
+        if (f.own) seq = std::max(seq, shard_seq(f.path.substr(dir.size() + 1), base.size()));
+    unsigned threads = 1;
+    if (desc.load && !found.empty()) {
+        threads = std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));
+        if (const char* v = std::getenv("GTA6RT_METAL_ARCHIVE_LOAD_THREADS"); v && *v)
+            threads = std::max(1, std::atoi(v));
+        threads = std::min<unsigned>(threads, unsigned(found.size()));
+        auto load_one = [&](std::size_t i) {
+            const std::string& path = found[i].path;
+            const std::string recorded = read_text(path + ".key");
+            if (recorded.rfind(key, 0) != 0 || recorded.find('\n') != key.size()) return;
+            NSError* le = nil;
+            const bool intact = recorded.substr(key.size()) == content_line(path);
+            id<MTLBinaryArchive> a = intact ? open_file(device_, path, &le) : nil;
+            if (!intact)
+                le = [NSError errorWithDomain:@"gta6rt" code:1 userInfo:@{NSLocalizedDescriptionKey : @"size or content hash differs from its .key file (or none recorded)"}];
+            loaded[i].verdict = a ? Verdict::ok : Verdict::bad;
+            loaded[i].archive = a;
+            loaded[i].error = le;
+        };
+        if (threads <= 1) {
+            for (std::size_t i = 0; i < found.size(); ++i) load_one(i);
+        } else {
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> pool;
+            for (unsigned t = 0; t < threads; ++t)
+                pool.emplace_back([&] {
+                    for (std::size_t i; (i = next.fetch_add(1)) < found.size();) {
+                        @autoreleasepool {
+                            load_one(i);
+                        }
+                    }
+                });
+            for (auto& t : pool) t.join();
+        }
+    }
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        const Found& f = found[i];
         const std::string& path = f.path;
-        if (f.own) seq = std::max(seq, shard_seq(path.substr(dir.size() + 1), base.size()));
-        if (!desc.load) continue;
-        const std::string recorded = read_text(path + ".key");
-        if (recorded.rfind(key, 0) != 0 || recorded.find('\n') != key.size()) continue;
-        NSError* le = nil;
-        const bool intact = recorded.substr(key.size()) == content_line(path);
-        id<MTLBinaryArchive> a = intact ? open_file(device_, path, &le) : nil;
-        if (!intact) le = [NSError errorWithDomain:@"gta6rt" code:1 userInfo:@{NSLocalizedDescriptionKey : @"size or content hash differs from its .key file (or none recorded)"}];
-        if (!a) {
+        if (loaded[i].verdict == Verdict::skipped) continue;
+        if (loaded[i].verdict == Verdict::bad) {
+            NSError* le = loaded[i].error;
             if (f.own) {
                 const std::string aside = path + ".unreadable";
                 std::rename(path.c_str(), aside.c_str());
@@ -1696,7 +1737,7 @@ Status MetalDevice::open_pipeline_cache(const PipelineCacheDesc& desc, std::stri
             ++unreadable;
             continue;
         }
-        shards.push_back(a);
+        shards.push_back(loaded[i].archive);
         files.push_back(path);
         bytes += size_of(path);
     }
@@ -1725,6 +1766,7 @@ Status MetalDevice::open_pipeline_cache(const PipelineCacheDesc& desc, std::stri
     archive_stats_.file_bytes = bytes;
     archive_stats_.shards = std::uint32_t(archive_shards_.size());
     archive_stats_.shards_unreadable = unreadable;
+    archive_stats_.load_threads = threads;
     return Status::ok;
 }
 
