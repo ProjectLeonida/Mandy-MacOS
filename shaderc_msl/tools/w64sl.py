@@ -210,7 +210,9 @@ def shipped_row(name):
 
 def split_row_msl(overlay, f, root):
     """The MSL of a split row's mesh library: its .metal.gz, or (a mesh_tg_pack row: no source kept) the store split
-    rebuilt and packed, accepted only when its key equals the library's name."""
+    rebuilt and packed, accepted only when its key equals the library's name; a store split row without source is
+    rebuilt from the store and accepted only when the recompiled library is byte-equal (W64SL_PACK_REBUILT=1 then packs
+    its threadgroup arrays, for a capture variant that is over the limit)."""
     if len(f) < 18 or f[10] != "split64":
         raise RuntimeError("%s: not a split64 row in %s" % (f[0], overlay))
     lib = os.path.normpath(os.path.join(root, f[11]))
@@ -218,10 +220,27 @@ def split_row_msl(overlay, f, root):
     if os.path.exists(gz):
         with gzip.open(gz, "rt") as g:
             return g.read(), lib, "metal.gz"
-    if f[8].split(",")[-1] != "pack_threadgroup_vec3":
-        raise RuntimeError("%s: no source beside %s and not a mesh_tg_pack row" % (f[0], lib))
     head, store = P.manifest_rows()
     tmp = os.path.join(TREE, "tmp", str(os.getpid()))
+    if f[8].split(",")[-1] != "pack_threadgroup_vec3":
+        if store.get(f[0], [None] * 12)[11:12] != [f[11]]:
+            raise RuntimeError("%s: no source beside %s and not a store split row" % (f[0], lib))
+        msl, passes, base = P.cross(f[0], store[f[0]], tmp)
+        if msl is None:
+            raise RuntimeError("%s: the store split row does not cross" % f[0])
+        src = os.path.join(tmp, hashlib.sha256(f[0].encode()).hexdigest()[:8] + "_rebuilt.metal")
+        SS.compile_msl(msl, src)
+        built = src[: -len(".metal")] + ".metallib"
+        same = open(built, "rb").read() == open(lib, "rb").read()
+        os.remove(src)
+        os.remove(built)
+        if not same:
+            raise RuntimeError("%s: the rebuilt store split library is not %s" % (f[0], os.path.basename(lib)))
+        if os.environ.get("W64SL_PACK_REBUILT"):
+            tg, arrays = P.tg_bytes(msl)
+            msl, _ = P.pack(msl, arrays)
+            return msl, lib, "rebuilt (library bytes equal), threadgroup arrays packed"
+        return msl, lib, "rebuilt (library bytes equal)"
     msl, passes, base = P.cross(f[0], store[f[0]], tmp)
     tg, arrays = P.tg_bytes(msl)
     packed, n = P.pack(msl, arrays)
