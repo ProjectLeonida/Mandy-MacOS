@@ -14611,6 +14611,16 @@ public:
         }
     }
 
+    // GTA6RT_METAL_SUBMIT_LAZY_WALK=1 (off by default): a refresh pass walks the registry in place instead of building a
+    // snapshot of every entry (a shared_ptr each, built and destroyed at every pass). Each visit holds its own
+    // reference and the walk finds its next entry again by address; off with make_orphan_textures on this thread.
+    static bool lazy_walk_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_SUBMIT_LAZY_WALK");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        return on;
+    }
     // Before every submission (VulkanContext::set_before_execute), at most once per LEONIDA_TITLE_TEXTURE_PERIOD_MS
     // (16 by default, about a frame): the bytes of the textures filled from the title's memory are hashed, round
     // robin, until LEONIDA_TITLE_TEXTURE_CHECK_KB have been read (4096 by default; all of a small texture, about 3%
@@ -14653,7 +14663,9 @@ public:
         // title_texture_gone while this thread holds the registry mutex: the entry stops naming the resource and is
         // erased by drain_titles_gone after the pass. Every walk below visits a snapshot, never an iterator into the
         // registry, and skips an entry without a resource.
-        const auto entries = leonida::title_texture_snapshot(state_.title_textures);
+        const bool lazy = lazy_walk_on() && (!tsharp_textures_on() || tsharp_worker_on());
+        const auto entries = lazy ? decltype(leonida::title_texture_snapshot(state_.title_textures)){}
+                                  : leonida::title_texture_snapshot(state_.title_textures);
         if (fill_tsharp_textures()) take_tsharp_wanted();
         if (tsharp_textures_on()) {
             if (tsharp_worker_on()) kick_tsharp_builder();
@@ -14742,23 +14754,22 @@ public:
         if (!written.empty() || overflow || map_all || !title_map_changes_.empty()) {
             stats.written_ranges += written.size();
             leonida::merge_title_writes(written);
-            for (const auto& entry : entries) {
-                TitleTexture& t = *entry.second;
-                if (t.gpu_written || !t.layout_known) continue;
+            const auto note_written = [&](const std::uint64_t entry_address, TitleTexture& t) {
+                if (t.gpu_written || !t.layout_known) return;
                 const std::uint64_t begin = t.cpu, end = t.cpu + t.layout.layout.size;
                 const bool remapped = leonida::title_write_overlaps(title_map_changes_, begin, end);
                 static const bool gone_retire = [] {
                     const char* v = std::getenv("LEONIDA_TITLE_GONE_RETIRE");
                     return !v || std::strcmp(v, "0");
                 }();
-                if (gone_retire && remapped && t.owned && t.fills && t.resource) gone_candidates_.push_back(entry.first);
+                if (gone_retire && remapped && t.owned && t.fills && t.resource) gone_candidates_.push_back(entry_address);
                 if (remapped && t.resource && t.resource->in_place()) {
                     // A texture over the title's pages (make_in_place) pins the pages it was made over: a remap of its
                     // range leaves the GPU reading the old ones.
                     if (++in_place_remapped_ <= 16)
                         std::fprintf(stderr, "[rt] d3d12-metal: the title memory map changed over in-place texture 0x%llx "
                                              "(CPU 0x%llx, %llu bytes, DXGI %d)\n",
-                                     static_cast<unsigned long long>(entry.first), static_cast<unsigned long long>(t.cpu),
+                                     static_cast<unsigned long long>(entry_address), static_cast<unsigned long long>(t.cpu),
                                      static_cast<unsigned long long>(t.layout.layout.size), int(t.resource->desc().Format));
                 }
                 if (map_all || remapped) t.memory.retry();
@@ -14773,6 +14784,11 @@ public:
                     t.memory.retry();
                     t.hashed = false;
                 }
+            };
+            if (lazy) {
+                for (const auto& [address, texture] : state_.title_textures) note_written(address, *texture);
+            } else {
+                for (const auto& entry : entries) note_written(entry.first, *entry.second);
             }
         }
         // Merged from d3d12_vulkan (16:05+): an image made for a view, filled before, whose title memory the title
@@ -14799,24 +14815,62 @@ public:
                 bink_visit = false;
             });
         }
-        for (const auto& entry : entries)
-            if (entry.second->mapped || entry.second->stale) {
+        if (lazy) {
+            auto& registry = state_.title_textures;
+            std::uint64_t at = 0;
+            for (;;) {
+                auto it = registry.lower_bound(at);
+                while (it != registry.end() && !(it->second->mapped || it->second->stale)) ++it;
+                if (it == registry.end()) break;
+                const std::uint64_t address = it->first;
+                const std::shared_ptr<TitleTexture> texture = it->second;
                 ++stats.every_pass_visits;
-                visit(*entry.second);
+                visit(*texture);
+                if (address == UINT64_MAX) break;
+                at = address + 1;
             }
+            if (!stats.lazy_passes) stats.lazy_since = clock::now();
+            ++stats.lazy_passes;
+            stats.lazy_entries += registry.size();
+        } else {
+            for (const auto& entry : entries)
+                if (entry.second->mapped || entry.second->stale) {
+                    ++stats.every_pass_visits;
+                    visit(*entry.second);
+                }
+        }
         if (!twin_textures_.empty()) refresh_twins(visit);
         stats.every_pass_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - every_start).count();
         // The budget is the round robin's: mapped and stale textures above are checked every pass whatever it is.
         const auto first_bytes = checked, first_hash_ns = stats.hash_ns;
         if (check_budget) {
             const auto sweep_start = clock::now();
-            leonida::poll_title_textures(entries, title_refresh_cursor_, visit, [&] {
+            const auto exhausted = [&] {
                 if (checked - first_bytes >= check_budget ||
                     (hash_budget_us && (stats.hash_ns - first_hash_ns) / 1000 >= hash_budget_us)) return true;
                 if (!sweep_budget_us) return false;
                 const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - sweep_start);
                 return std::uint64_t(elapsed.count()) >= sweep_budget_us;
-            });
+            };
+            if (lazy) {
+                auto& registry = state_.title_textures;
+                if (!registry.empty()) {
+                    auto it = registry.lower_bound(title_refresh_cursor_);
+                    if (it == registry.end()) it = registry.begin();
+                    for (auto left = registry.size(); left; --left) {
+                        const std::uint64_t address = it->first;
+                        const std::shared_ptr<TitleTexture> texture = it->second;
+                        title_refresh_cursor_ = address + 1;
+                        if (!texture->mapped && !texture->stale) visit(*texture);
+                        if (exhausted()) break;
+                        it = registry.upper_bound(address);
+                        if (it == registry.end()) it = registry.begin();
+                        if (it == registry.end()) break;
+                    }
+                }
+            } else {
+                leonida::poll_title_textures(entries, title_refresh_cursor_, visit, exhausted);
+            }
         }
         stats.hashed += checked;
         stats.filled_bytes += filled;
@@ -15115,6 +15169,8 @@ private:
         // pass (and how many), and the fills inside both.
         std::uint64_t written_ns = 0, every_pass_ns = 0, every_pass_visits = 0, fill_ns = 0;
         std::uint64_t map_ranges = 0, map_all = 0;  // title memory map changes taken, passes that retried all
+        std::chrono::steady_clock::time_point lazy_since{};
+        std::uint64_t lazy_passes = 0, lazy_entries = 0;  // GTA6RT_METAL_SUBMIT_LAZY_WALK: passes with no snapshot, entries they skipped copying
         // Readability probes (texture_memory_readable) since the last log line: [0] in refresh passes, [1] elsewhere
         // (slot-70 views, new images). A recheck is a probe of a texture whose memory was not readable at its last
         // probe; readable_now counts the rechecks that found it readable.
@@ -17223,6 +17279,21 @@ private:
                          double(s.written_ns) * ms_per_ns_per_pass, double(s.map_ranges) * per_pass,
                          static_cast<unsigned long long>(s.map_all), double(s.every_pass_ns) * ms_per_ns_per_pass,
                          double(s.every_pass_visits) * per_pass, double(s.fill_ns) * ms_per_ns_per_pass);
+            if (s.lazy_passes) {
+                const auto built = std::chrono::steady_clock::now();
+                { const auto snapshot = leonida::title_texture_snapshot(state_.title_textures); }
+                const auto done = std::chrono::steady_clock::now();
+                const double snapshot_ms = std::chrono::duration<double, std::milli>(done - built).count();
+                const double seconds = std::chrono::duration<double>(done - s.lazy_since).count();
+                std::fprintf(stderr,
+                             "[rt] d3d12-metal: submit lazy walk (GTA6RT_METAL_SUBMIT_LAZY_WALK): %llu passes walked the "
+                             "registry in place, %.0f entries each not copied into a snapshot; one built and destroyed now "
+                             "costs %.3f ms, so about %.1f ms a second saved\n",
+                             static_cast<unsigned long long>(s.lazy_passes), double(s.lazy_entries) / double(s.lazy_passes),
+                             snapshot_ms, snapshot_ms * double(s.lazy_passes) / std::max(seconds, 1e-3));
+                s.lazy_passes = s.lazy_entries = 0;
+            }
+            s.lazy_since = std::chrono::steady_clock::now();
             s.written_ns = s.every_pass_ns = s.every_pass_visits = s.fill_ns = s.map_ranges = s.map_all = 0;
             s.hash_ns = s.refresh_ns = s.max_refresh_ns = 0;
             s.written_ranges = 0;
