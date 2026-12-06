@@ -13,6 +13,8 @@ the staged mesh outputs and compared word by word with the first variant.
                                        limits, as the shipped split rows); private: privatize_split
   w64sl.py ab WORK NAME --var KEY=SPEC [--var ...] [--inputs zero|INPUT,...] [--groups G] [--reps R] [--max-ms MS]
            [--owners OWNERS.tsv] [--input-dir DIR]
+           [--keep-attrs KEY,...]   those variants' capture keeps every mesh attribute live and the probe fragment reads all
+                                    locations (the emit path with its full struct; a staged row does not fit that way)
   SPEC: shipped            the split row the layer uses today (first listed in default_overlays.txt, else the store)
         row:OVERLAY.tsv    that overlay's split row for NAME
 Every variant gets mspeed.safe (loads outside the heap read 0) and the loop cap (tmem.loop_cap) compiled in. An input
@@ -324,7 +326,7 @@ def privatize_split(msl, lane_map):
     return out + head + "".join(slots) + body[cz:] + msl[be0:], None
 
 
-def capture_split(msl, chunks, vmax, pmax):
+def capture_split(msl, chunks, vmax, pmax, keep_attrs=False):
     """Records the mesh outputs of each (original group, chunk) in SPIRV-Cross's copy section (staged or private):
     header (vertex count, primitive count, 0x5eed5eed) after the barrier that ends the program, each vertex where it is
     set (position + every attribute, as bits, from the values the copy assigns; columns by location) and each primitive
@@ -403,9 +405,11 @@ def capture_split(msl, chunks, vmax, pmax):
                   pblock, body, flags=re.S)
     if nv == 0 or nv != np_:
         raise ValueError("capture_split: %d vertex and %d primitive copy blocks" % (nv, np_))
-    body = re.sub(r"\n\s*spvV\.m_\d+ = [^;]+;", "", body)
+    if not keep_attrs:
+        body = re.sub(r"\n\s*spvV\.m_\d+ = [^;]+;", "", body)
     msl = msl[:bs] + body + msl[be:]
-    msl = msl.replace(pv.group(1), re.sub(r"\n\s*\w+ m_\d+ \[\[user\(locn\d+\)\]\];", "", "\n" + pv.group(1))[1:], 1)
+    if not keep_attrs:
+        msl = msl.replace(pv.group(1), re.sub(r"\n\s*\w+ m_\d+ \[\[user\(locn\d+\)\]\];", "", "\n" + pv.group(1))[1:], 1)
     s, lp, rp, bs, be = mspeed.functions(msl)["main0"]
     msl = msl[:rp - 1] + ", device uint* _mout [[buffer(30)]]" + msl[rp - 1:]
     layout = {"record_words": rec, "vertex_words": vw, "columns": [(loc[m_], width[m_]) for m_ in order], "vmax": vmax,
@@ -442,6 +446,11 @@ def compare(layout, groups, fa, fb):
     return st, first
 
 
+def user_locations(msl):
+    pv = re.search(r"struct spvPerVertex\n\{\n(.*?)\n\};", msl, re.S)
+    return [int(l) for l in re.findall(r"\[\[user\(locn(\d+)\)\]\]", pv.group(1))]
+
+
 def input_files(inp, input_dir, name, owners_path):
     if inp == "zero":
         return None
@@ -460,7 +469,7 @@ def w64p_owners(path):
     return {tuple(l.rstrip("\n").split("\t")[:2]) for l in open(path) if l.strip() and not l.startswith("#")}
 
 
-def ab(work, name, variants, inputs, groups, reps, max_ms, owners_path, input_dir, keep_out=False):
+def ab(work, name, variants, inputs, groups, reps, max_ms, owners_path, input_dir, keep_out=False, keep_keys=()):
     os.makedirs(work, exist_ok=True)
     tag = hashlib.sha256(name.encode()).hexdigest()[:10]
     res = {"name": name, "variants": dict(variants), "groups": groups}
@@ -472,7 +481,7 @@ def ab(work, name, variants, inputs, groups, reps, max_ms, owners_path, input_di
         safe, _ = mspeed.safe(msl)
         safe, ncap = tmem.loop_cap(safe)
         res["loop_caps_" + key] = ncap
-        cap, layout = capture_split(safe, info["chunks"], info["vmax"], info["pmax"])
+        cap, layout = capture_split(safe, info["chunks"], info["vmax"], info["pmax"], key in keep_keys)
         if layout0 is None:
             layout0 = layout
         elif layout != layout0:
@@ -522,6 +531,10 @@ def ab(work, name, variants, inputs, groups, reps, max_ms, owners_path, input_di
         job["object_libs"] = objs
         job["out_write"] = [i >= len(libs) - len(built) for i in range(len(libs))]
         job["no_fragment_inputs"] = job["out_write"]
+        if keep_keys:
+            ck = [b[0] in keep_keys for b in built]
+            job["no_fragment_inputs"] = [not (i >= len(libs) - len(built) and ck[i - (len(libs) - len(built))]) for i in range(len(libs))]
+            job["locations"] = user_locations(built[0][3])
         job["payload_bytes"] = 24
         job["mesh_threads"] = [MESH_THREADS] * len(libs)
         if max_ms:
@@ -742,6 +755,7 @@ def main():
     ap.add_argument("--owners", default=os.path.join(TREE, "input_owners.tsv"))
     ap.add_argument("--input-dir", default=os.path.join(TREE, "inputs"))
     ap.add_argument("--outputs", default="staged", choices=("staged", "private"))
+    ap.add_argument("--keep-attrs", default="", help="variant keys whose capture keeps the mesh attributes live (real emit path)")
     a = ap.parse_args()
     if a.cmd == "rows":
         return rows(a.args[0], a.args[1:], a.outputs)
@@ -750,7 +764,7 @@ def main():
     work, name = a.args
     variants = [tuple(v.split("=", 1)) for v in a.var]
     res = ab(os.path.abspath(work), name, variants, a.inputs.split(","), a.groups, a.reps, a.max_ms, a.owners,
-             a.input_dir)
+             a.input_dir, keep_keys=tuple(k for k in a.keep_attrs.split(",") if k))
     with open(os.path.join(work, "ab.jsonl"), "a") as f:
         f.write(json.dumps(res) + "\n")
     print(json.dumps(res, indent=1))

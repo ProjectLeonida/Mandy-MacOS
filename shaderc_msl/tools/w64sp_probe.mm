@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
         for (NSNumber* l in locs) [fsrc appendFormat:@"    float4 m%@ [[user(locn%@)]];\n", l, l];
         [fsrc appendString:@"};\nfragment float4 mspeed_f(FI i [[stage_in]]) {\n    float4 s = float4(0);\n"];
         for (NSNumber* l in locs) [fsrc appendFormat:@"    s += i.m%@;\n", l];
-        [fsrc appendString:@"    return s;\n}\n"];
+        [fsrc appendString:job[@"rt_prefix"] ? @"    return float4(1.0, s.x, s.y, s.z);\n}\n" : @"    return s;\n}\n"];
         id<MTLLibrary> flib = [dev newLibraryWithSource:fsrc options:nil error:&e];
         if (!flib) { std::fprintf(stderr, "fragment: %s\n", e.localizedDescription.UTF8String); return 2; }
         id<MTLFunction> frag = [flib newFunctionWithName:@"mspeed_f"];
@@ -149,9 +149,10 @@ int main(int argc, char** argv) {
         if (!groups || groups > (1u << 20)) { std::fprintf(stderr, "grid of %lu groups\n", (unsigned long)groups); return 2; }
         const int reps = job[@"reps"] ? [job[@"reps"] intValue] : 7;
         const NSUInteger push_index = [job[@"push_index"] unsignedIntegerValue];
-        MTLTextureDescriptor* rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:64 height:64 mipmapped:NO];
+        const NSUInteger RTW = job[@"rt_size"] ? [job[@"rt_size"] unsignedIntegerValue] : 64;
+        MTLTextureDescriptor* rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:RTW height:RTW mipmapped:NO];
         rtd.usage = MTLTextureUsageRenderTarget;
-        rtd.storageMode = MTLStorageModePrivate;
+        rtd.storageMode = job[@"rt_prefix"] ? MTLStorageModeShared : MTLStorageModePrivate;
         id<MTLTexture> rt = [dev newTextureWithDescriptor:rtd];
 
         id<MTLBuffer> trace = nil;
@@ -259,6 +260,15 @@ int main(int argc, char** argv) {
                 }
                 pd.fragmentFunction = job[@"no_fragment_inputs"] && [job[@"no_fragment_inputs"][li] boolValue] ? frag0 : frag;
                 pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                if (job[@"rt_prefix"]) {
+                    pd.colorAttachments[0].blendingEnabled = YES;
+                    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationMax;
+                    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationMax;
+                    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+                    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+                    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+                }
                 NSUInteger mt = 128;
                 if (NSArray* mts = job[@"mesh_threads"]) mt = [mts[li] unsignedIntegerValue];
                 pd.maxTotalThreadsPerMeshThreadgroup = mt;
@@ -285,7 +295,8 @@ int main(int argc, char** argv) {
                     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
                     rp.colorAttachments[0].texture = rt;
                     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+                    rp.colorAttachments[0].storeAction = job[@"rt_prefix"] ? MTLStoreActionStore : MTLStoreActionDontCare;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
                     id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
                     [en setRenderPipelineState:ps];
                     [en setMeshBytes:push.data() length:push.size() * 4 atIndex:push_index];
@@ -332,6 +343,11 @@ int main(int argc, char** argv) {
                 if (prefix && out && (!job[@"out_write"] || [job[@"out_write"][li] boolValue])) {
                     NSString* p = [NSString stringWithFormat:@"%@.%@.out", prefix, path.lastPathComponent];
                     [[NSData dataWithBytesNoCopy:out.contents length:out_bytes freeWhenDone:NO] writeToFile:p atomically:YES];
+                }
+                if (NSString* rtp = job[@"rt_prefix"]) {
+                    NSMutableData* d = [NSMutableData dataWithLength:RTW * RTW * 8];
+                    [rt getBytes:d.mutableBytes bytesPerRow:RTW * 8 fromRegion:MTLRegionMake2D(0, 0, RTW, RTW) mipmapLevel:0];
+                    [d writeToFile:[NSString stringWithFormat:@"%@.%@.rt", rtp, path.lastPathComponent] atomically:YES];
                 }
                 if (prefix && trace) {
                     NSString* p = [NSString stringWithFormat:@"%@.%@.trace", prefix, path.lastPathComponent];
