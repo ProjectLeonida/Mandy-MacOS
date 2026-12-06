@@ -131,10 +131,22 @@ int main(int argc, char** argv) {
 
         NSMutableString* fsrc = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct FI {\n"];
         NSArray* locs = job[@"locations"] ?: @[];
-        for (NSNumber* l in locs) [fsrc appendFormat:@"    float4 m%@ [[user(locn%@)]];\n", l, l];
+        NSArray* hlocs = job[@"half_locations"] ?: @[];
+        auto locw = [&](NSNumber* l) -> NSUInteger { return job[@"loc_widths"][[l stringValue]] ? [job[@"loc_widths"][[l stringValue]] unsignedIntegerValue] : 4; };
+        for (NSNumber* l in locs) {
+            NSString* ty = @"float4";
+            if ([hlocs containsObject:l]) ty = @"half4";
+            [fsrc appendFormat:@"    %@ m%@ [[user(locn%@)]];\n", ty, l, l];
+        }
         [fsrc appendString:@"};\nfragment float4 mspeed_f(FI i [[stage_in]]) {\n    float4 s = float4(0);\n"];
-        for (NSNumber* l in locs) [fsrc appendFormat:@"    s += i.m%@;\n", l];
-        [fsrc appendString:job[@"rt_prefix"] ? @"    return float4(1.0, s.x, s.y, s.z);\n}\n" : @"    return s;\n}\n"];
+        for (NSNumber* l in locs) {
+            const NSUInteger w = locw(l);
+            if (w >= 4) [fsrc appendFormat:@"    s += float4(i.m%@);\n", l];
+            else if (w == 3) [fsrc appendFormat:@"    s += float4(float3(i.m%@.xyz), 0.0);\n", l];
+            else if (w == 2) [fsrc appendFormat:@"    s += float4(float2(i.m%@.xy), 0.0, 0.0);\n", l];
+            else [fsrc appendFormat:@"    s.x += float(i.m%@.x);\n", l];
+        }
+        [fsrc appendString:job[@"rt_prefix"] ? @"    float3 f = select(float3(0), s.xyz, isfinite(s.xyz));\n    return float4(1.0, clamp(f, -1.0e4, 1.0e4));\n}\n" : @"    return s;\n}\n"];
         id<MTLLibrary> flib = [dev newLibraryWithSource:fsrc options:nil error:&e];
         if (!flib) { std::fprintf(stderr, "fragment: %s\n", e.localizedDescription.UTF8String); return 2; }
         id<MTLFunction> frag = [flib newFunctionWithName:@"mspeed_f"];
