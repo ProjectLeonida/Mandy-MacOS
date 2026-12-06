@@ -3837,6 +3837,25 @@ struct DeviceState {
             }
         }
     }
+    // GTA6RT_METAL_DEFER_DIAG: the T#s of every resource heap's slots as the title wrote them (false when the heap
+    // mutex stays busy; the diagnostic then skips the heap part).
+    bool defer_diag_collect(std::vector<leonida::gfx10::ImageWords>& out, std::size_t cap) {
+        std::unique_lock lock(console_heap_mutex, std::defer_lock);
+        const auto start = std::chrono::steady_clock::now();
+        while (!lock.try_lock()) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(150)) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (const auto& heap : console_heaps) {
+            if (!heap->resource_heap || !heap->previous) continue;
+            for (std::size_t slot = 0; slot < heap->bytes / kDescriptorSize && out.size() < cap; ++slot) {
+                leonida::gfx10::ImageWords words;
+                std::memcpy(words.data(), heap->previous + slot * kDescriptorSize, sizeof words);
+                if ((words[3] >> 30) && leonida::gfx10::is_image(words)) out.push_back(words);
+            }
+        }
+        return true;
+    }
     template <class Heap>
     void wake_report(Heap& heap) {
         if (!heap.resource_heap || !title_pool_on()) return;
@@ -11950,6 +11969,7 @@ struct TitleTexture {
     bool gpu_written = false;               // render target, depth or unordered access: never filled
     bool mapped = false;                    // a slot-133 texture the title mapped: checked before submissions
     bool stale = false;                     // changed bytes not uploaded yet (budget, or no host copy then)
+    bool budget_skipped = false;            // a T# named it while GTA6RT_METAL_FILL_TSHARP_MB was spent
     leonida::TextureReadability memory;     // protected by title_texture_mutex
     std::vector<DXGI_FORMAT> formats;       // owned: the image's format and castable view formats
     std::uint64_t hash = 0;                 // hash_guarded (sampled) of the bytes the image was last filled from
@@ -11974,6 +11994,10 @@ struct TitleTexture {
     std::uint64_t twin_of = 0;       // a format twin (GTA6RT_METAL_TSHARP_TWINS): the registered texture's address
     std::uint64_t twin_base_fills = 0;  // the registered texture's fills when the twin was last filled
     std::uint32_t view_base = ~0u;   // the lowest first level its slot-70 views named (GTA6RT_METAL_TITLE_RETIRE_USED)
+    std::chrono::steady_clock::time_point born = std::chrono::steady_clock::now();  // GTA6RT_METAL_DEFER_DIAG
+    std::chrono::steady_clock::time_point last_try{};
+    std::uint64_t tries = 0;
+    const char* last_why = "never visited";
     std::uint64_t readable_span() const { return layout.layout.size - std::min(short_tail, layout.layout.size); }
 };
 
@@ -14654,7 +14678,10 @@ public:
         // erased by drain_titles_gone after the pass. Every walk below visits a snapshot, never an iterator into the
         // registry, and skips an entry without a resource.
         const auto entries = leonida::title_texture_snapshot(state_.title_textures);
-        if (fill_tsharp_textures()) take_tsharp_wanted();
+        if (fill_tsharp_textures()) {
+            take_tsharp_wanted();
+            retry_tsharp_overflow(now);
+        }
         if (tsharp_textures_on()) {
             if (tsharp_worker_on()) kick_tsharp_builder();
             else make_orphan_textures();
@@ -14672,6 +14699,9 @@ public:
             if (t.gpu_written || !t.layout_known || !t.resource ||
                 ((t.layout_guessed || t.layout_from_xg) && !t.mapped && !t.stale))
                 return;
+            t.last_try = now;
+            ++t.tries;
+            t.last_why = "visited";
             const std::uint64_t span = t.layout.layout.size;
             const bool always = t.mapped && refresh_mapped_pages();
             // Out of this pass's fill budget (bytes or time): a texture known to need a fill (stale) waits for the
@@ -14682,10 +14712,14 @@ public:
             };
             if (t.stale && !always && out_of_budget()) {
                 ++stats.deferred;
+                t.last_why = "stale, out of the pass's fill budget";
                 return;
             }
             std::uint64_t hash = 0;
-            if (!title_texture_readable(t)) return;
+            if (!title_texture_readable(t)) {
+                t.last_why = "title memory not readable";
+                return;
+            }
             checked += hashed_bytes(span);
             ++stats.checked;
             const auto* bytes = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(t.cpu));
@@ -14697,9 +14731,11 @@ public:
             };
             if (!timed_hash(hash)) {
                 t.memory.defer();
+                t.last_why = "hash faulted (memory deferred)";
                 return;
             }
             if (t.hashed && hash == t.hash && !t.stale) {
+                t.last_why = "unchanged";
                 if (!t.every_byte() || stats.passes % 6) return;
                 std::uint64_t full = 0;
                 checked += span;
@@ -14713,9 +14749,11 @@ public:
             if (!always && out_of_budget()) {
                 t.stale = true;
                 ++stats.deferred;
+                t.last_why = "changed, out of the pass's fill budget";
                 return;
             }
             const auto fill_start = clock::now();
+            t.last_why = "fill tried";
             filled += fill_title_texture(t, false);
             const std::uint64_t fill_ns =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - fill_start).count();
@@ -14870,6 +14908,7 @@ public:
         lock.unlock();
         state_.drain_titles_gone();
         for (Resource* r : release) r->Release();
+        if (defer_diag_seconds()) defer_diag_pass(now);
     }
 
 private:
@@ -16712,7 +16751,11 @@ private:
                 else if (!t.layout_known) skip = "layout unknown";
                 else if (!full) skip = "has its Metal texture";
                 else if (t.stale) skip = "already stale";
-                else if (tsharp_fill_bytes_ + bytes > tsharp_fill_budget()) skip = "over the budget";
+                else if (tsharp_fill_bytes_ + bytes > tsharp_fill_budget()) {
+                    skip = "over the budget";
+                    t.budget_skipped = true;
+                    if (tsharp_retry_rate()) tsharp_overflow_.insert(it->first);
+                }
                 if (!skip) {
                     t.stale = true;
                     tsharp_fill_bytes_ += bytes;
@@ -16722,6 +16765,68 @@ private:
                 }
             }
             ++tsharp_fill_skipped_[skip];
+        }
+    }
+
+    // GTA6RT_METAL_FILL_TSHARP_RETRY_MB=<MiB a second> (0, off, by default): a deferred texture a T# or view names is
+    // queued for its fill at most this many MiB a second, whatever stopped it before. A T# is bound once (pending on
+    // the deferred texture), so nothing names the texture again: only the registry sweep (one pass over every texture,
+    // minutes with 28000 of them) revisits a texture whose title memory was not mapped at its first probe, or that
+    // GTA6RT_METAL_FILL_TSHARP_MB turned away. Once a second the registry is scanned for such textures; ones the
+    // budget turned away are remembered at once.
+    static std::uint64_t tsharp_retry_rate() {
+        static const std::uint64_t mb = [] {
+            const char* v = std::getenv("GTA6RT_METAL_FILL_TSHARP_RETRY_MB");
+            return v && *v ? std::strtoull(v, nullptr, 10) : 0ull;
+        }();
+        return mb;
+    }
+    std::set<std::uint64_t> tsharp_overflow_;  // under title_texture_mutex
+    double tsharp_retry_tokens_ = 0;
+    std::chrono::steady_clock::time_point tsharp_retry_at_{}, tsharp_retry_scan_{};
+    std::uint64_t tsharp_retry_queued_ = 0, tsharp_retry_bytes_ = 0, tsharp_retry_found_ = 0;
+    void retry_tsharp_overflow(std::chrono::steady_clock::time_point now) {
+        const std::uint64_t rate = tsharp_retry_rate();
+        if (!rate) return;
+        using clock = std::chrono::steady_clock;
+        if (tsharp_retry_at_ == clock::time_point{}) tsharp_retry_at_ = now;
+        const double cap = double(rate) * 1048576.0;
+        tsharp_retry_tokens_ = std::min(
+            tsharp_retry_tokens_ + std::chrono::duration<double>(now - tsharp_retry_at_).count() * cap, 2.0 * cap);
+        tsharp_retry_at_ = now;
+        const auto deferred = [&](const TitleTexture& t) {
+            return t.resource && !t.gpu_written && t.layout_known && !t.stale && !t.over_budget && !t.resource->in_place() &&
+                   t.resource->unbound_bytes() &&
+                   !(t.base_floor_made && tsharp_worker_on() && !t.twin_of);
+        };
+        if (now - tsharp_retry_scan_ >= std::chrono::seconds(1)) {
+            tsharp_retry_scan_ = now;
+            for (const auto& [address, e] : state_.title_textures)
+                if (deferred(*e) && e->resource->shader_views() && !tsharp_overflow_.count(address)) {
+                    tsharp_overflow_.insert(address);
+                    ++tsharp_retry_found_;
+                }
+        }
+        std::size_t visits = 0;
+        for (auto it = tsharp_overflow_.begin(); it != tsharp_overflow_.end() && visits < 4096; ++visits) {
+            const auto found = state_.title_textures.find(*it);
+            if (found == state_.title_textures.end() || !found->second->resource || !deferred(*found->second)) {
+                it = tsharp_overflow_.erase(it);
+                continue;
+            }
+            TitleTexture& t = *found->second;
+            const std::uint64_t full = t.resource->unbound_bytes();
+            const std::uint64_t bytes = t.resident_mip ? t.resource->levels_bytes(t.resident_mip) : full;
+            if (double(bytes) > tsharp_retry_tokens_) {
+                ++it;
+                continue;
+            }
+            tsharp_retry_tokens_ -= double(bytes);
+            t.stale = true;
+            t.memory.retry();
+            ++tsharp_retry_queued_;
+            tsharp_retry_bytes_ += bytes;
+            it = tsharp_overflow_.erase(it);
         }
     }
 
@@ -16923,6 +17028,176 @@ private:
         char text[24];
         std::snprintf(text, sizeof text, "0x%llx", static_cast<unsigned long long>(a >> 32));
         return text;
+    }
+
+    // GTA6RT_METAL_DEFER_DIAG=<s> (off by default): every 10 s, and in the pass after the G-buffer check and 30 s
+    // later, what the registry's deferred textures wait for, how long they have waited (<s> is the age that counts as
+    // stuck), and what the T#s in the title's resource heaps came to: bound, pending on a deferred texture (and why
+    // it is deferred), or unbound.
+    static std::uint64_t defer_diag_seconds() {
+        static const std::uint64_t s = [] {
+            const char* v = std::getenv("GTA6RT_METAL_DEFER_DIAG");
+            return v && *v ? std::strtoull(v, nullptr, 10) : 0ull;
+        }();
+        return s;
+    }
+    std::chrono::steady_clock::time_point defer_diag_at_{}, defer_diag_followup_{};
+    std::uint64_t defer_diag_seen_ = 0;
+    const char* defer_reason(const TitleTexture& t) const {
+        if (t.over_budget) return "over GTA6RT_METAL_TITLE_BACK_MB";
+        if (!t.layout_known) return "layout unknown";
+        if (t.base_floor_made && tsharp_worker_on() && !t.twin_of) return t.stale ? "T# worker queue" : "T# worker, not queued";
+        if ((t.layout_guessed || t.layout_from_xg) && !t.mapped && !t.stale) return "guessed layout, never mapped";
+        if (t.memory.pending()) return t.stale ? "queued, title memory not readable" : "title memory not readable";
+        if (t.stale) return "queued (stale)";
+        if (t.budget_skipped) return "T# named it, FILL_TSHARP_MB spent, never queued";
+        return "not queued (sweep only)";
+    }
+    void defer_diag_pass(std::chrono::steady_clock::time_point now) {
+        const std::uint64_t req = leonida::metal_ledger::defer_diag_requests().load(std::memory_order_relaxed);
+        const char* when = "periodic";
+        bool detail = false;
+        if (req != defer_diag_seen_) {
+            defer_diag_seen_ = req;
+            defer_diag_followup_ = now + std::chrono::seconds(30);
+            when = "G-buffer check";
+            detail = true;
+        } else if (defer_diag_followup_ != std::chrono::steady_clock::time_point{} && now >= defer_diag_followup_) {
+            defer_diag_followup_ = {};
+            when = "check + 30 s";
+            detail = true;
+        } else if (now - defer_diag_at_ < std::chrono::seconds(10)) {
+            return;
+        }
+        defer_diag_at_ = now;
+        defer_diag(when, detail, now);
+    }
+    void defer_diag(const char* when, bool detail, std::chrono::steady_clock::time_point now) {
+        std::vector<leonida::gfx10::ImageWords> slots;
+        const bool have_heaps = detail && state_.defer_diag_collect(slots, std::size_t(1) << 20);
+        struct Row {
+            std::uint64_t n = 0, bytes = 0;
+        };
+        std::map<std::string, Row> reasons, sampled_reasons, slot_kinds;
+        std::map<std::uint64_t, std::uint64_t> pending_slots;
+        std::uint64_t total = 0, total_bytes = 0, sampled = 0, sampled_bytes = 0, stuck = 0, stuck_sampled = 0, old5 = 0,
+                      old30 = 0, made = 0;
+        const auto age = [&](std::chrono::steady_clock::time_point t) {
+            return std::chrono::duration<double>(now - t).count();
+        };
+        const std::uint64_t limit = defer_diag_seconds();
+        std::lock_guard lock(state_.title_texture_mutex);
+        for (const auto& [address, e] : state_.title_textures) {
+            const TitleTexture& t = *e;
+            if (!t.resource || t.gpu_written) continue;
+            if (!t.resource->unbound_bytes()) {
+                ++made;
+                continue;
+            }
+            const std::uint64_t bytes = t.resource->unbound_bytes();
+            const bool named = t.resource->shader_views() != 0;
+            const double waited = age(t.born);
+            ++total;
+            total_bytes += bytes;
+            old5 += waited > 5;
+            old30 += waited > 30;
+            const bool is_stuck = waited > double(limit);
+            stuck += is_stuck;
+            Row& r = reasons[defer_reason(t)];
+            ++r.n;
+            r.bytes += bytes;
+            if (named) {
+                ++sampled;
+                sampled_bytes += bytes;
+                stuck_sampled += is_stuck;
+                Row& sr = sampled_reasons[defer_reason(t)];
+                ++sr.n;
+                sr.bytes += bytes;
+            }
+        }
+        const auto text = [](const std::map<std::string, Row>& rows) {
+            std::string out;
+            for (const auto& [why, row] : rows) {
+                char b[256];
+                std::snprintf(b, sizeof b, "%s%s %llu (%.0f MiB)", out.empty() ? "" : "; ", why.c_str(),
+                              static_cast<unsigned long long>(row.n), double(row.bytes) / 1048576.0);
+                out += b;
+            }
+            return out;
+        };
+        std::string skipped;
+        for (const auto& [why, n] : tsharp_fill_skipped_)
+            skipped += (skipped.empty() ? "" : ", ") + why + " " + std::to_string(n);
+        std::fprintf(stderr,
+                     "[rt] defer diag (%s): registry textures made %llu, deferred %llu (%.0f MiB), of them named by a T# or "
+                     "view %llu (%.0f MiB); deferred longer than 5 s %llu, 30 s %llu, %llu s %llu (named: %llu); "
+                     "T# fill budget %.0f of %.0f MiB, queued %llu, skips: %s; retry (%llu MiB/s) queued %llu (%.0f MiB), "
+                     "found by scan %llu, waiting %zu\n",
+                     when, static_cast<unsigned long long>(made), static_cast<unsigned long long>(total),
+                     double(total_bytes) / 1048576.0, static_cast<unsigned long long>(sampled),
+                     double(sampled_bytes) / 1048576.0, static_cast<unsigned long long>(old5),
+                     static_cast<unsigned long long>(old30), static_cast<unsigned long long>(limit),
+                     static_cast<unsigned long long>(stuck), static_cast<unsigned long long>(stuck_sampled),
+                     double(tsharp_fill_bytes_) / 1048576.0, double(tsharp_fill_budget()) / 1048576.0,
+                     static_cast<unsigned long long>(tsharp_fill_queued_), skipped.c_str(),
+                     static_cast<unsigned long long>(tsharp_retry_rate()),
+                     static_cast<unsigned long long>(tsharp_retry_queued_), double(tsharp_retry_bytes_) / 1048576.0,
+                     static_cast<unsigned long long>(tsharp_retry_found_), tsharp_overflow_.size());
+        std::fprintf(stderr, "[rt] defer diag (%s): deferred by reason: %s\n", when, text(reasons).c_str());
+        std::fprintf(stderr, "[rt] defer diag (%s): deferred and named by a T# or view, by reason: %s\n", when,
+                     text(sampled_reasons).c_str());
+        if (!detail) return;
+        if (!have_heaps) {
+            std::fprintf(stderr, "[rt] defer diag (%s): resource heap mutex busy, heap T#s not classified\n", when);
+            return;
+        }
+        std::lock_guard descriptors(state_.descriptor_mutex);
+        for (const auto& words : slots) {
+            leonida::gfx10::Image image{};
+            std::string kind;
+            if (!decode_title_tsharp(words, image)) {
+                kind = "not a valid T#";
+            } else if (state_.image_entries.count(words)) {
+                kind = "bound";
+            } else {
+                auto it = state_.title_textures.find(image.address);
+                if (it == state_.title_textures.end())
+                    if (const std::uint64_t other = leonida::title_gpu_views::other_view(image.address))
+                        it = state_.title_textures.find(other);
+                if (it == state_.title_textures.end() || !it->second->resource) {
+                    kind = "unbound, no texture at its address";
+                } else if (it->second->resource->unbound_bytes()) {
+                    kind = std::string("PENDING on a deferred texture: ") + defer_reason(*it->second);
+                    ++pending_slots[it->first];
+                } else {
+                    kind = "unbound, texture made (view refused)";
+                }
+            }
+            Row& r = slot_kinds[kind];
+            ++r.n;
+        }
+        std::string kinds;
+        for (const auto& [kind, row] : slot_kinds)
+            kinds += (kinds.empty() ? "" : "; ") + kind + " " + std::to_string(row.n);
+        std::fprintf(stderr, "[rt] defer diag (%s): resource heap T# slots %zu: %s\n", when, slots.size(), kinds.c_str());
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> top(pending_slots.begin(), pending_slots.end());
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        for (std::size_t i = 0; i < top.size() && i < 40; ++i) {
+            const TitleTexture& t = *state_.title_textures.at(top[i].first);
+            const D3D12_RESOURCE_DESC& d = t.resource->desc();
+            std::fprintf(stderr,
+                         "[rt] defer diag (%s): pending texture 0x%llx DXGI %d %llux%ux%u mips %u, %.1f MiB, %llu T# slots, "
+                         "named by %u views, born %.1f s ago, %llu visits, last %s ago (%s), layout %s, mapped %d, stale %d, "
+                         "hashed %d, memory %s\n",
+                         when, static_cast<unsigned long long>(top[i].first), int(d.Format),
+                         static_cast<unsigned long long>(d.Width), d.Height, unsigned(d.DepthOrArraySize),
+                         unsigned(d.MipLevels), double(t.resource->unbound_bytes()) / 1048576.0,
+                         static_cast<unsigned long long>(top[i].second), unsigned(t.resource->shader_views()), age(t.born),
+                         static_cast<unsigned long long>(t.tries),
+                         t.tries ? (std::to_string(age(t.last_try)) + " s").c_str() : "never", t.last_why,
+                         !t.layout_known ? "none" : t.layout_from_xg ? "xg" : t.layout_guessed ? "guess" : "view",
+                         int(t.mapped), int(t.stale), int(t.hashed), t.memory.pending() ? "pending" : "ok");
+        }
     }
 
     // GTA6RT_METAL_TEXTURE_CENSUS=1, every census: the registry's sampled textures by what stands between them and

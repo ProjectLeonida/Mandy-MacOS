@@ -64,6 +64,11 @@ inline void add_deferred(std::uint64_t bytes, int sign) {
     state().deferred_count.fetch_add(sign, std::memory_order_relaxed);
 }
 
+inline std::atomic<std::uint64_t>& defer_diag_requests() {
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
+
 inline double mib(std::int64_t bytes) { return double(bytes) / 1048576.0; }
 
 }  // namespace leonida::metal_ledger

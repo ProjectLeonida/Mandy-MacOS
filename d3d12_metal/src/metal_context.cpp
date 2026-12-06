@@ -1,5 +1,6 @@
 #include "metal_context.h"
 #include "metal_capture.h"
+#include "metal_ledger.h"
 #include "present_dump.h"
 #include "vulkan_gpu_labels.h"
 #include "gfx10_descriptors.h"
@@ -2118,6 +2119,7 @@ void SceneProbe::check_args_report(ResourceId gbuffer) {
 
 void SceneProbe::check_report() {
     const double world_s = check_after_s_;
+    leonida::metal_ledger::defer_diag_requests().fetch_add(1, std::memory_order_relaxed);
     const CheckSet* best = nullptr;
     for (const CheckSet& s : check_sets_)
         if (!s.reads.empty() && (!best || s.calls > best->calls)) best = &s;
