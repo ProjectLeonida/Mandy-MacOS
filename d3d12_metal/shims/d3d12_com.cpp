@@ -42,7 +42,7 @@ namespace rt::d3d12 {
 static bool reset_trims_lists() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_MALLOC_CUT");
-        return v && *v && std::strcmp(v, "0") != 0;
+        return !v || !*v || std::strcmp(v, "0") != 0;
     }();
     return on;
 }

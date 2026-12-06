@@ -1539,14 +1539,14 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
 void install_capture_hooks(DeviceState& device);
 struct TitleTexture;  // a texture the title keeps in its own memory (TitleTexture, after Resource)
 
-// GTA6RT_METAL_MALLOC_CUT=1 (off when unset or "0"): host allocations that grow in the world without being used are
+// GTA6RT_METAL_MALLOC_CUT (on; "0" turns it off): host allocations that grow in the world without being used are
 // not kept: the refused-T# tracker counts refusals without a set of every slot, the title texture fill scratch is
 // freed after a fill above 4 MiB, a pipeline state allocates only the Metal description its kind uses, and a command
 // list's Reset gives back IR storage far above what its last recording used.
 bool malloc_cut_on() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_MALLOC_CUT");
-        return v && *v && std::strcmp(v, "0") != 0;
+        return !v || !*v || std::strcmp(v, "0") != 0;
     }();
     return on;
 }
