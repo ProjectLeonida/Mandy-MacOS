@@ -16,7 +16,10 @@
 # first and its tier is added; rebuild it after any change to the overlay lines (it was built from them).
 # The r28-drawidx overlay holds the per-draw descriptor-index rows (shaderc_msl/tools/drawidx_world.py); its table
 # build/r28-drawidx-x86_64/drawidx.tsv turns GTA6RT_METAL_DRAW_INDEX on when present. setup.sh does not build it yet.
+# The r29-gpu overlay holds 3 compute rows (shadow tiles lib_cs_00977/00974 lanes-in-thread, lib_cs_01921 lookup_once:
+# about -50 ms of GPU a world frame, about +250 MiB driver scratch). setup.sh does not build it yet.
 
+overlay build/r29-gpu-x86_64/overlay.tsv
 overlay build/r28-drawidx-x86_64/overlay.tsv
 overlay build/r26-pslink-x86_64/overlay.tsv
 overlay build/sstruct-x86_64/mesh/overlay.tsv
