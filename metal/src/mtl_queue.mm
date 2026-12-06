@@ -2365,6 +2365,13 @@ void Encoder::visit(const Cmd& cmd) {
     } else if (auto* c = std::get_if<CmdCopyBuffer>(&cmd)) {
         if (render_) end_encoder();
         flush_clears();
+        if (!c->src || !c->dst || !c->src->mtl() || !c->dst->mtl()) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 8)
+                log("copy_buffer dropped: %s buffer has no Metal buffer (released?), %llu bytes",
+                    !c->src || !c->src->mtl() ? "source" : "destination", (unsigned long long)c->size);
+            return;
+        }
         TitleWrites::get().note(c->dst, c->dst_offset, c->size, "copy_buffer", 0, q_->last_serial() + 1, cb_);
         [blit() copyFromBuffer:c->src->mtl()
                    sourceOffset:c->src_offset
