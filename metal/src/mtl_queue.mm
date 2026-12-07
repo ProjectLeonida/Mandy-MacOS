@@ -780,9 +780,10 @@ public:
     }
     bool on() const { return budget_ms_ > 0; }
     // `held`: enqueued, not committed yet (CommitGate); its queue is not watched until release().
-    void committed(const void* queue, std::uint64_t serial, const std::string& summary, bool held = false) {
+    void committed(const void* queue, std::uint64_t serial, const std::string& summary, bool held = false,
+                   std::shared_ptr<CbProgress> progress = {}) {
         std::lock_guard lock(mutex_);
-        live_[{queue, serial}] = Entry{now_ns(), summary, false, 0, held};
+        live_[{queue, serial}] = Entry{now_ns(), summary, false, 0, held, 0, std::move(progress)};
         if (!started_) {
             started_ = true;
             std::thread([this] { watch(); }).detach();
@@ -827,7 +828,56 @@ private:
         std::uint64_t start_ns = 0;
         bool held = false;
         std::uint64_t scheduled_ns = 0;
+        std::shared_ptr<CbProgress> progress;
+        std::uint64_t seen_value = 0, changed_ns = 0;
+        bool seen = false;
     };
+    void poll_progress(Entry& e, std::uint64_t now) {
+        if (!e.progress) return;
+        const std::uint64_t v = e.progress->event.signaledValue;
+        if (!e.seen) {
+            e.seen = true;
+            e.seen_value = v;
+        } else if (v != e.seen_value) {
+            e.seen_value = v;
+            e.changed_ns = now;
+        }
+    }
+    // The first encoder of the command buffer that has not finished, from the progress event's value (read on the
+    // watch thread only, so how long it has run is known to the poll interval).
+    void log_progress(const char* when, std::uint64_t serial, Entry& e, std::uint64_t now) {
+        if (!e.progress) {
+            log("command buffer %llu progress %s: no progress marks (not built from encoders: a fence signal, a present "
+                "or an empty command buffer)",
+                (unsigned long long)serial, when);
+            return;
+        }
+        poll_progress(e, now);
+        const CbProgress& p = *e.progress;
+        const std::uint64_t value = e.seen_value;
+        const std::uint64_t group = value >> 12, base_group = p.base >> 12;
+        const std::size_t n = p.encoders.size();
+        if (group > base_group) {
+            log("command buffer %llu progress %s: [%s] the progress event (%llu) is past this command buffer (%zu "
+                "encoders); it was not the queue's last submission in order",
+                (unsigned long long)serial, when, p.queue.c_str(), (unsigned long long)value, n);
+            return;
+        }
+        const std::size_t done = group == base_group ? std::size_t(value & 4095) : 0;
+        const std::uint64_t ref = e.changed_ns ? e.changed_ns : std::max(e.start_ns, e.scheduled_ns);
+        const double running_ms = ref && now > ref ? double(now - ref) / 1e6 : 0.0;
+        const char* sched = e.scheduled_ns ? "" : " (not scheduled by Metal yet: no encoder has started)";
+        if (done >= n) {
+            log("command buffer %llu progress %s: [%s] all %zu encoders finished, %.0f ms ago (poll 50 ms) the last one "
+                "reported; the command buffer is in its tail (event signals, completion)%s",
+                (unsigned long long)serial, when, p.queue.c_str(), n, running_ms, sched);
+            return;
+        }
+        log("command buffer %llu progress %s: [%s] %zu of %zu encoders finished; first not finished is encoder %zu, "
+            "running for >= %.0f ms (poll 50 ms)%s: %s%s%s",
+            (unsigned long long)serial, when, p.queue.c_str(), done, n, done, running_ms, sched, p.encoders[done].c_str(),
+            done ? "; last finished: " : "", done ? p.encoders[done - 1].c_str() : "");
+    }
     InFlight() {
         const char* v = std::getenv("GTA6RT_METAL_CB_BUDGET_MS");
         budget_ms_ = v && *v ? std::strtod(v, nullptr) : 1500.0;
@@ -868,6 +918,7 @@ private:
                 const auto done = last_done_ns_.find(queue);
                 const std::uint64_t done_at = done == last_done_ns_.end() ? 0 : done->second;
                 e.start_ns = std::max(e.committed_ns, done_at);
+                poll_progress(e, now);
                 const double ms = double(now - e.start_ns) / 1e6;
                 const double sched_ms = e.scheduled_ns ? double(now - std::max(e.scheduled_ns, done_at)) / 1e6 : -1.0;
                 std::size_t depth = 0, held_here = 0;
@@ -884,6 +935,15 @@ private:
                                       : "never scheduled",
                         depth, held_here, CommitGate::get().held_count(),
                         abort_scheduled_ ? " (GTA6RT_METAL_CB_ABORT_SCHEDULED: counted from its schedule)" : "");
+                    log_progress("at the abort", key.second, e, now);
+                    const void* other = nullptr;
+                    for (auto& [k2, e2] : live_) {
+                        if (k2.first == other) continue;
+                        other = k2.first;
+                        if (k2.first == key.first || e2.held || !e2.progress) continue;
+                        e2.start_ns = std::max(e2.committed_ns, last_done_ns_.count(other) ? last_done_ns_[other] : 0);
+                        log_progress("of another queue's head at the abort", k2.second, e2, now);
+                    }
                     log("command buffer %llu has run %.0f ms without completing, past GTA6RT_METAL_CB_ABORT_MS %.0f: "
                         "ending the process before the GPU watchdog does: %s",
                         (unsigned long long)key.second, ms, abort_ms_, e.summary.c_str());
@@ -902,6 +962,7 @@ private:
                         sched_ms >= 0 ? ("scheduled " + std::to_string(std::llround(sched_ms)) + " ms ago").c_str()
                                       : "not scheduled by Metal yet",
                         depth, held_here);
+                    if (e.progress) log_progress("at the budget warning", key.second, e, now);
                 }
             }
         }
@@ -929,7 +990,23 @@ static const char* encoder_state_name(MTLCommandEncoderErrorState s) {
     }
 }
 
-void MetalQueue::end_command_buffer(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals, std::string summary) {
+std::shared_ptr<CbProgress> MetalQueue::begin_progress() {
+    static const bool on = env_flag("GTA6RT_METAL_CB_PROGRESS") && InFlight::get().on();
+    if (!on) return nullptr;
+    std::lock_guard lock(mutex_);
+    if (!progress_) {
+        progress_ = [device_->mtl() newSharedEvent];
+        log("GTA6RT_METAL_CB_PROGRESS: queue %s signals a progress event after each encoder (nothing waits on it)",
+            queue_.label ? queue_.label.UTF8String : "queue");
+    }
+    auto p = std::make_shared<CbProgress>();
+    p->event = progress_;
+    p->base = ++progress_hint_ << 12;
+    return p;
+}
+
+void MetalQueue::end_command_buffer(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals, std::string summary,
+                                    std::shared_ptr<CbProgress> progress) {
     static const bool no_repair = env_flag("GTA6RT_METAL_NO_ERROR_REPAIR");
     std::shared_ptr<QueueErrors> errors = errors_;
     AtomicStats* stats = &device_->counters();
@@ -946,8 +1023,9 @@ void MetalQueue::end_command_buffer(id<MTLCommandBuffer> cb, std::span<const Eve
     CommitGate& gate = CommitGate::get();
     const bool held = cb != injected_ && gate.unmet(cb);
     if (!held) gate.drop(cb);
-    if (in_flight->on()) in_flight->committed(queue_key, serial, summary, held);
     const std::string queue_label = queue_.label ? queue_.label.UTF8String : "queue";
+    if (progress) progress->queue = queue_label;
+    if (in_flight->on()) in_flight->committed(queue_key, serial, summary, held, std::move(progress));
     MetalDevice* device = device_;
     auto held_ms = std::make_shared<double>(0.0);
     const int budget_window = budget_cb_window();
@@ -1964,6 +2042,7 @@ private:
     void begin_label(const char* kind) {
         label_kind_ = kind;
         label_work_ = 0;
+        label_extra_.clear();
         label_first_ = label_last_ = nil;
         label_first_name_.clear();
         label_last_name_.clear();
@@ -1982,8 +2061,8 @@ private:
         if (label_first_name_.empty()) label_first_name_ = p->label_text;
         label_last_name_ = p->label_text;
     }
-    void finish_label(id<MTLCommandEncoder> enc) {
-        if (!labels_on() || !label_kind_) return;
+    bool finish_label(id<MTLCommandEncoder> enc) {
+        if (!labels_on() || !label_kind_) return false;
         NSString* first_l = label_first_ ? [(id)label_first_ label] : nil;
         NSString* last_l = label_last_ && label_last_ != label_first_ ? [(id)label_last_ label] : nil;
         const std::string first = !label_first_name_.empty() ? label_first_name_.substr(0, 120)
@@ -1998,11 +2077,37 @@ private:
             summary_ += summary_.empty() ? "" : "; ";
             summary_ += text;
         }
+        if (prog_) prog_->encoders.push_back(std::string(text) + label_extra_);
+        label_extra_.clear();
         ++label_index_;
         label_kind_ = nullptr;
+        return true;
+    }
+    void open_progress() { prog_ = labels_on() ? q_->begin_progress() : nullptr; }
+    void progress_signal() {
+        if (!prog_ || prog_->encoders.size() >= 4096) return;
+        [cb_ encodeSignalEvent:prog_->event value:prog_->base + prog_->encoders.size()];
+    }
+    std::string attachment_text() const {
+        std::string out = " | targets";
+        char t[160];
+        const auto one = [&](const char* kind, std::uint32_t i, const TargetView& v) {
+            auto* tex = static_cast<MetalTexture*>(v.texture);
+            if (!tex) return;
+            id<MTLTexture> m = tex->mtl();
+            std::snprintf(t, sizeof t, " %s%u %lux%lu fmt%lu mip%u%s%s", kind, i, (unsigned long)m.width,
+                          (unsigned long)m.height, (unsigned long)m.pixelFormat, v.mip, m.label ? " " : "",
+                          m.label ? m.label.UTF8String : "");
+            out += t;
+        };
+        for (std::uint32_t i = 0; i < pass_count_; ++i) one("c", i, pass_targets_[i]);
+        if (pass_has_depth_) one("d", 0, pass_depth_);
+        return out;
     }
 
     MetalQueue* q_;
+    std::shared_ptr<CbProgress> prog_;
+    std::string label_extra_;
     const char* label_kind_ = nullptr;
     std::uint32_t label_work_ = 0, label_index_ = 0;
     id label_first_ = nil, label_last_ = nil;
@@ -2161,6 +2266,7 @@ Status Encoder::run(std::span<gpu::CommandList* const> lists) {
         if (!stamps_) log("write_timestamp: %s", e.localizedDescription.UTF8String);
     }
     cb_ = q_->begin_command_buffer();
+    open_progress();
     for (gpu::CommandList* l : lists) {
         auto* ml = static_cast<MetalCommandList*>(l);
         cmds_ = &ml->commands();
@@ -2192,6 +2298,7 @@ void Encoder::split_after_completion() {
     close_command_buffer();
     const std::uint64_t serial = q_->last_serial();
     cb_ = q_->begin_command_buffer();
+    open_progress();
     for (std::size_t i = 0; i < event_on_cb_.size(); ++i)
         if (event_on_cb_[i]) [cb_ pushDebugGroup:@"(continued)"];
     [cb_ encodeWaitForEvent:q_->timeline() value:serial];
@@ -2245,7 +2352,7 @@ void Encoder::close_command_buffer() {
           scratch_trace::completed(dev, group);
         }];
     }
-    q_->end_command_buffer(cb_, {}, std::move(summary_));
+    q_->end_command_buffer(cb_, {}, std::move(summary_), std::move(prog_));
     summary_.clear();
     label_index_ = 0;
     cb_ = nil;
@@ -2571,6 +2678,7 @@ void Encoder::visit(const Cmd& cmd) {
         close_command_buffer();
         id<MTLSharedEvent> gate = [d_->mtl() newSharedEvent];
         cb_ = q_->begin_command_buffer();
+        open_progress();
         for (std::size_t i = 0; i < event_on_cb_.size(); ++i)
             if (event_on_cb_[i]) [cb_ pushDebugGroup:@"(continued)"];
         [cb_ encodeWaitForEvent:gate value:1];
@@ -2752,8 +2860,10 @@ void Encoder::end_encoder() {
         [render_ updateFence:update_
                  afterStages:kAllRenderStages | (render_mesh_ ? MTLRenderStageObject | MTLRenderStageMesh : 0)];
         close_record();
-        finish_label(render_);
+        if (prog_) label_extra_ = attachment_text();
+        const bool counted = finish_label(render_);
         [render_ endEncoding];
+        if (counted) progress_signal();
         render_mesh_ = false;
         render_ = nil;
         update_ = nil;
@@ -2763,16 +2873,18 @@ void Encoder::end_encoder() {
     if (blit_) {
         [blit_ updateFence:update_];
         close_record();
-        finish_label(blit_);
+        const bool counted = finish_label(blit_);
         [blit_ endEncoding];
+        if (counted) progress_signal();
         blit_ = nil;
         update_ = nil;
     }
     if (compute_) {
         [compute_ updateFence:update_];
         close_record();
-        finish_label(compute_);
+        const bool counted = finish_label(compute_);
         [compute_ endEncoding];
+        if (counted) progress_signal();
         compute_ = nil;
         update_ = nil;
         compute_joined_ = false;
