@@ -17,7 +17,9 @@
 #include "title_watch.h"
 #include "governor/governor.h"
 
+#include <algorithm>
 #include <atomic>
+#include <dlfcn.h>
 #include <cerrno>
 #include <climits>
 #include <cstdarg>
@@ -439,6 +441,40 @@ void report_unimplemented_and_trace(const char* why) {
 struct sigaction g_prev[32];
 std::atomic<int> g_in_fatal{0};
 
+// The faulting thread's frames from its context (pc, then the frame-pointer chain), named with dladdr: macOS stops
+// writing crash reports after a few a day, so this is often the only stack of a crash.
+void print_fatal_frames(void* uc) {
+#if defined(__x86_64__)
+    const auto& ss = static_cast<ucontext_t*>(uc)->uc_mcontext->__ss;
+    uint64_t pc = ss.__rip, fp = ss.__rbp;
+#elif defined(__aarch64__)
+    const auto& ss = static_cast<ucontext_t*>(uc)->uc_mcontext->__ss;
+    uint64_t pc = ss.__pc, fp = ss.__fp;
+#else
+    uint64_t pc = 0, fp = 0;
+#endif
+    for (int i = 0; i < 32 && pc; ++i) {
+        char buf[512];
+        Dl_info d{};
+        int len;
+        if (dladdr(reinterpret_cast<void*>(pc), &d) && d.dli_fname) {
+            const char* name = std::strrchr(d.dli_fname, '/');
+            const uint64_t base = reinterpret_cast<uint64_t>(d.dli_sname ? d.dli_saddr : d.dli_fbase);
+            len = std::snprintf(buf, sizeof buf, "[host]   #%d %#" PRIx64 " %s %s+%#" PRIx64 "\n", i, pc,
+                                name ? name + 1 : d.dli_fname, d.dli_sname ? d.dli_sname : "", pc - base);
+        } else {
+            len = std::snprintf(buf, sizeof buf, "[host]   #%d %#" PRIx64 " exe+%#" PRIx64 "\n", i, pc, pc - g_exe_info.base);
+        }
+        if (len > 0) write(2, buf, static_cast<size_t>(std::min(len, static_cast<int>(sizeof buf) - 1)));
+        if (!fp || (fp & 7) || fp < 0x10000) break;
+        const uint64_t* frame = reinterpret_cast<const uint64_t*>(fp);
+        const uint64_t next = frame[0];
+        pc = frame[1];
+        if (next <= fp) break;
+        fp = next;
+    }
+}
+
 void fatal_handler(int sig, siginfo_t* si, void* uc) {
     if (g_in_fatal.exchange(1) == 0) {
         char buf[256];
@@ -451,6 +487,7 @@ void fatal_handler(int sig, siginfo_t* si, void* uc) {
         const int len = std::snprintf(buf, sizeof buf, "[host] fatal signal %d (%s) addr=%p pc=%#" PRIx64 " exe+%#" PRIx64 "\n",
                                       sig, strsignal(sig), si ? si->si_addr : nullptr, pc, pc - g_exe_info.base);
         write(2, buf, static_cast<size_t>(len));
+        print_fatal_frames(uc);
         host::trace::dump_fatal("fatal signal");
         host::governor::summary();
         const size_t n = gta6rt_shims_report_unimplemented();
