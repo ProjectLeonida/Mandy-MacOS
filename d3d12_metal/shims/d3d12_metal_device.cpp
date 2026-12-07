@@ -1694,6 +1694,36 @@ struct DeviceState {
     float max_sampler_lod_bias = 15.99f;
     std::uint32_t f16_half_top_location = 29;
     std::atomic<std::uint64_t> host_imports{0};  // slot-133 windows over the title's pages
+    // A released slot-133 window's buffer outlives every replay that looked it up before the title released the
+    // resource: it is freed once the queues reach the marks taken after its binding went (Resource::~Resource).
+    std::mutex window_graveyard_mutex;  // leaf
+    std::vector<std::pair<std::vector<std::pair<leonida::gpu::Fence*, std::uint64_t>>, std::unique_ptr<leonida::gpu::Buffer>>>
+        window_graveyard;
+    std::atomic<std::size_t> window_graveyard_size{0};
+    void retire_window_buffer(std::unique_ptr<leonida::gpu::Buffer> buffer) {
+        if (!buffer) return;
+        auto marks = context ? context->submitted() : std::vector<std::pair<leonida::gpu::Fence*, std::uint64_t>>{};
+        std::vector<std::unique_ptr<leonida::gpu::Buffer>> freed;
+        std::lock_guard lock(window_graveyard_mutex);
+        window_graveyard.emplace_back(std::move(marks), std::move(buffer));
+        collect_window_graveyard_locked(freed);
+        window_graveyard_size.store(window_graveyard.size(), std::memory_order_relaxed);
+    }
+    void collect_window_graveyard() {
+        if (!window_graveyard_size.load(std::memory_order_relaxed) || !context) return;
+        std::vector<std::unique_ptr<leonida::gpu::Buffer>> freed;
+        std::lock_guard lock(window_graveyard_mutex);
+        collect_window_graveyard_locked(freed);
+        window_graveyard_size.store(window_graveyard.size(), std::memory_order_relaxed);
+    }
+    void collect_window_graveyard_locked(std::vector<std::unique_ptr<leonida::gpu::Buffer>>& freed) {
+        if (!context) return;
+        std::erase_if(window_graveyard, [&](auto& e) {
+            if (!context->reached(e.first)) return false;
+            freed.push_back(std::move(e.second));
+            return true;
+        });
+    }
     std::mutex host_window_mutex;  // leaf
     std::map<std::uintptr_t, std::pair<std::uint64_t, double>> host_window_ranges;  // base -> (bytes, made at s)
     std::atomic<std::uint64_t> uploads{0}, upload_bytes{0}, zeroed_textures{0};
@@ -8591,6 +8621,7 @@ public:
                 device_.host_window_ranges.erase(host_window_base_);
             }
             leonida::metal_ledger::remove_imported(host_window_bytes_);
+            device_.retire_window_buffer(std::move(host_buffer_));
         }
         if (in_arena_) device_.arena_release(arena_offset_, desc_.Width, DeviceState::arena_buffer);
         if (external_buffer_) device_.external_release(external_buffer_, external_offset_, external_bytes_);
@@ -12891,6 +12922,7 @@ public:
             const phases::Scope timed(phases::textures);
             refresh_title_textures();
             service_title_evictions();
+            state_.collect_window_graveyard();
         });
         if (const char* v = std::getenv("LEONIDA_REFRESH_PER_FRAME"); !v || !*v || std::atoi(v) == 0)
             state_.context->set_heaps_ahead([this] {

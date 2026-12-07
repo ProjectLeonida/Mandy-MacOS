@@ -176,7 +176,7 @@ void MetalCommandList::copy_buffer(gpu::Buffer* dst, std::uint64_t dst_offset, g
         return;
     }
     if (!size) return;
-    push(CmdCopyBuffer{static_cast<MetalBuffer*>(dst), dst_offset, static_cast<MetalBuffer*>(src), src_offset, size});
+    push(CmdCopyBuffer{static_cast<MetalBuffer*>(dst)->mtl(), dst_offset, static_cast<MetalBuffer*>(src)->mtl(), src_offset, size});
 }
 
 void MetalCommandList::copy_buffer_to_texture(const BufferTextureCopy& copy) {
