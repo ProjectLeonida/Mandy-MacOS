@@ -12088,7 +12088,7 @@ void DeviceState::drain_titles_gone() {
 // GTA6RT_METAL_TEXTURE_CENSUS=1: title T#s that name no texture are sampled for the registry census
 // (log_texture_census). GTA6RT_METAL_FILL_TSHARP_TEXTURES (on; =0 off): a deferred texture a title-written T# names is
 // queued, and the registry fills it from its title memory with the layout it knows (a slot-133 texture's XG layout
-// included), up to GTA6RT_METAL_FILL_TSHARP_MB (default 1024) of Metal textures queued that way.
+// included), up to GTA6RT_METAL_FILL_TSHARP_MB (default 3072) of Metal textures queued that way.
 bool texture_census_on() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_TEXTURE_CENSUS");
@@ -16145,7 +16145,7 @@ private:
     static std::uint64_t tsharp_fill_budget() {
         static const std::uint64_t bytes = [] {
             const char* v = std::getenv("GTA6RT_METAL_FILL_TSHARP_MB");
-            return (v && *v ? std::strtoull(v, nullptr, 10) : 1024ull) << 20;
+            return (v && *v ? std::strtoull(v, nullptr, 10) : 3072ull) << 20;
         }();
         return bytes;
     }
