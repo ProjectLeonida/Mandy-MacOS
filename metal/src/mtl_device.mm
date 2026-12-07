@@ -204,6 +204,16 @@ kernel void gta6rt_quad_expand(device const uchar* ib [[buffer(0)]], device uint
 }
 )MSL";
 
+int untracked_committed() {
+    static const int level = [] {
+        const char* v = std::getenv("GTA6RT_METAL_UNTRACKED_COMMITTED");
+        const int n = v && *v ? std::atoi(v) : 0;
+        if (n > 0) log("GTA6RT_METAL_UNTRACKED_COMMITTED=%d: committed textures%s are created untracked; the layer's fences order them", n, n > 1 ? " and buffers" : "");
+        return n;
+    }();
+    return level;
+}
+
 MTLResourceOptions storage_options(MemoryKind memory) {
     switch (memory) {
     case MemoryKind::device_local: return MTLResourceStorageModePrivate;
@@ -670,11 +680,14 @@ std::unique_ptr<gpu::Buffer> MetalDevice::create_buffer(const BufferDesc& desc) 
         // 115 GiB of the 64 GiB space, and every buffer made after that had none).
         return std::make_unique<MetalBuffer>(this, b, 0, desc.size, false, true, MemoryCategory::buffer, false);
     }
-    id<MTLBuffer> b = [device_ newBufferWithLength:desc.size options:storage_options(desc.memory)];
+    const bool untracked = untracked_committed() > 1;
+    id<MTLBuffer> b = [device_ newBufferWithLength:desc.size
+                                           options:storage_options(desc.memory) |
+                                                   (untracked ? MTLResourceHazardTrackingModeUntracked : 0)];
     if (!b) return nullptr;
     if (desc.label) b.label = @(desc.label);
     const std::uint64_t va = va_.allocate(desc.size, 1ull << 16);
-    auto out = std::make_unique<MetalBuffer>(this, b, va, desc.size, false, true, MemoryCategory::buffer, desc.resident);
+    auto out = std::make_unique<MetalBuffer>(this, b, va, desc.size, false, !untracked, MemoryCategory::buffer, desc.resident);
     out->own_va();
     return out;
 }
@@ -688,10 +701,14 @@ std::unique_ptr<gpu::Texture> MetalDevice::create_texture(const TextureDesc& des
     std::string err;
     MTLTextureDescriptor* td = texture_descriptor(desc, nf, err);
     if (!err.empty()) return nullptr;
+    const bool untracked = untracked_committed() > 0;
+    if (untracked) td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     id<MTLTexture> t = [device_ newTextureWithDescriptor:td];
     if (!t) return nullptr;
     if (desc.label) t.label = @(desc.label);
-    return std::make_unique<MetalTexture>(this, t, desc, nf, false);
+    auto out = std::make_unique<MetalTexture>(this, t, desc, nf, false);
+    if (untracked) out->set_untracked();
+    return out;
 }
 
 std::unique_ptr<gpu::Buffer> MetalDevice::create_placed_buffer(gpu::Heap* heap, std::uint64_t offset,

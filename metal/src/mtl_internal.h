@@ -172,7 +172,8 @@ public:
     void set_parent(id<MTLTexture> parent) { parent_ = parent; }
     id<MTLTexture> storage() const { return parent_ ? parent_ : texture_; }
     const NativeFormat& format() const { return format_; }
-    bool tracked() const { return !placed_; }
+    bool tracked() const { return !placed_ && !untracked_; }
+    void set_untracked() { untracked_ = true; }
 
 private:
     MetalDevice* device_;
@@ -182,6 +183,7 @@ private:
     TextureDesc desc_;
     NativeFormat format_;
     bool placed_;
+    bool untracked_ = false;
     MemoryCategory category_;
     std::uint64_t accounted_ = 0;
 };
