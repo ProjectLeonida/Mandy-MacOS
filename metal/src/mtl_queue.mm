@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -283,7 +284,22 @@ public:
         }
         check(h);
     }
-    void watch(double budget_ms) {
+    using StateOf = std::function<std::string(const void* queue, std::uint64_t serial)>;
+    void note_signals(std::span<const std::pair<id<MTLSharedEvent>, std::uint64_t>> signals, const void* queue,
+                      const std::string& label, std::uint64_t serial) {
+        if (!on_ || signals.empty()) return;
+        std::lock_guard lock(mutex_);
+        for (const auto& [ev, v] : signals) {
+            auto& ring = producers_[(__bridge const void*)ev];
+            ring.push_back({v, queue, label, serial});
+            if (ring.size() > 256) ring.pop_front();
+        }
+    }
+    std::size_t held_count() {
+        std::lock_guard lock(mutex_);
+        return held_.size();
+    }
+    void watch(double budget_ms, const StateOf& state_of) {
         std::vector<std::shared_ptr<Held>> held;
         {
             std::lock_guard lock(mutex_);
@@ -301,6 +317,23 @@ public:
                               ev.label ? ev.label.UTF8String : "event", (unsigned long long)v,
                               (unsigned long long)ev.signaledValue);
                 what += t;
+                if (ev.signaledValue >= v) continue;
+                Producer p;
+                bool found = false;
+                {
+                    std::lock_guard lock(mutex_);
+                    auto it = producers_.find((__bridge const void*)ev);
+                    if (it != producers_.end())
+                        for (const Producer& c : it->second)
+                            if (c.value >= v && (!found || c.value < p.value)) p = c, found = true;
+                }
+                if (found && state_of) {
+                    std::snprintf(t, sizeof t, " <- %s CB %llu (%s)", p.label.c_str(), (unsigned long long)p.serial,
+                                  state_of(p.queue, p.serial).c_str());
+                    what += t;
+                } else if (!found) {
+                    what += " <- no command buffer signals it (CPU-released, or its signal is not recorded yet)";
+                }
             }
             log("command buffer %llu (%s) has been held on the CPU for %.0f ms, not committed: it waits for %s",
                 (unsigned long long)h->serial, h->queue.c_str(), ms, what.c_str());
@@ -331,6 +364,12 @@ public:
     }
 
 private:
+    struct Producer {
+        std::uint64_t value = 0;
+        const void* queue = nullptr;
+        std::string label;
+        std::uint64_t serial = 0;
+    };
     struct Held {
         id<MTLCommandBuffer> cb = nil;
         Waits waits;
@@ -373,6 +412,7 @@ private:
     MTLSharedEventListener* listener_ = nil;
     std::mutex mutex_;
     std::unordered_map<const void*, Waits> conditions_;
+    std::unordered_map<const void*, std::deque<Producer>> producers_;
     std::vector<std::shared_ptr<Held>> held_;
     std::vector<double> hold_ms_;
     double longest_ms_ = 0;
@@ -750,6 +790,18 @@ public:
         it->second.held = false;
         it->second.committed_ns = now_ns();
     }
+    void scheduled(const void* queue, std::uint64_t serial) {
+        std::lock_guard lock(mutex_);
+        auto it = live_.find({queue, serial});
+        if (it != live_.end()) it->second.scheduled_ns = now_ns();
+    }
+    std::string state(const void* queue, std::uint64_t serial) {
+        std::lock_guard lock(mutex_);
+        auto it = live_.find({queue, serial});
+        if (it == live_.end()) return "completed";
+        if (it->second.held) return "held on the CPU";
+        return it->second.scheduled_ns ? "committed, scheduled" : "committed, not scheduled";
+    }
     void completed(const void* queue, std::uint64_t serial, double gpu_ms) {
         std::lock_guard lock(mutex_);
         const std::uint64_t now = now_ns();
@@ -769,6 +821,7 @@ private:
         bool told = false;
         std::uint64_t start_ns = 0;
         bool held = false;
+        std::uint64_t scheduled_ns = 0;
     };
     InFlight() {
         const char* v = std::getenv("GTA6RT_METAL_CB_BUDGET_MS");
@@ -776,6 +829,10 @@ private:
         const char* a = std::getenv("GTA6RT_METAL_CB_ABORT_MS");
         abort_ms_ = a && *a ? std::strtod(a, nullptr) : 0.0;
         if (abort_ms_ > 0 && budget_ms_ <= 0) budget_ms_ = abort_ms_;
+        const char* sc = std::getenv("GTA6RT_METAL_CB_ABORT_SCHEDULED");
+        abort_scheduled_ = sc && *sc && *sc != '0';
+        const char* un = std::getenv("GTA6RT_METAL_CB_ABORT_UNSCHEDULED_MS");
+        abort_unscheduled_ms_ = un && *un ? std::strtod(un, nullptr) : 10000.0;
         const char* r = std::getenv("GTA6RT_METAL_GPU_REPORT_S");
         report_s_ = r && *r ? std::strtod(r, nullptr) : 10.0;
     }
@@ -789,7 +846,7 @@ private:
         std::uint64_t next_report = now_ns() + std::uint64_t(report_s_ * 1e9);
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            CommitGate::get().watch(budget_ms_);
+            CommitGate::get().watch(budget_ms_, [this](const void* q, std::uint64_t n) { return state(q, n); });
             if (report_s_ > 0 && now_ns() >= next_report) {
                 next_report = now_ns() + std::uint64_t(report_s_ * 1e9);
                 log("%s", GpuTime::get().report(report_s_).c_str());
@@ -804,9 +861,24 @@ private:
                 queue = key.first;
                 if (e.held) continue;
                 const auto done = last_done_ns_.find(queue);
-                e.start_ns = std::max(e.committed_ns, done == last_done_ns_.end() ? 0 : done->second);
+                const std::uint64_t done_at = done == last_done_ns_.end() ? 0 : done->second;
+                e.start_ns = std::max(e.committed_ns, done_at);
                 const double ms = double(now - e.start_ns) / 1e6;
-                if (abort_ms_ > 0 && ms >= abort_ms_ && !e.summary.empty()) {
+                const double sched_ms = e.scheduled_ns ? double(now - std::max(e.scheduled_ns, done_at)) / 1e6 : -1.0;
+                std::size_t depth = 0, held_here = 0;
+                for (const auto& x : live_)
+                    if (x.first.first == queue) ++depth, held_here += x.second.held;
+                const bool over = !abort_scheduled_ ? ms >= abort_ms_
+                                  : sched_ms >= 0   ? sched_ms >= abort_ms_
+                                                    : ms >= abort_unscheduled_ms_;
+                if (abort_ms_ > 0 && over && !e.summary.empty()) {
+                    log("command buffer %llu state at the abort: %s; %zu command buffers live on its queue, %zu of them "
+                        "held on the CPU, %zu held on all queues%s",
+                        (unsigned long long)key.second,
+                        sched_ms >= 0 ? ("scheduled " + std::to_string(std::llround(sched_ms)) + " ms ago").c_str()
+                                      : "never scheduled",
+                        depth, held_here, CommitGate::get().held_count(),
+                        abort_scheduled_ ? " (GTA6RT_METAL_CB_ABORT_SCHEDULED: counted from its schedule)" : "");
                     log("command buffer %llu has run %.0f ms without completing, past GTA6RT_METAL_CB_ABORT_MS %.0f: "
                         "ending the process before the GPU watchdog does: %s",
                         (unsigned long long)key.second, ms, abort_ms_, e.summary.c_str());
@@ -815,12 +887,17 @@ private:
                 }
                 if (e.told || ms < budget_ms_ || e.summary.empty()) continue;
                 e.told = true;
-                if (++over_ <= 64)
+                if (++over_ <= 64) {
                     log("command buffer %llu has run %.0f ms without completing (budget %.0f ms; or it waits on another "
                         "queue), %zu behind it: %s",
-                        (unsigned long long)key.second, ms, budget_ms_, std::size_t(std::count_if(
-                            live_.begin(), live_.end(), [&](const auto& x) { return x.first.first == queue; })) - 1,
+                        (unsigned long long)key.second, ms, budget_ms_, depth - 1,
                         e.summary.empty() ? "(no encoder summary)" : e.summary.c_str());
+                    log("command buffer %llu: %s, %zu live on its queue, %zu held on the CPU",
+                        (unsigned long long)key.second,
+                        sched_ms >= 0 ? ("scheduled " + std::to_string(std::llround(sched_ms)) + " ms ago").c_str()
+                                      : "not scheduled by Metal yet",
+                        depth, held_here);
+                }
             }
         }
     }
@@ -828,7 +905,8 @@ private:
     std::map<std::pair<const void*, std::uint64_t>, Entry> live_;
     std::map<const void*, std::uint64_t> last_done_ns_;
     bool started_ = false;
-    double budget_ms_ = 0, report_s_ = 10, abort_ms_ = 0;
+    bool abort_scheduled_ = false;
+    double budget_ms_ = 0, report_s_ = 10, abort_ms_ = 0, abort_unscheduled_ms_ = 10000;
     std::uint64_t over_ = 0;
 };
 int budget_cb_window();
@@ -949,6 +1027,12 @@ void MetalQueue::end_command_buffer(id<MTLCommandBuffer> cb, std::span<const Eve
     }];
     for (const auto& [ev, v] : signals) [cb encodeSignalEvent:ev value:v];
     [cb encodeSignalEvent:timeline_ value:serial];
+    if (in_flight->on()) {
+        gate.note_signals(signals, queue_key, queue_label, serial);
+        [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
+          in_flight->scheduled(queue_key, serial);
+        }];
+    }
     if (held) {
         const std::uint64_t since = mono_ns();
         gate.defer(cb, serial, queue_label, [in_flight, queue_key, serial, held_ms, since] {
