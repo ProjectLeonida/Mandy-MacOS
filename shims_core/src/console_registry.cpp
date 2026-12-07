@@ -387,6 +387,16 @@ const ConsoleProfile& console_profile() {
 
 void apply_console_profile() {
     const ConsoleProfile& p = console_profile();
+    if (const char* sw = gta6rt_env_get("GTA6RT_PROFILE"); sw && *sw && !gta6rt_env_get("LEONIDA_DEVICE_TYPE")) {
+        const std::string v = sw;
+        const char* dt = v == "pc" ? "1" : v == "series-s" ? "6" : v == "series-x" ? "7" : nullptr;
+        if (dt) {
+            gta6rt_env_set("LEONIDA_DEVICE_TYPE", dt);
+            RTLOG(INFO, "GTA6RT_PROFILE=%s: device type %s (title memory and pool stay %s's)", sw, dt, p.name);
+        } else {
+            RTLOG(WARN, "GTA6RT_PROFILE=%s: expected pc, series-s or series-x; ignored", sw);
+        }
+    }
     const bool dt_set = gta6rt_env_get("LEONIDA_DEVICE_TYPE") != nullptr;
     const bool mem_set = gta6rt_env_get("LEONIDA_TITLE_MEMORY_MB") != nullptr;
     if (!dt_set) gta6rt_env_set("LEONIDA_DEVICE_TYPE", std::to_string(p.device_type).c_str());

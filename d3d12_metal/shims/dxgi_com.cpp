@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -163,6 +164,16 @@ static_assert(sizeof(DisplayInfo{}.device_name) == sizeof(DXGI_OUTPUT_DESC{}.Dev
 
 // macOS: the displays CoreGraphics lists (platform/display_info.h), primary first; HMONITOR is the display id. A
 // headless host gets the single 1920x1080@60 default.
+bool profile_display(UINT& w, UINT& h, UINT& hz) {
+    const char* v = std::getenv("GTA6RT_PROFILE_DISPLAY");
+    if (!v || !*v) return false;
+    unsigned a = 0, b = 0, c = 60;
+    if (std::sscanf(v, "%ux%u@%u", &a, &b, &c) < 2 && std::sscanf(v, "%ux%u", &a, &b) < 2) return false;
+    if (!a || !b || !c) return false;
+    w = a, h = b, hz = c;
+    return true;
+}
+
 std::vector<DisplayInfo> enumerate_displays() {
     std::vector<DisplayInfo> displays;
     for (const rthost::Display& d : rthost::displays()) {
@@ -183,6 +194,12 @@ std::vector<DisplayInfo> enumerate_displays() {
         displays.push_back(info);
     }
     if (displays.empty()) displays.push_back(DisplayInfo{});
+    if (UINT w, h, hz; profile_display(w, h, hz)) {
+        DisplayInfo& d = displays.front();
+        d.desktop_coords = {d.desktop_coords.left, d.desktop_coords.top, LONG(d.desktop_coords.left + w),
+                            LONG(d.desktop_coords.top + h)};
+        d.current_width = w, d.current_height = h, d.current_refresh_hz = hz;
+    }
     return displays;
 }
 
@@ -218,7 +235,9 @@ std::vector<DXGI_MODE_DESC> collect_modes(const DisplayInfo& info, DXGI_FORMAT f
         modes.push_back(m);
     };
 
-    if (info.monitor)
+    UINT pw, ph, phz;
+    const bool pinned = profile_display(pw, ph, phz);
+    if (info.monitor && !pinned)
         for (const auto& mode : rthost::display_modes(std::uint32_t(reinterpret_cast<std::uintptr_t>(info.monitor))))
             push_mode(mode[0], mode[1], mode[2]);
     push_mode(info.current_width, info.current_height, info.current_refresh_hz);
