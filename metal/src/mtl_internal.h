@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -643,6 +644,15 @@ private:
 
 class MetalSwapchain;
 
+// GTA6RT_METAL_CB_PROGRESS=1: one command buffer's encoder list and the values it signals on its queue's progress event
+// (signal only, never waited on): encoder k (0-based) signals base + k + 1 once it and everything before it has finished.
+struct CbProgress {
+    id<MTLSharedEvent> event = nil;
+    std::uint64_t base = 0;
+    std::string queue;
+    std::vector<std::string> encoders;
+};
+
 // Fences one encoder waits on before it runs and the fence it updates when it is done (DESIGN.md 3.3).
 struct EncoderFences {
     std::array<id<MTLFence>, 9> wait{};
@@ -669,7 +679,8 @@ public:
     // Encodes the given event signals and the timeline signal, then commits. A command buffer that fails skips its
     // remaining event signals; its completed handler does them on the CPU (DESIGN.md 3.12).
     void end_command_buffer(id<MTLCommandBuffer> cb, std::span<const EventSignal> signals = {},
-                            std::string summary = {});
+                            std::string summary = {}, std::shared_ptr<CbProgress> progress = {});
+    std::shared_ptr<CbProgress> begin_progress();
     void inject_failure(bool as_victim) {
         inject_victim_ = as_victim;
         inject_failure_ = true;
@@ -702,6 +713,8 @@ private:
     QueueType type_;
     id<MTLCommandQueue> queue_;
     id<MTLSharedEvent> timeline_;
+    id<MTLSharedEvent> progress_ = nil;
+    std::uint64_t progress_hint_ = 0;
     std::array<id<MTLFence>, kFencePool> fences_{};
     std::uint32_t waits_ = 0;  // fences of the encoders before the last join (every encoder of this epoch waits)
     std::uint32_t epoch_ = 0;  // fences of the encoders since the last join
