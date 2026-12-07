@@ -527,7 +527,7 @@ struct CmdDraw {
     std::uint32_t count = 0, instances = 1, first = 0, first_instance = 0;
     std::int32_t base_vertex = 0;
 };
-struct CmdCopyBuffer { MetalBuffer* dst; std::uint64_t dst_offset; MetalBuffer* src; std::uint64_t src_offset; std::uint64_t size; };
+struct CmdCopyBuffer { id<MTLBuffer> dst_mtl; std::uint64_t dst_offset; id<MTLBuffer> src_mtl; std::uint64_t src_offset; std::uint64_t size; };
 struct CmdCopyBufferTexture { BufferTextureCopy copy; bool to_texture; };
 struct CmdCopyTexture { TextureCopy copy; };
 struct CmdFillU32 { MetalBuffer* buffer; std::uint64_t offset; std::uint64_t size; std::uint32_t value; };

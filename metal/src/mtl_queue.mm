@@ -471,11 +471,16 @@ public:
     void note(MetalBuffer* b, std::uint64_t offset, std::uint64_t size, const char* what, std::uint64_t value,
               std::uint64_t serial, id<MTLCommandBuffer> cb) {
         if (!on_ || !b || !size) return;
-        NSString* label = b->mtl().label;
+        note(b->mtl(), offset, size, what, value, serial, cb);
+    }
+    void note(id<MTLBuffer> buffer, std::uint64_t offset, std::uint64_t size, const char* what, std::uint64_t value,
+              std::uint64_t serial, id<MTLCommandBuffer> cb) {
+        if (!on_ || !buffer || !size) return;
+        NSString* label = buffer.label;
         if (!label || !([label hasPrefix:@"title"] || [label hasPrefix:@"slot-133"])) return;
         NSString* queue_label = cb.commandQueue.label;
         const std::string queue = queue_label ? queue_label.UTF8String : "queue";
-        const std::uint64_t host = std::uint64_t(reinterpret_cast<std::uintptr_t>(b->mtl().contents)) + offset;
+        const std::uint64_t host = std::uint64_t(reinterpret_cast<std::uintptr_t>(buffer.contents)) + offset;
         const std::uint64_t block_end = (host | 0xffff) + 1;
         const bool tail = host + size > block_end - 0x18 &&
                           (watch_on_ ? host < hi_ && host + size > lo_ : host < 0x100000000ull);
@@ -2365,17 +2370,17 @@ void Encoder::visit(const Cmd& cmd) {
     } else if (auto* c = std::get_if<CmdCopyBuffer>(&cmd)) {
         if (render_) end_encoder();
         flush_clears();
-        if (!c->src || !c->dst || !c->src->mtl() || !c->dst->mtl()) {
+        if (!c->src_mtl || !c->dst_mtl) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1) < 8)
                 log("copy_buffer dropped: %s buffer has no Metal buffer (released?), %llu bytes",
-                    !c->src || !c->src->mtl() ? "source" : "destination", (unsigned long long)c->size);
+                    !c->src_mtl ? "source" : "destination", (unsigned long long)c->size);
             return;
         }
-        TitleWrites::get().note(c->dst, c->dst_offset, c->size, "copy_buffer", 0, q_->last_serial() + 1, cb_);
-        [blit() copyFromBuffer:c->src->mtl()
+        TitleWrites::get().note(c->dst_mtl, c->dst_offset, c->size, "copy_buffer", 0, q_->last_serial() + 1, cb_);
+        [blit() copyFromBuffer:c->src_mtl
                    sourceOffset:c->src_offset
-                       toBuffer:c->dst->mtl()
+                       toBuffer:c->dst_mtl
               destinationOffset:c->dst_offset
                            size:c->size];
     } else if (auto* c = std::get_if<CmdCopyBufferTexture>(&cmd)) {
