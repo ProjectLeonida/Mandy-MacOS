@@ -405,6 +405,8 @@ def _emit(M, V, region, outer, vmerge, fvars, base, lane_vars, size, T):
         p = l.split()
         if p[0] == "OpStore" and (base.get(p[1], p[1]) in V or p[1] in V):
             return [l, map1(l)]
+        if p[0] in ("OpImageWrite", "OpAtomicStore") and any(t in P1 for t in _ID.findall(l)):
+            return [l, map1(l)]
         return [l]
 
     def clone(rb, k, h, mrg, ms0):
