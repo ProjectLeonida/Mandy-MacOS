@@ -14691,6 +14691,7 @@ public:
             if (tsharp_worker_on()) kick_tsharp_builder();
             else make_orphan_textures();
         }
+        if (zero_refill_on()) zero_refill_step(now);
         dump_tsharp_samples();
         title_pass_ = true;
         std::uint64_t checked = 0, filled = 0, fill_pass_ns = 0;
@@ -15392,7 +15393,9 @@ private:
                         if (it == state_.title_textures.end() || !it->second->resource) continue;
                         TitleTexture& t = *it->second;
                         if (!t.stale || t.gpu_written || !t.layout_known) continue;
-                        b.filled += fill_title_texture(t, false) != 0;
+                        const std::uint64_t filled = fill_title_texture(t, false);
+                        b.filled += filled != 0;
+                        if (filled && zero_refill_on()) zero_note_filled(t);
                     }
                     tsharp_fill_queue_.erase(tsharp_fill_queue_.begin(), tsharp_fill_queue_.begin() + std::ptrdiff_t(done));
                     more |= !tsharp_fill_queue_.empty();
@@ -16481,6 +16484,7 @@ private:
                 // Not streamed in yet: made from these bytes it would be sampled as zeros (a zero BC5 normal map
                 // decodes to a non-unit normal, and one non-finite texel turns the title's exposure black). The T#
                 // comes back once its slot is retried after the next census clears the queue's memory.
+                if (zero_refill_on()) zero_note_skipped(words, layout, base_floor, image.address, span);
                 skip("its largest level is all zero bytes (not streamed in yet)");
                 continue;
             }
@@ -16492,6 +16496,7 @@ private:
             if (!t) { skip("not made (see the slot-70 refusals)"); continue; }
             t->base_floor_made = true;
             if (tsharp_worker_on()) tsharp_fill_queue_.push_back(image.address);
+            if (zero_refill_on()) zero_note_made(image.address);
             orphan_inside_ += inside;
             ++orphan_by_mode_[d.layout & 0x1f];
             orphan_bytes_ += span;
@@ -16622,6 +16627,202 @@ private:
     }
     std::multimap<std::uint64_t, std::shared_ptr<TitleTexture>> twin_textures_;  // under title_texture_mutex
     std::uint64_t twins_made_ = 0, twins_retired_ = 0;
+
+    // GTA6RT_METAL_ZERO_REFILL=1 (off by default): heals T#-made textures decided while their bytes were not there.
+    // Watched: T#s make_orphan_textures skipped because their largest level read as zero, textures the T# worker
+    // filled from zero bytes, and textures made for a T# that still have no Metal texture although a shader view
+    // names them and nothing queues their fill (a fill the worker attempted and dropped). Every 100 ms at most two of
+    // them are looked at again: a skipped T# goes back to make_orphan_textures once its bytes read non-zero (its
+    // usual byte, pool and footprint checks apply), a zero-filled or unfilled texture is marked stale / queued for the
+    // worker's fill in place. No texture is made again over one in use. Charged to GTA6RT_METAL_FILL_TSHARP_MB and held
+    // under GTA6RT_METAL_ZERO_REFILL_MBPS (8) and the footprint cap.
+    static bool zero_refill_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_ZERO_REFILL");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+    struct ZeroWatch {
+        leonida::gfx10::ImageWords words{};
+        std::uint64_t cpu = 0, bytes = 0, span = 0;
+        bool made = false, injected = false, zero = false, over = false;
+        std::chrono::steady_clock::time_point at{};
+    };
+    std::map<std::uint64_t, ZeroWatch> zero_watch_;                                          // under title_texture_mutex
+    std::map<std::uint64_t, std::pair<std::chrono::steady_clock::time_point, bool>> zero_unfilled_;  // likewise
+    std::uint64_t zero_watched_ = 0, zero_made_ = 0, zero_refilled_ = 0, zero_over_ = 0;
+    std::uint64_t zero_cursor_ = 0, zero_scan_cursor_ = 0;
+    double zero_tokens_ = 0;
+    std::chrono::steady_clock::time_point zero_last_{}, zero_log_{};
+
+    // 1: the bytes read all zero, 0: not, -1: not readable.
+    int zero_probe_state(std::uint64_t cpu, std::uint64_t bytes) {
+        if (!bytes || readable_prefix(cpu, bytes) < bytes) return -1;
+        zero_probe_.resize(std::size_t(bytes));
+        if (!copy_guarded(zero_probe_.data(), reinterpret_cast<const std::uint8_t*>(cpu), std::size_t(bytes),
+                          title_memory_write_combined(cpu)))
+            return -1;
+        return std::all_of(zero_probe_.begin(), zero_probe_.end(), [](std::uint8_t b) { return b == 0; }) ? 1 : 0;
+    }
+    void zero_note_skipped(const leonida::gfx10::ImageWords& words, const rt::xg_xs::Texture& layout,
+                           std::uint32_t level, std::uint64_t address, std::uint64_t span) {
+        if (level >= layout.layout.mips) return;
+        auto it = zero_watch_.find(address);
+        if (it == zero_watch_.end()) {
+            if (zero_watch_.size() >= 4096) return;
+            it = zero_watch_.emplace(address, ZeroWatch{}).first;
+            ++zero_watched_;
+        }
+        const auto& mip = layout.layout.plane[0].mips[level];
+        ZeroWatch& w = it->second;
+        w = ZeroWatch{};
+        w.words = words;
+        w.cpu = leonida::title_gpu_views::to_cpu(address) + mip.offset;
+        w.bytes = std::min<std::uint64_t>(mip.size, 64u << 10);
+        w.span = span;
+        w.zero = true;
+    }
+    void zero_note_made(std::uint64_t address) {
+        const auto it = zero_watch_.find(address);
+        if (it == zero_watch_.end() || it->second.made) return;
+        if (it->second.injected) ++zero_made_;
+        zero_watch_.erase(it);
+    }
+    void zero_note_filled(const TitleTexture& t) {
+        if (!t.base_floor_made || !t.layout_known || t.base_floor >= t.layout.layout.mips) return;
+        const auto& mip = t.layout.layout.plane[0].mips[t.base_floor];
+        const std::uint64_t cpu = t.cpu + mip.offset, bytes = std::min<std::uint64_t>(mip.size, 64u << 10);
+        if (zero_probe_state(cpu, bytes) != 1) return;
+        auto it = zero_watch_.find(t.address);
+        if (it == zero_watch_.end()) {
+            if (zero_watch_.size() >= 4096) return;
+            it = zero_watch_.emplace(t.address, ZeroWatch{}).first;
+            ++zero_watched_;
+        }
+        ZeroWatch& w = it->second;
+        w = ZeroWatch{};
+        w.made = true;
+        w.cpu = cpu;
+        w.bytes = bytes;
+        w.span = t.layout.layout.size;
+        w.zero = true;
+    }
+    bool zero_footprint_ok() {
+        static const std::uint64_t cap = [] {
+            const char* v = std::getenv("GTA6RT_METAL_FOOTPRINT_CAP_MB");
+            return (v && *v ? std::strtoull(v, nullptr, 10) : 16384ull) << 20;
+        }();
+        return !cap || !state_.gpu || state_.gpu->memory_budget().process_footprint < cap - cap / 8;
+    }
+    // True when `bytes` may be spent now; charges the rate and the T# fill budget. `over` marks an entry once counted.
+    bool zero_spend(std::uint64_t bytes, bool& over) {
+        static const double rate = [] {
+            const char* v = std::getenv("GTA6RT_METAL_ZERO_REFILL_MBPS");
+            return double((v && *v ? std::max(1ull, std::strtoull(v, nullptr, 10)) : 8ull) << 20);
+        }();
+        const bool ok = zero_tokens_ >= std::min(double(bytes), 4 * rate) &&
+                        tsharp_fill_bytes_ + bytes <= tsharp_fill_budget() && zero_footprint_ok();
+        if (!ok) {
+            if (!over) ++zero_over_;
+            over = true;
+            return false;
+        }
+        zero_tokens_ -= double(bytes);
+        tsharp_fill_bytes_ += bytes;
+        return true;
+    }
+    void zero_refill_step(std::chrono::steady_clock::time_point now) {
+        using clock = std::chrono::steady_clock;
+        if (zero_log_ == clock::time_point{}) zero_log_ = now;
+        if (now - zero_log_ >= std::chrono::seconds(10)) {
+            zero_log_ = now;
+            std::uint64_t still = 0;
+            for (const auto& [a, w] : zero_watch_) still += w.zero && !w.injected;
+            std::fprintf(stderr,
+                         "[rt] d3d12-metal: zero refill: watched %llu, made %llu, refilled %llu, still zero %llu, over "
+                         "budget %llu\n",
+                         static_cast<unsigned long long>(zero_watched_), static_cast<unsigned long long>(zero_made_),
+                         static_cast<unsigned long long>(zero_refilled_), static_cast<unsigned long long>(still),
+                         static_cast<unsigned long long>(zero_over_));
+        }
+        static const double rate = [] {
+            const char* v = std::getenv("GTA6RT_METAL_ZERO_REFILL_MBPS");
+            return double((v && *v ? std::max(1ull, std::strtoull(v, nullptr, 10)) : 8ull) << 20);
+        }();
+        if (zero_last_ == clock::time_point{}) zero_last_ = now;
+        if (now - zero_last_ < std::chrono::milliseconds(100)) return;
+        zero_tokens_ = std::min(4 * rate, zero_tokens_ + rate * std::chrono::duration<double>(now - zero_last_).count());
+        zero_last_ = now;
+        int actions = 0;
+        for (std::size_t looked = 0, total = zero_watch_.size(); looked < 4 && looked < total && actions < 2; ++looked) {
+            auto it = zero_watch_.upper_bound(zero_cursor_);
+            if (it == zero_watch_.end()) it = zero_watch_.begin();
+            zero_cursor_ = it->first;
+            ZeroWatch& w = it->second;
+            if (w.injected) {
+                if (now - w.at > std::chrono::seconds(5)) zero_watch_.erase(it);
+                continue;
+            }
+            if (w.made) {
+                const auto t = state_.title_textures.find(it->first);
+                if (t == state_.title_textures.end() || !t->second->resource || t->second->gpu_written ||
+                    !t->second->layout_known || t->second->resource->in_place()) {
+                    zero_watch_.erase(it);
+                    continue;
+                }
+            }
+            const int state = zero_probe_state(w.cpu, w.bytes);
+            w.zero = state != 0;
+            if (state != 0) continue;
+            if (!zero_spend(w.span, w.over)) continue;
+            ++actions;
+            if (w.made) {
+                state_.title_textures.find(it->first)->second->stale = true;
+                ++zero_refilled_;
+                zero_watch_.erase(it);
+            } else {
+                TsharpNotes& n = tsharp_notes();
+                std::lock_guard lock(n.mutex);
+                n.orphans.push_back(w.words);
+                w.injected = true;
+                w.at = now;
+            }
+        }
+        const auto& textures = state_.title_textures;
+        auto it = textures.upper_bound(zero_scan_cursor_);
+        for (int looked = 0; looked < 128 && actions < 2 && !textures.empty(); ++looked, ++it) {
+            if (it == textures.end()) it = textures.begin();
+            zero_scan_cursor_ = it->first;
+            TitleTexture& t = *it->second;
+            if (!t.owned || !t.base_floor_made || !t.resource || t.twin_of || t.over_budget || t.gpu_written ||
+                !t.layout_known || t.base_floor >= t.layout.layout.mips)
+                continue;
+            const std::uint64_t full = t.resource->unbound_bytes();
+            if (!full || !t.resource->shader_views()) {
+                if (!full) zero_unfilled_.erase(it->first);
+                continue;
+            }
+            if (std::find(tsharp_fill_queue_.begin(), tsharp_fill_queue_.end(), it->first) != tsharp_fill_queue_.end())
+                continue;
+            auto u = zero_unfilled_.find(it->first);
+            if (u == zero_unfilled_.end()) {
+                if (zero_unfilled_.size() >= 8192) continue;
+                u = zero_unfilled_.emplace(it->first, std::make_pair(clock::time_point{}, false)).first;
+                ++zero_watched_;
+            }
+            if (now - u->second.first < std::chrono::seconds(2)) continue;
+            const auto& mip = t.layout.layout.plane[0].mips[t.base_floor];
+            if (zero_probe_state(t.cpu + mip.offset, std::min<std::uint64_t>(mip.size, 64u << 10)) != 0) continue;
+            if (!partial_budget_allows(t.resource->levels_bytes(t.resident_mip)) || !zero_spend(full, u->second.second))
+                continue;
+            u->second.first = now;
+            t.stale = true;
+            tsharp_fill_queue_.push_back(it->first);
+            ++zero_refilled_;
+            ++actions;
+        }
+    }
 
     // GTA6RT_METAL_TSHARP_ZERO_CHECK (on; =0 off): the first 64 KiB of the largest level a T# names, read from the
     // title's memory, are all zero.
