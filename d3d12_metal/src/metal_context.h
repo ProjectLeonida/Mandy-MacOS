@@ -570,6 +570,10 @@ private:
     };
     std::unique_ptr<gpu::Buffer> check_args_;
     std::vector<ArgNote> check_arg_notes_;
+    std::vector<std::pair<std::vector<std::pair<gpu::Fence*, std::uint64_t>>, std::unique_ptr<gpu::Buffer>>> graveyard_;
+    void retire(std::unique_ptr<gpu::Buffer> buffer);
+    void retire_check_sets();
+    void collect_graveyard();
     void check_args_report(ResourceId gbuffer);
 };
 

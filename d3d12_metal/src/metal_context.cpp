@@ -2038,6 +2038,24 @@ void SceneProbe::check_boundary(gpu::CommandList& out, const Resolve& resolve, b
     out.barrier({&fence, 1});
 }
 
+// A replay on a queue's worker may hold a raw pointer to a check buffer (CheckCopy::dst, a recorded readback copy) until
+// its submission is encoded; end_frame runs on the present thread, so a released buffer waits for the queues' marks.
+void SceneProbe::retire(std::unique_ptr<gpu::Buffer> buffer) {
+    if (!buffer) return;
+    graveyard_.emplace_back(context_.submitted(), std::move(buffer));
+    collect_graveyard();
+}
+
+void SceneProbe::collect_graveyard() {
+    std::erase_if(graveyard_, [&](auto& e) { return context_.reached(e.first); });
+}
+
+void SceneProbe::retire_check_sets() {
+    for (CheckSet& s : check_sets_)
+        for (Readback& r : s.reads) retire(std::move(r.buffer));
+    check_sets_.clear();
+}
+
 bool SceneProbe::check_args_slot(const char* pipeline, bool mesh, bool has_count, std::uint32_t max_count,
                                  gpu::Buffer*& buffer, std::uint64_t& offset) {
     constexpr std::size_t kSlots = 8192;
@@ -2122,14 +2140,14 @@ void SceneProbe::check_report() {
     for (const CheckSet& s : check_sets_)
         if (!s.reads.empty() && (!best || s.calls > best->calls)) best = &s;
     check_args_report(best ? best->rt0 : 0);
-    check_args_.reset();
+    retire(std::move(check_args_));
     check_arg_notes_.clear();
     if (!best) {
         std::fprintf(stderr, "[rt] d3d12-metal G-buffer check (world+%.0f s, upscaled frame %llu): no render-size pass of "
                              "4+ targets in %llu frames: UNKNOWN\n",
                      world_s, static_cast<unsigned long long>(check_upscaled_),
                      static_cast<unsigned long long>(check_skipped_ + 1));
-        check_sets_.clear();
+        retire_check_sets();
         return;
     }
     static const double min_pct = [] {
@@ -2178,17 +2196,18 @@ void SceneProbe::check_report() {
                 write_readback(r);
             }
         }
-    check_sets_.clear();
+    retire_check_sets();
 }
 
 void SceneProbe::end_frame() {
     std::lock_guard lock(mutex_);
+    collect_graveyard();
     if (check_armed_.load(std::memory_order_relaxed) && !check_best_calls_ && check_skipped_ < 30) {
         ++check_skipped_;
         ++check_upscaled_;
         check_passes_ = 0;
-        check_sets_.clear();
-        check_args_.reset();
+        retire_check_sets();
+        retire(std::move(check_args_));
         check_arg_notes_.clear();
     } else if (check_armed_.load(std::memory_order_relaxed)) {
         check_armed_.store(false, std::memory_order_release);
