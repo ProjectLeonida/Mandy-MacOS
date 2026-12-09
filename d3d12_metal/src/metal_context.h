@@ -300,6 +300,12 @@ public:
     // Diagnostics: the title address a shader VA inside a console descriptor heap's GPU copy was copied from.
     void set_console_source(std::function<bool(std::uint64_t, std::uint64_t&)> f) { console_source_ = std::move(f); }
     bool console_source(std::uint64_t va, std::uint64_t& title) const { return console_source_ && console_source_(va, title); }
+    // GTA6RT_METAL_SCENE_PIXELS_TSHARPS: what the layer holds for a T# (words, console heap VA read from or -1, the
+    // first upscaled frame's time): the heap slot it sat in and the state of the texture behind it.
+    using TsharpDescriber = std::function<std::pair<std::string, std::string>(
+        const std::uint32_t*, std::int64_t, std::chrono::steady_clock::time_point)>;
+    void set_tsharp_describer(TsharpDescriber f) { tsharp_describer_ = std::move(f); }
+    const TsharpDescriber& tsharp_describer() const { return tsharp_describer_; }
     // Diagnostics: the title address and size a descriptor slot that Create*View wrote with no records stood for.
     void set_view_source(std::function<bool(std::uint64_t, std::uint64_t&, std::uint64_t&)> f) { view_source_ = std::move(f); }
     bool view_source(std::uint64_t slot, std::uint64_t& target, std::uint64_t& bytes) const {
@@ -337,6 +343,7 @@ private:
     std::uint64_t heap_base_ = 0, arena_va_ = 0, arena_size_ = 0;
     gpu::Buffer* arena_buffer_ = nullptr;
     std::array<std::atomic<gpu::DescriptorHeap*>, bindless::binding_count> tables_{};
+    TsharpDescriber tsharp_describer_;
     std::function<void()> before_execute_;
     std::function<void()> heaps_ahead_;
     TableScanner table_scanner_;
@@ -450,6 +457,27 @@ public:
     // count word (+16) go; false when the census is full or the frame is over.
     bool check_args_slot(const char* pipeline, bool mesh, bool has_count, std::uint32_t max_count, gpu::Buffer*& buffer,
                          std::uint64_t& offset);
+    // GTA6RT_METAL_SCENE_PIXELS_TSHARPS=1: a draw into the traced albedo target whose scissor and viewport hold a
+    // traced pixel, in the traced frame, is noted with the T#s its shaders can sample; the report prints them for the
+    // draws that changed a traced pixel's G-buffer.
+    struct TsharpSlot {
+        std::uint32_t stage = 0, slot = 0;
+        std::array<std::uint32_t, 8> words{};
+        bool have = false;
+        bool cb_data = false;
+        std::int64_t va = -1;
+        std::uint32_t table = ~0u;
+    };
+    struct TsharpDraw {
+        std::string pipeline;
+        std::uint64_t ordinal = 0;
+        std::uint32_t pixels = 0;
+        bool recorded = true, from_table = false;
+        std::vector<TsharpSlot> slots;
+    };
+    bool tsharps_wanted(const Target* rts, std::uint32_t count, std::int32_t left, std::int32_t top, std::int32_t right,
+                        std::int32_t bottom, std::uint32_t& pixels);
+    void note_tsharp_draw(TsharpDraw&& draw);
     std::uint64_t upscaled_frames() {
         std::lock_guard lock(mutex_);
         return upscaled_frames_;
@@ -529,6 +557,10 @@ private:
     // that draws into a traced target.
     void pixel_snapshot(gpu::CommandList& out, const Resolve& resolve, const std::string& next);
     void pixel_report();
+    void pixel_tsharp_report(std::size_t p, const std::map<std::size_t, std::string>& writers);
+    bool pixel_tsharps_ = false;
+    std::vector<std::vector<TsharpDraw>> pixel_tsharp_draws_;  // by event
+    std::uint64_t pixel_tsharp_count_ = 0, pixel_tsharp_ordinal_ = 0;
     std::vector<std::array<std::uint32_t, 2>> pixels_;
     std::unique_ptr<gpu::Buffer> pixel_buf_;
     std::vector<Target> pixel_targets_;

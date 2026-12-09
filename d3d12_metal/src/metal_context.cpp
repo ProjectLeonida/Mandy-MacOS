@@ -1303,6 +1303,7 @@ SceneProbe::SceneProbe(MetalContext& context, bool check_only)
     }
     if (const char* c = std::getenv("GTA6RT_METAL_GBUFFER_CHECK_DUMP"); c && *c == '1') check_dump_ = true;
     if (const char* c = std::getenv("GTA6RT_METAL_SCENE_PIXELS_DRAWS"); c && *c == '1') pixel_draws_ = true;
+    if (const char* c = std::getenv("GTA6RT_METAL_SCENE_PIXELS_TSHARPS"); c && *c == '1') pixel_tsharps_ = true;
     std::fprintf(stderr,
                  "[rt] d3d12-metal scene probe: render size %ux%u, present %s, %s%s (frame %llu, then every %llu, %llu "
                  "times)\n",
@@ -1867,6 +1868,10 @@ void SceneProbe::pixel_snapshot(gpu::CommandList& out, const Resolve& resolve, c
     if (pixel_frame_ == ~std::uint64_t(0)) {
         pixel_events_.clear();
         pixel_targets_.clear();
+        if (pixel_tsharps_) {
+            pixel_tsharp_draws_.clear();
+            pixel_tsharp_count_ = pixel_tsharp_ordinal_ = 0;
+        }
         if (stage_target_.id) pixel_targets_.push_back(stage_target_);
         for (std::uint32_t i = 0; i < pixel_gbuffer_count_; ++i)
             if (pixel_gbuffer_[i].id) pixel_targets_.push_back(pixel_gbuffer_[i]);
@@ -1918,6 +1923,134 @@ void SceneProbe::pixel_snapshot(gpu::CommandList& out, const Resolve& resolve, c
         }
     }
     out.barrier({&fence, 1});
+}
+
+bool SceneProbe::tsharps_wanted(const Target* rts, std::uint32_t count, std::int32_t left, std::int32_t top,
+                                std::int32_t right, std::int32_t bottom, std::uint32_t& pixels) {
+    if (!pixel_tsharps_ || pixels_.empty()) return false;
+    std::lock_guard lock(mutex_);
+    if (pixel_done_ || pixel_frame_ == ~std::uint64_t(0) || pixel_events_.empty() || !count || !rts[0].id ||
+        rts[0].id != pixel_gbuffer_[0].id || pixel_tsharp_count_ >= 20000)
+        return false;
+    pixels = 0;
+    for (std::size_t p = 0; p < pixels_.size(); ++p)
+        if (std::int32_t(pixels_[p][0]) >= left && std::int32_t(pixels_[p][0]) < right &&
+            std::int32_t(pixels_[p][1]) >= top && std::int32_t(pixels_[p][1]) < bottom)
+            pixels |= 1u << p;
+    return pixels != 0;
+}
+
+void SceneProbe::note_tsharp_draw(TsharpDraw&& draw) {
+    std::lock_guard lock(mutex_);
+    if (pixel_events_.empty()) return;
+    const std::size_t e = pixel_events_.size() - 1;
+    if (pixel_tsharp_draws_.size() <= e) pixel_tsharp_draws_.resize(e + 1);
+    draw.ordinal = ++pixel_tsharp_ordinal_;
+    ++pixel_tsharp_count_;
+    pixel_tsharp_draws_[e].push_back(std::move(draw));
+}
+
+void SceneProbe::pixel_tsharp_report(std::size_t p, const std::map<std::size_t, std::string>& writers) {
+    static const char* const stages[5] = {"vs", "ps", "cs", "as", "ms"};
+    const auto& describe = context_.tsharp_describer();
+    const unsigned x = pixels_[p][0], y = pixels_[p][1];
+    const auto world = first_latch_;
+    struct Group {
+        const TsharpDraw* first = nullptr;
+        std::size_t event = 0, count = 0;
+        std::string what;
+    };
+    std::vector<Group> groups;
+    std::map<std::string, std::size_t> seen;
+    std::size_t draws = 0;
+    const auto add = [&](std::size_t e, const std::string& what) {
+        if (e >= pixel_tsharp_draws_.size()) return;
+        for (const TsharpDraw& d : pixel_tsharp_draws_[e]) {
+            if (!(d.pixels & (1u << p))) continue;
+            ++draws;
+            std::string sig = d.pipeline;
+            for (const TsharpSlot& s : d.slots) {
+                char b[96];
+                std::snprintf(b, sizeof b, "|%u.%u:%d", s.stage, s.slot, int(s.have));
+                sig += b;
+                for (std::uint32_t w : s.words) {
+                    std::snprintf(b, sizeof b, " %x", w);
+                    sig += b;
+                }
+            }
+            const auto it = seen.find(sig);
+            if (it != seen.end()) {
+                ++groups[it->second].count;
+                continue;
+            }
+            seen.emplace(sig, groups.size());
+            groups.push_back({&d, e, 1, what});
+        }
+    };
+    std::string note;
+    if (!writers.empty()) {
+        for (const auto& [e, what] : writers) add(e, what);
+        note = "draws after the event before each change of the pixel";
+    } else {
+        std::vector<std::pair<std::size_t, std::string>> tail;
+        for (std::size_t e = pixel_tsharp_draws_.size(); e-- > 0 && tail.size() < 4;)
+            if (!pixel_tsharp_draws_[e].empty()) tail.push_back({e, "no change seen"});
+        for (auto it = tail.rbegin(); it != tail.rend(); ++it) add(it->first, it->second);
+        note = "no traced target changed at the pixel: the last draws covering it";
+    }
+    std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u draw tsharps: %zu draws into the albedo target cover the pixel in the "
+                         "traced frame (%zu distinct), %s; first upscaled frame is the world time\n",
+                 x, y, draws, groups.size(), note.c_str());
+    std::map<std::string, std::pair<std::string, std::string>> cache;
+    for (std::size_t gi = 0; gi < groups.size() && gi < 24; ++gi) {
+        const Group& g = groups[gi];
+        const TsharpDraw& d = *g.first;
+        std::size_t listed = 0;
+        for (const TsharpSlot& s : d.slots) listed += s.have;
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal scene pixel %u,%u draw %s: draw #%llu in event #%zu (%s)%s, %zu T#s (%zu resolved), %s, "
+                     "%zu such draw(s)\n",
+                     x, y, d.pipeline.c_str(), static_cast<unsigned long long>(d.ordinal), g.event, g.what.c_str(),
+                     d.recorded ? "" : " not recorded", d.slots.size(), listed,
+                     d.from_table ? "whole bound table by user data (which entries the shader uses is not known)"
+                                  : "the shader's own lookup sites (draw-index layout)",
+                     g.count);
+        std::size_t lines = 0;
+        for (const TsharpSlot& s : d.slots) {
+            if (lines++ >= 64) break;
+            std::string heap = "-", state;
+            char head[160], words[96] = "unreadable";
+            if (s.have) {
+                std::snprintf(words, sizeof words, "%08x %08x %08x %08x %08x %08x %08x %08x", s.words[0], s.words[1], s.words[2],
+                              s.words[3], s.words[4], s.words[5], s.words[6], s.words[7]);
+                char ck[128];
+                std::snprintf(ck, sizeof ck, "%s %lld", words, static_cast<long long>(s.va));
+                auto it = cache.find(ck);
+                if (it == cache.end())
+                    it = cache.emplace(ck, describe ? describe(s.words.data(), s.va, world)
+                                                    : std::pair<std::string, std::string>("-", "no describer")).first;
+                heap = it->second.first;
+                state = it->second.second;
+            } else {
+                state = s.cb_data ? "not read at encode: its address goes through constant-buffer data, or the bytes were "
+                                    "written by a GPU command"
+                                  : "not readable at encode";
+            }
+            if (s.table != ~0u)
+                std::snprintf(head, sizeof head, "t%u user[%u] %s", s.slot, s.table, heap.c_str());
+            else
+                std::snprintf(head, sizeof head, "t%u %s slot %u%s %s", s.slot, stages[s.stage < 5 ? s.stage : 0], s.slot,
+                              s.cb_data ? " (cb data)" : "", heap.c_str());
+            std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u draw %s: %s T# %s -> %s\n", x, y, d.pipeline.c_str(), head,
+                         words, state.c_str());
+        }
+        if (d.slots.size() > 64)
+            std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u draw %s: %zu more T#s not listed\n", x, y,
+                         d.pipeline.c_str(), d.slots.size() - 64);
+    }
+    if (groups.size() > 24)
+        std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u draw tsharps: %zu more distinct draws not listed\n", x, y,
+                     groups.size() - 24);
 }
 
 void SceneProbe::pixel_report() {
@@ -1976,6 +2109,27 @@ void SceneProbe::pixel_report() {
                 std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u t%zu: %zu changes, last %s\n", pixels_[p][0],
                              pixels_[p][1], t, changes, text(t, last).c_str());
         }
+    if (!pixel_tsharps_) return;
+    for (std::size_t p = 0; p < np; ++p) {
+        std::map<std::size_t, std::string> writers;
+        for (std::size_t t = 0; t < nt; ++t) {
+            if (t == 0 && pixel_targets_[0].id == stage_target_.id) continue;
+            const std::uint8_t* last = nullptr;
+            std::size_t last_e = 0;
+            for (std::size_t e = 0; e < ne; ++e) {
+                const std::uint8_t* s = slot(e, t, p);
+                if (!copied(s)) continue;
+                if (last && std::memcmp(last, s, kPixelSlot)) {
+                    std::string& w = writers[last_e];
+                    w += (w.empty() ? "" : ", ") + std::string(pixel_targets_[t].id == pixel_gbuffer_[0].id ? "albedo g" : "g") +
+                         std::to_string(t) + " " + text(t, last) + " -> " + text(t, s);
+                }
+                last = s;
+                last_e = e;
+            }
+        }
+        pixel_tsharp_report(p, writers);
+    }
 }
 
 void SceneProbe::finish_readbacks(bool all) {

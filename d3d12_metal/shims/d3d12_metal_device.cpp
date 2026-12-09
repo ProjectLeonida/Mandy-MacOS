@@ -8665,6 +8665,10 @@ public:
         bool sampled = false, storage = false, allow_cast = false;
         DeviceState::VolumeSlices slices{};
     };
+    std::size_t pending_view_count() const {
+        std::lock_guard lock(back_mutex_);
+        return pending_views_.size();
+    }
     // False when the texture has its Metal texture now: the caller binds the view itself.
     bool defer_view(const PendingView& v) const {
         std::lock_guard lock(back_mutex_);
@@ -11993,6 +11997,9 @@ struct TitleTexture {
     bool every_byte() const { return mapped && layout.layout.size <= (4u << 20); }
     std::uint64_t fills = 0;
     std::chrono::steady_clock::time_point filled_at{};  // the last fill (GTA6RT_METAL_STALE_PROBE)
+    std::uint8_t first_fill = 0xff;  // the first fill_title_texture call's result: 0xff none yet, 0 returned 0, 1 filled
+    std::uint32_t fill_tries = 0;
+    std::chrono::steady_clock::time_point first_try_at{}, last_try_at{};  // GTA6RT_METAL_SCENE_PIXELS_TSHARPS
     std::uintptr_t map_slot = 0;  // where Map stored the pointer it gave the title (ppData)
     bool bink = false;            // a plane of a movie's frame-buffer sets (BinkGroup): visited by set, not every pass
     std::uint32_t bink_tries = 0;
@@ -13006,6 +13013,10 @@ public:
                 return C::none;
             return now == t.hash && !t.stale ? C::fresh : C::stale;
         });
+        state_.context->set_tsharp_describer(
+            [this](const std::uint32_t* words, std::int64_t va, std::chrono::steady_clock::time_point world) {
+                return describe_tsharp(words, va, world);
+            });
         state_.context->set_console_source([this](std::uint64_t va, std::uint64_t& title) {
             std::lock_guard lock(state_.console_heap_mutex);
             for (const auto& heap : state_.console_heaps)
@@ -15968,6 +15979,13 @@ private:
     // Snapshot the whole footprint before uploading any subresource. A concurrent unmap defers the fill.
     // Private title staging bypasses the D3D12 submit callbacks. Generic staged copies require an outer fill.
     std::uint64_t fill_title_texture(TitleTexture& t, bool staged) {
+        const std::uint64_t result = fill_title_texture_run(t, staged);
+        const auto now = std::chrono::steady_clock::now();
+        if (!t.fill_tries++) t.first_try_at = now, t.first_fill = result ? 1 : 0;
+        t.last_try_at = now;
+        return result;
+    }
+    std::uint64_t fill_title_texture_run(TitleTexture& t, bool staged) {
         struct ScratchTrim {
             std::vector<std::uint8_t>& tiled;
             std::vector<std::uint8_t>& linear;
@@ -17101,6 +17119,137 @@ private:
     }
 
     // One line of what slot 70 was asked for, and one of what the refresh did since the last line (NOTES: step 4).
+    // GTA6RT_METAL_SCENE_PIXELS_TSHARPS: where a T#'s words sat in the console heaps and what the layer holds for it.
+    std::pair<std::string, std::string> describe_tsharp(const std::uint32_t* w, std::int64_t va,
+                                                        std::chrono::steady_clock::time_point world) {
+        namespace g = leonida::gfx10;
+        char b[512];
+        std::string heap = "-";
+        if (va >= 0) {
+            std::lock_guard lock(state_.console_heap_mutex);
+            std::size_t i = 0;
+            heap = "va " + std::to_string(va) + " (no console heap)";
+            for (const auto& h : state_.console_heaps) {
+                const std::uint64_t u = std::uint64_t(va);
+                if (u >= h->shader_va && u - h->shader_va < h->bytes) {
+                    std::snprintf(b, sizeof b, "heap#%zu%s +0x%llx (T# %llu)", i, h->resource_heap ? "" : "(not resource)",
+                                  static_cast<unsigned long long>(u - h->shader_va),
+                                  static_cast<unsigned long long>((u - h->shader_va) / 32));
+                    heap = b;
+                    break;
+                }
+                ++i;
+            }
+        }
+        g::ImageWords iw;
+        std::copy(w, w + 8, iw.begin());
+        g::Image image;
+        const bool decoded = g::decode(iw, image);
+        std::string out;
+        if (!decoded) out = "T# does not decode (a refused view); ";
+        else if (!image.address) out = "null T# (address 0); ";
+        else {
+            std::snprintf(b, sizeof b, "addr 0x%llx fmt %u %ux%u mips %u+%u of %u; ",
+                          static_cast<unsigned long long>(image.address), image.format, image.width, image.height,
+                          image.first_mip, image.mip_count, image.resource_mips);
+            out = b;
+        }
+        std::unique_lock lock(state_.title_texture_mutex, std::try_to_lock);
+        for (int tries = 0; !lock.owns_lock() && tries < 200; ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            lock.try_lock();
+        }
+        if (!lock.owns_lock()) return {heap, out + "title texture registry busy"};
+        std::uint32_t index = 0;
+        if (state_.bindless) {
+            leonida::DescriptorKey key;
+            std::copy(w, w + 8, key.begin());
+            state_.bindless->lookup_keys(&key, 1, &index);
+        }
+        {
+            std::lock_guard dl(state_.descriptor_mutex);
+            const auto e = state_.image_entries.find(leonida::DescriptorKey{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]});
+            if (e == state_.image_entries.end()) {
+                std::snprintf(b, sizeof b, "no image entry, hash table index %u%s; ", index,
+                              index ? "" : " (reads the fallback)");
+            } else {
+                const bool owner = state_.images_by_address.count(e->second.address) != 0;
+                std::snprintf(b, sizeof b, "image entry index %u (table %u%s), dim %d, sampled view %s, image owner %s; ",
+                              e->second.index, index, index == e->second.index ? "" : " MISMATCH", int(e->second.dimension),
+                              e->second.sampled ? "yes" : "no", owner ? "yes" : "no");
+            }
+            out += b;
+        }
+        const auto zero = [](std::uint64_t cpu, std::uint64_t bytes) -> std::string {
+            char t[96];
+            if (!cpu || !bytes) return "no bytes";
+            const std::uint64_t got = readable_prefix(cpu, bytes);
+            if (got < bytes) {
+                std::snprintf(t, sizeof t, "unreadable (%llu of %llu bytes mapped)", static_cast<unsigned long long>(got),
+                              static_cast<unsigned long long>(bytes));
+                return t;
+            }
+            std::vector<std::uint8_t> buf(static_cast<std::size_t>(bytes));
+            if (!copy_guarded(buf.data(), reinterpret_cast<const std::uint8_t*>(cpu), std::size_t(bytes),
+                              title_memory_write_combined(cpu)))
+                return "copy failed";
+            const auto nz = std::find_if(buf.begin(), buf.end(), [](std::uint8_t v) { return v != 0; });
+            if (nz == buf.end()) return "ALL ZERO";
+            std::snprintf(t, sizeof t, "non-zero (first at +0x%llx)", static_cast<unsigned long long>(nz - buf.begin()));
+            return t;
+        };
+        const auto since = [&](std::chrono::steady_clock::time_point at) -> std::string {
+            if (at == std::chrono::steady_clock::time_point{}) return "never";
+            if (world == std::chrono::steady_clock::time_point{}) return "world time n/a";
+            char t[48];
+            std::snprintf(t, sizeof t, "%+.1fs of world", std::chrono::duration<double>(at - world).count());
+            return t;
+        };
+        if (!decoded || !image.address) return {heap, out};
+        const TitleTexture* tt = nullptr;
+        auto it = state_.title_textures.upper_bound(image.address);
+        if (it != state_.title_textures.begin()) {
+            --it;
+            if (it->second && (it->first == image.address || image.address - it->first < it->second->span)) tt = it->second.get();
+        }
+        if (!tt) {
+            out += "no title texture registered there; title bytes at the T# address, 64 KiB: " +
+                   zero(leonida::title_gpu_views::to_cpu(image.address), 64u << 10);
+            return {heap, out};
+        }
+        const TitleTexture& t = *tt;
+        const Resource* r = t.resource;
+        std::snprintf(b, sizeof b,
+                      "%s 0x%llx (+0x%llx): owned %d, base_floor_made %d, layout_known %d, stale %d, gpu_written %d, "
+                      "over_budget %d, %s, unbound %llu B, backing %llu B, resident_mip %u, base_floor %u, mip_base %u, "
+                      "T#s %u, pending views %zu, fills %llu, first fill %s (%u tries, at %s), last try %s, last fill %s, "
+                      "now %s; ",
+                      t.base_floor_made ? "orphan" : t.owned ? "made" : "registered",
+                      static_cast<unsigned long long>(t.address), static_cast<unsigned long long>(image.address - t.address),
+                      t.owned, t.base_floor_made, t.layout_known, t.stale, t.gpu_written, t.over_budget,
+                      r ? "Metal resource" : "NO resource", static_cast<unsigned long long>(r ? r->unbound_bytes() : 0),
+                      static_cast<unsigned long long>(r ? r->image_backing_bytes() : 0), t.resident_mip, t.base_floor,
+                      r ? r->mip_base() : 0u, r ? r->shader_views() : 0u, r ? r->pending_view_count() : std::size_t(0),
+                      static_cast<unsigned long long>(t.fills),
+                      t.first_fill == 0xff ? "never tried" : t.first_fill ? "filled" : "returned 0",
+                      t.fill_tries, since(t.first_try_at).c_str(), since(t.last_try_at).c_str(),
+                      t.fills ? since(t.filled_at).c_str() : "never", since(std::chrono::steady_clock::now()).c_str());
+        out += b;
+        if (t.layout_known && t.layout.layout.mips) {
+            const std::uint32_t named = std::min<std::uint32_t>(t.base_floor_made ? t.base_floor : 0, t.layout.layout.mips - 1);
+            for (std::uint32_t pass = 0; pass < 2; ++pass) {
+                const std::uint32_t level = pass ? std::min<std::uint32_t>(t.resident_mip, t.layout.layout.mips - 1) : named;
+                if (pass && level == named) break;
+                const auto& mip = t.layout.layout.plane[0].mips[level];
+                out += (pass ? "; resident level " : "title bytes, level ") + std::to_string(level) + " first 64 KiB: " +
+                       zero(t.cpu + mip.offset, std::min<std::uint64_t>(mip.size, 64u << 10));
+            }
+        } else {
+            out += "title bytes, 64 KiB at its address (layout unknown): " + zero(t.cpu, 64u << 10);
+        }
+        return {heap, out};
+    }
+
     void log_title_census(const char* when) {
         TitleTextureStats& s = title_stats_;
         std::vector<std::pair<std::uint64_t, std::array<std::uint32_t, 4>>> asked;

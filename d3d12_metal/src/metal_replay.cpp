@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -1029,7 +1030,7 @@ private:
             bound_compute_ = nullptr;
         }
     }
-    void scene_draw(const Draw& draw, const char* name, Work work, bool recorded) {
+    void scene_draw(const Draw& draw, const char* name, Work work, bool recorded, const MetalGraphicsPipeline& p) {
         SceneProbe* s = context_.scene();
         if (!s) return;
         const auto of = [this](const TargetView& v, bool depth) {
@@ -1061,6 +1062,74 @@ private:
             rt_dirty_ = true;
             bound_compute_ = nullptr;
         }
+        if (n) scene_tsharps(*s, rts, n, draw, p, recorded);
+    }
+    // GTA6RT_METAL_SCENE_PIXELS_TSHARPS=1: the T#s this draw's shaders can sample, noted for the probe. The sites are
+    // the draw-index layouts' lookup sites (metal_draw_index.h) evaluated against the draw's user data and memory the
+    // way the encode does (here also the constant-buffer-data ones); without a layout, every user-data word that
+    // points at memory decoding as T#s gives the table the draw was bound with (at most 64 entries).
+    void scene_tsharps(SceneProbe& s, const SceneProbe::Target* rts, std::uint32_t n, const Draw& draw,
+                       const MetalGraphicsPipeline& p, bool recorded) {
+        const Viewport& v = draw.viewport;
+        const std::int32_t left = std::max<std::int32_t>(std::int32_t(std::floor(v.x)), std::int32_t(draw.scissor.left));
+        const std::int32_t top = std::max<std::int32_t>(std::int32_t(std::floor(v.y)), std::int32_t(draw.scissor.top));
+        const std::int32_t right = std::min<std::int32_t>(std::int32_t(std::ceil(v.x + v.width)), std::int32_t(draw.scissor.right));
+        const std::int32_t bottom = std::min<std::int32_t>(std::int32_t(std::ceil(v.y + v.height)), std::int32_t(draw.scissor.bottom));
+        SceneProbe::TsharpDraw d;
+        if (!s.tsharps_wanted(rts, n, left, top, right, bottom, d.pixels)) return;
+        d.pipeline = p.name ? p.name : "?";
+        d.recorded = recorded;
+        const std::uint32_t* user = draw.user_data.data();
+        auto read = [&](std::uint64_t va, std::uint32_t* to, std::uint32_t words) { return draw_index_read(va, to, words); };
+        draw_index::Table& table = draw_index::Table::get();
+        if (table.on() && p.name) {
+            std::vector<std::string> parts = draw_index::split(p.name, ',');
+            for (std::string& part : parts)
+                if (const std::size_t sp = part.find(" ("); sp != std::string::npos) part.resize(sp);
+            const draw_index::Layout* by_stage[5] = {};
+            if (!parts.empty()) by_stage[p.mesh ? 4 : 0] = table.find(parts[0]);
+            if (parts.size() > 1) by_stage[1] = table.find(parts[1]);
+            for (std::uint32_t stage = 0; stage < 5; ++stage) {
+                const draw_index::Layout* l = by_stage[stage];
+                if (!l) continue;
+                for (std::size_t k = 0; k < l->slots.size() && d.slots.size() < 256; ++k) {
+                    const draw_index::Slot& slot = l->slots[k];
+                    if (slot.n != 8) continue;
+                    SceneProbe::TsharpSlot t;
+                    t.stage = stage;
+                    t.slot = std::uint32_t(k);
+                    t.cb_data = slot.buffer_data;
+                    std::uint32_t key[8];
+                    std::int64_t at = -1;
+                    t.have = draw_index::slot_key_at(slot, user, p.code_base, read, key, at);
+                    t.va = at;
+                    if (t.have) std::copy(key, key + 8, t.words.begin());
+                    d.slots.push_back(t);
+                }
+            }
+        }
+        if (d.slots.empty()) {
+            d.from_table = true;
+            for (std::uint32_t i = 0; i < 32 && d.slots.size() < 64; ++i) {
+                const std::uint64_t base = user[i] & ~3ull;
+                if (base < 0x10000) continue;
+                for (std::uint32_t e = 0; e < 64 && d.slots.size() < 64; ++e) {
+                    gfx10::ImageWords w{};
+                    gfx10::Image image;
+                    if (!draw_index_read(base + 32ull * e, w.data(), 8) || !gfx10::decode(w, image) || !image.format ||
+                        !image.address)
+                        break;
+                    SceneProbe::TsharpSlot t;
+                    t.slot = std::uint32_t(d.slots.size());
+                    t.table = i;
+                    t.have = true;
+                    t.words = w;
+                    t.va = std::int64_t(base + 32ull * e);
+                    d.slots.push_back(t);
+                }
+            }
+        }
+        s.note_tsharp_draw(std::move(d));
     }
     static Fate pipeline_fate(const gpu::Pipeline* pl, const char*& why) {
         if (!pl) return Fate::library_pending;
@@ -2160,7 +2229,7 @@ private:
             mesh_log(draw, p, before, f, why,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         context_.note_work(work_of(draw, p, false), f, why);
-        scene_draw(draw, p.name, work_of(draw, p, false), f == Fate::recorded);
+        scene_draw(draw, p.name, work_of(draw, p, false), f == Fate::recorded, p);
         if (f != Fate::recorded) {
             st.draws_skipped.fetch_add(1, std::memory_order_relaxed);
             if (MetalContext::census_on()) context_.note_census(p.name, "draw-skipped");
@@ -2211,7 +2280,7 @@ private:
             f = Fate::arguments_unknown;
         }
         context_.note_work(work, f, why);
-        scene_draw(draw, p.name, work, f == Fate::recorded);
+        scene_draw(draw, p.name, work, f == Fate::recorded, p);
         if (f != Fate::recorded) {
             st.draws_skipped.fetch_add(1, std::memory_order_relaxed);
             if (MetalContext::census_on()) context_.note_census(p.name, "indirect-draw-skipped");

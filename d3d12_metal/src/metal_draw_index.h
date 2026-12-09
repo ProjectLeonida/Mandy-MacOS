@@ -191,6 +191,21 @@ bool slot_key(const Slot& s, const std::uint32_t* user, std::uint64_t code_base,
     return true;
 }
 
+// slot_key, and where a block slot's words were read (-1 for a slot of word programs).
+template <class Read>
+bool slot_key_at(const Slot& s, const std::uint32_t* user, std::uint64_t code_base, Read& read, std::uint32_t key[8],
+                 std::int64_t& at) {
+    at = -1;
+    if (!s.block) return slot_key(s, user, code_base, read, key);
+    for (std::uint32_t i = s.n; i < 8; ++i) key[i] = kNone;
+    std::uint32_t lo, hi, off;
+    if (!run(s.progs[0], user, code_base, read, lo) || !run(s.progs[1], user, code_base, read, hi) ||
+        !run(s.progs[2], user, code_base, read, off))
+        return false;
+    at = address(lo, hi, off, s.imm);
+    return at >= 0 && read(std::uint64_t(at), key, s.n);
+}
+
 inline std::vector<std::uint32_t> numbers(const std::string& t) {
     std::vector<std::uint32_t> v;
     std::istringstream in(t);
