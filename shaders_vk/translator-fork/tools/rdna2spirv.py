@@ -63,6 +63,7 @@ LOOP_LIMIT = spirv_loop_guard.DEFAULT_LIMIT
 DESCRIPTOR_HASHES = ("fnv1a", "fnv1a_fmix32")
 DESCRIPTOR_HASH = "fnv1a"
 FOLD_WATERFALLS = False  # translator-fork --fold-waterfalls: waterfall loops of emulated shaders run once per lane
+EXEC_ELIDE = False       # translator-fork --exec-elide: no EXEC select or guard where EXEC is proven full
 UNIFORM_VOTES = False    # translator-fork --uniform-votes: votes / readfirstlanes over lane-uniform values are local
 READLANE_BATCH = False   # translator-fork --readlane-batch: v_readlanes of one VGPR value share one exchange round
 WAVE64_EMULATE = False   # --wave64-emulate: wave64 compute/mesh shaders exact on any subgroup size (Gen.x_round)
@@ -396,6 +397,10 @@ class Gen:
         self.cur_uniform_readlane = False
         self.wu_votes = frozenset()     # translator-fork wave_uniform: instructions whose votes are lane-uniform
         self.wu_rfl = frozenset()       # translator-fork wave_uniform: readfirstlane / readlane of a uniform VGPR
+        self.exec_full_ids = frozenset()    # translator-fork --exec-elide: instructions that run with EXEC full
+        self.elide_exec = False             # the instruction being translated is one of them (see insn)
+        self.exec_elided = 0                # VGPR writes stored without the EXEC select
+        self.exec_guards_elided = 0         # EXEC reads (guards, masks) folded to true
         self.cur_uniform_vote = False
         self.x_rl_cache = {}            # translator-fork --readlane-batch: VGPR -> read() of the current round
         self.w64g = None           # wave64 VS/PS/GS: wave64_halves.analyse() result (tier, reasons, rewrite sites)
@@ -471,6 +476,7 @@ class Gen:
             if self.exec_static_true:
                 raise RuntimeError(f"OpStore %active emitted with exec_static_true: {s}")
             self._active_ssa = s.split()[2]
+            self.elide_exec = False
         elif s.endswith("= OpLabel"):
             self._active_ssa = None
         if self.emulate:
@@ -1645,6 +1651,9 @@ class Gen:
     def active_b(self):
         if self.exec_static_true:
             return "%true"
+        if self.elide_exec:
+            self.exec_guards_elided += 1
+            return "%true"
         if self.cache_active:
             if self._active_ssa is None:
                 b = self.tmp()
@@ -1657,7 +1666,7 @@ class Gen:
 
     def exec_value(self):
         """EXEC as a lane mask for this invocation: all-ones if active, else 0."""
-        if self.exec_static_true:
+        if self.exec_static_true or self.elide_exec:
             return self.cu(0xFFFFFFFF)
         r = self.tmp()
         self.emit(f"{r} = OpSelect %uint {self.active_b()} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
@@ -1709,7 +1718,10 @@ class Gen:
             # (lane_masks.py): every lane works out its own bit of it, active or not. Inside an active run
             # (insns) the enclosing `if (active)` already leaves inactive lanes out, and when the shader never
             # modifies EXEC (`exec_static_true`) every lane is always active (DPP is guarded separately).
-            if self.write_all_lanes or ((self.active_run or self.exec_static_true) and self.dpp_guard is None):
+            if self.write_all_lanes or ((self.active_run or self.exec_static_true or self.elide_exec)
+                                        and self.dpp_guard is None):
+                if self.elide_exec and not (self.write_all_lanes or self.active_run or self.exec_static_true):
+                    self.exec_elided += 1
                 self.store_reg("vgpr", a["r"], val)
                 return
             p = self.reg_ptr("vgpr", a["r"])
@@ -7232,6 +7244,15 @@ class Gen:
                 "WORD_0": (0, 16), "WORD_1": (16, 16), "DWORD": (0, 32)}
 
     def insn(self, ins):
+        """--exec-elide: an instruction proven to run with EXEC full reads it as all ones (active_b, exec_value, dst);
+        the flag ends with the instruction, and with any store to %active inside it."""
+        self.elide_exec = id(ins) in self.exec_full_ids
+        try:
+            return self.insn_body(ins)
+        finally:
+            self.elide_exec = False
+
+    def insn_body(self, ins):
         """SDWA (sub-dword addressing): each source is narrowed to src<i>_sel (zero-extended, or sign-extended
         under sext()) before the op and its neg/abs, and a VGPR result is placed at dst_sel with dst_unused
         deciding the other bits (PAD = zero, SEXT = sign-extend, PRESERVE = keep the old bits). VOPC has no
@@ -18730,6 +18751,9 @@ def translate(path):
         wave64_emulate_opt.UNIFORM_IDS = g.wu_votes | g.wu_rfl
     else:
         wave64_emulate_opt.UNIFORM_IDS = frozenset()
+    if EXEC_ELIDE and g.emulate and g.wave64 and g.x_lanes == (lambda z: z[0] * z[1] * z[2])((g.cs or g.ms)["size"]) \
+            and g.x_lanes % 64 == 0:
+        g.exec_full_ids = wave_uniform.exec_full(blocks, succ, g.lane_masks)
     wave64_emulate_opt.UNIFORM_IDS |= wround_halves.apply(g, blocks, succ, raw_edges)
     g.build_meta = _shader_meta.collect(path, info["name"], blocks, succ,
                                         user_sgpr_limit=user_limit, system_sgprs=sys_sgprs)
@@ -19530,7 +19554,9 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
          # `subgroup_size` and `wave64_exchange`. This field stays true for VS/PS/GS wave64 (consumers rely on it):
          # it says the shader has no cross-half exchange, so it is per-subgroup, not that it must run 2x32.
          "wave64_emulated": bool(g.wave64 and (g.stage in ("vs", "ps", "gs") or g.emulate)),
-         **({"waterfalls_folded": g.waterfall_report.get("folded", 0)} if g.waterfall_report else {})}
+         **({"waterfalls_folded": g.waterfall_report.get("folded", 0)} if g.waterfall_report else {}),
+         **({"exec_elided": {"insns": len(g.exec_full_ids), "writes": g.exec_elided, "reads": g.exec_guards_elided}}
+            if g.exec_full_ids else {})}
     if g.descriptor_hash != "fnv1a":
         m["descriptor_hash"] = g.descriptor_hash
     if g.w64g:
@@ -19975,6 +20001,11 @@ def main():
                     help="translator-fork: under --wave64-emulate, in workgroups of whole waves, a vote over a lane mask "
                          "whose bit is the same in all 64 lanes and a v_readfirstlane/v_readlane of a VGPR that is the "
                          "same in all 64 lanes take the lane's own value, no exchange round (tools/wave_uniform.py)")
+    ap.add_argument("--exec-elide", action="store_true",
+                    help="translator-fork: under --wave64-emulate, in workgroups of whole waves, an instruction that "
+                         "runs with EXEC proven to have every lane set (the entry, and after a write that sets it "
+                         "back: s_mov_b64 exec, -1, or a copy of a register saved from a full EXEC) writes its VGPRs "
+                         "directly and reads EXEC as all ones: no select, no guard (tools/wave_uniform.py exec_full)")
     ap.add_argument("--wave64-graphics", choices=("warn", "error", "off"), default="warn",
                     help="wave64 vertex, pixel and geometry shaders that are not exact on 32-wide subgroups (tier C of "
                          "tools/wave64_halves.py): warn = count them in the summary and mark them in the index, "
@@ -20046,6 +20077,7 @@ def main():
     DESCRIPTOR_HASH = a.descriptor_hash
     LOOP_LIMIT = a.loop_limit
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
+    global EXEC_ELIDE
     global FOLD_WATERFALLS, UNIFORM_VOTES, READLANE_BATCH, STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
     global PC_TAIL_UBO
     PC_TAIL_UBO = a.pc_tail_ubo
@@ -20059,6 +20091,7 @@ def main():
     WAVE64_EMULATE = a.wave64_emulate
     FOLD_WATERFALLS = a.fold_waterfalls
     UNIFORM_VOTES = a.uniform_votes
+    EXEC_ELIDE = a.exec_elide
     READLANE_BATCH = a.readlane_batch
     speckle_fix.configure(a)
     wround_halves.configure(a)
