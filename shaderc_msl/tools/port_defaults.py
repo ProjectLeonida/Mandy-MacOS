@@ -9,6 +9,7 @@
                             build/corpus/work/shaders (tools/setup.sh) and spike/s2-make-game/work/shaders that has a
                             spirv/ folder
   spirv_dir()               GTA6RT_METAL_SPIRV, else shader_work()/spirv
+  newest_python()           the newest python3.x >= 3.10 on PATH or in /opt/homebrew/bin, else this interpreter
 """
 import os
 
@@ -57,3 +58,15 @@ def shader_work():
 def spirv_dir():
     v = os.environ.get("GTA6RT_METAL_SPIRV")
     return os.path.abspath(v) if v else os.path.join(shader_work(), "spirv")
+
+
+def newest_python():
+    import shutil
+    import sys
+    for minor in range(20, 9, -1):
+        name = f"python3.{minor}"
+        brew = os.path.join("/opt/homebrew/bin", name)
+        found = shutil.which(name) or (brew if os.path.exists(brew) else None)
+        if found:
+            return found
+    return sys.executable

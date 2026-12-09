@@ -21,7 +21,7 @@ while [ $# -gt 0 ]; do
 done
 PY=${PYTHON:-}
 if [ -z "$PY" ]; then
-  for c in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
+  for c in python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
     for d in /opt/homebrew/bin /usr/local/bin ""; do
       p=$d/$c
       [ -z "$d" ] && p=$(command -v "$c" 2>/dev/null)

@@ -44,7 +44,8 @@ import rehash_world as RW  # noqa: E402
 
 FORK = os.path.join(PORT, "shaders_vk", "translator-fork", "tools", "rdna2spirv.py")
 BASE_FLAGS = ["--wave64-emulate", "--f16-interp-fallback"]
-PY = os.environ.get("DRAWIDX_PY", "/opt/homebrew/bin/python3.14")
+import port_defaults  # noqa: E402
+PY = os.environ.get("DRAWIDX_PY") or port_defaults.newest_python()
 MSL_PASSES = ["chain_segments", "chain_segments_all", "round_counts_simd", "barrier_tg_only", "simd_votes", "fp_inline",
               "hash_memo", "merge_typed_reads", "rfl_batch"]
 VERSION = "drawidx_world 1"

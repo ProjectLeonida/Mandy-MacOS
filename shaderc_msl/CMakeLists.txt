@@ -16,7 +16,7 @@ set(GTA6RT_SHADERC_MSL_SPIRV_DIR "${_port_root}/build/corpus/work/shaders/spirv"
     "translated SPIR-V corpus with index.json (read only)")
 set(GTA6RT_SHADERC_MSL_OUT "${_port_root}/build/shaderc_msl" CACHE PATH
     "where the corpus tools write (content-addressed metallibs, runs, reports)")
-find_program(GTA6RT_SHADERC_MSL_PYTHON NAMES python3.14 python3.13 python3.12 python3.11 python3
+find_program(GTA6RT_SHADERC_MSL_PYTHON NAMES python3.15 python3.14 python3.13 python3.12 python3.11 python3
              HINTS /opt/homebrew/bin)
 
 add_library(gta6rt_shaderc_msl STATIC src/catalog.cpp)
