@@ -970,13 +970,13 @@ private:
     std::uint32_t archive_seq_ = 0;
     PipelineCacheStats archive_stats_;
     bool archive_add_first_ = false;
-    // GTA6RT_METAL_ARCHIVE_CLOSE_S: shards closed after that long without a lookup; archive_reopen_mutex_ serialises
-    // close and reopen (taken before archive_flush_mutex_ and archive_mutex_), the closed list and count change under
+    // GTA6RT_METAL_ARCHIVE_CLOSE_S: shards closed after that long without a lookup, once the world began (and that long
+    // after it); archive_reopen_mutex_ serialises close and reopen (taken before archive_flush_mutex_ and archive_mutex_), the closed list and count change under
     // archive_mutex_.
     std::mutex archive_reopen_mutex_;
     std::vector<std::string> archive_closed_files_;
     std::atomic<std::uint32_t> archive_closed_count_{0};
-    std::atomic<double> archive_last_lookup_{0};
+    std::atomic<double> archive_last_lookup_{0}, archive_world_t_{0};
     double archive_close_s_ = 0, archive_reopen_longest_ms_ = 0;
     std::uint64_t archive_closed_bytes_ = 0;
     std::uint32_t archive_closed_total_ = 0, archive_reopened_total_ = 0;
@@ -987,6 +987,7 @@ private:
 
 public:
     void set_archive_tag(const std::string& tag);
+    void note_world_entered();
     void set_compile_limits(std::uint32_t active, std::uint32_t background) { compiler_.set_limits(active, background); }
     // set_debug_buffer (metal_backend.h): set before the first command list is encoded, never changed after.
     void set_debug_buffer(id<MTLBuffer> buffer) { debug_buffer_ = buffer; }

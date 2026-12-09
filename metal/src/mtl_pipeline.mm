@@ -1677,7 +1677,12 @@ void MetalDevice::reopen_archive_shards() {
         archive_closed_bytes_ / 1048576.0, archive_reopened_total_, archive_reopen_longest_ms_);
 }
 
+void MetalDevice::note_world_entered() {
+    if (archive_close_s_ > 0) archive_world_t_.store(now_seconds());
+}
+
 void MetalDevice::close_idle_archive() {
+    if (archive_world_t_.load() <= 0) return;
     std::lock_guard reopen_lock(archive_reopen_mutex_);
     std::unique_lock flush_lock(archive_flush_mutex_, std::try_to_lock);
     if (!flush_lock.owns_lock()) return;
@@ -1685,7 +1690,8 @@ void MetalDevice::close_idle_archive() {
     {
         std::lock_guard lock(archive_mutex_);
         if (archive_closed_count_.load() || archive_shards_.empty() || archive_shards_.size() != archive_files_.size()) return;
-        if (now_seconds() - archive_last_lookup_.load() < archive_close_s_) return;
+        const double world_t = archive_world_t_.load();
+        if (world_t <= 0 || now_seconds() - std::max(archive_last_lookup_.load(), world_t) < archive_close_s_) return;
         std::uint64_t bytes = 0;
         for (const std::string& f : archive_files_) bytes += size_of(f);
         archive_closed_files_ = std::move(archive_files_);
@@ -2004,6 +2010,13 @@ bool set_pipeline_cache_tag(gpu::Device* device, const std::string& tag) {
     auto* d = dynamic_cast<MetalDevice*>(device);
     if (!d) return false;
     d->set_archive_tag(tag);
+    return true;
+}
+
+bool note_world_entered(gpu::Device* device) {
+    auto* d = dynamic_cast<MetalDevice*>(device);
+    if (!d) return false;
+    d->note_world_entered();
     return true;
 }
 
