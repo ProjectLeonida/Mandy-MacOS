@@ -953,6 +953,9 @@ private:
     // Shards (open_pipeline_cache): archive_mutex_ guards the lists and stats, archive_add_mutex_ the adds into the
     // writable archive_ (a seal takes both, briefly), archive_flush_mutex_ one flush at a time.
     NSArray* archive_lookup_locked() const;
+    void reopen_archive_shards();
+    void close_idle_archive();
+    void archive_close_loop();
     std::string next_shard_path_locked();
     template <class P, class Make, class Add>
     P archive_build(id descriptor, bool* hit, NSError** error, Make&& make, Add&& add);
@@ -967,6 +970,20 @@ private:
     std::uint32_t archive_seq_ = 0;
     PipelineCacheStats archive_stats_;
     bool archive_add_first_ = false;
+    // GTA6RT_METAL_ARCHIVE_CLOSE_S: shards closed after that long without a lookup; archive_reopen_mutex_ serialises
+    // close and reopen (taken before archive_flush_mutex_ and archive_mutex_), the closed list and count change under
+    // archive_mutex_.
+    std::mutex archive_reopen_mutex_;
+    std::vector<std::string> archive_closed_files_;
+    std::atomic<std::uint32_t> archive_closed_count_{0};
+    std::atomic<double> archive_last_lookup_{0};
+    double archive_close_s_ = 0, archive_reopen_longest_ms_ = 0;
+    std::uint64_t archive_closed_bytes_ = 0;
+    std::uint32_t archive_closed_total_ = 0, archive_reopened_total_ = 0;
+    std::thread archive_closer_;
+    std::mutex archive_closer_mutex_;
+    std::condition_variable archive_closer_cv_;
+    bool archive_closer_stop_ = false;
 
 public:
     void set_archive_tag(const std::string& tag);
