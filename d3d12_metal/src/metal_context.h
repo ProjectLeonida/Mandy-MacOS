@@ -460,6 +460,15 @@ public:
     // GTA6RT_METAL_SCENE_PIXELS_TSHARPS=1: a draw into the traced albedo target whose scissor and viewport hold a
     // traced pixel, in the traced frame, is noted with the T#s its shaders can sample; the report prints them for the
     // draws that changed a traced pixel's G-buffer.
+    // GTA6RT_METAL_SCENE_PIXELS_TSHARPS: what evaluating an unread slot's address and reading its words gives at
+    // report time (after the GPU ran the draw), through the layer's own GPU-address resolution.
+    struct TsharpReread {
+        bool address = false, have = false, mapped = false, cpu = false, written = false;
+        std::int64_t at = -1;
+        std::uint32_t lo = 0, hi = 0, off = 0, failed = 0;
+        std::uint64_t imm = 0;
+        std::array<std::uint32_t, 8> words{};
+    };
     struct TsharpSlot {
         std::uint32_t stage = 0, slot = 0;
         std::array<std::uint32_t, 8> words{};
@@ -467,6 +476,7 @@ public:
         bool cb_data = false;
         std::int64_t va = -1;
         std::uint32_t table = ~0u;
+        std::function<TsharpReread()> reread;
     };
     struct TsharpDraw {
         std::string pipeline;

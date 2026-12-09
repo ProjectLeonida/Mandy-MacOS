@@ -1104,6 +1104,7 @@ private:
                     t.have = draw_index::slot_key_at(slot, user, p.code_base, read, key, at);
                     t.va = at;
                     if (t.have) std::copy(key, key + 8, t.words.begin());
+                    else if (slot.block) t.reread = tsharp_reread(slot, user, p.code_base);
                     d.slots.push_back(t);
                 }
             }
@@ -1130,6 +1131,41 @@ private:
             }
         }
         s.note_tsharp_draw(std::move(d));
+    }
+    std::function<SceneProbe::TsharpReread()> tsharp_reread(const draw_index::Slot& slot, const std::uint32_t* user,
+                                                            std::uint64_t code_base) {
+        std::array<std::uint32_t, 32> ud;
+        std::copy(user, user + 32, ud.begin());
+        MetalContext* context = &context_;
+        return [slot, ud, code_base, context]() {
+            SceneProbe::TsharpReread r;
+            auto read = [&](std::uint64_t va, std::uint32_t* to, std::uint32_t words) {
+                const std::uint64_t bytes = 4ull * words;
+                std::uint64_t got = bytes, off = 0;
+                gpu::Buffer* b = nullptr;
+                if (!context->buffer_at(va, got, b, off) || !b || got < bytes || !b->cpu_pointer()) return false;
+                std::memcpy(to, static_cast<const std::uint8_t*>(b->cpu_pointer()) + off, std::size_t(bytes));
+                return true;
+            };
+            if (!draw_index::run(slot.progs[0], ud.data(), code_base, read, r.lo)) r.failed = 1;
+            else if (!draw_index::run(slot.progs[1], ud.data(), code_base, read, r.hi)) r.failed = 2;
+            else if (!draw_index::run(slot.progs[2], ud.data(), code_base, read, r.off)) r.failed = 3;
+            if (r.failed) return r;
+            r.imm = slot.imm;
+            r.at = draw_index::address(r.lo, r.hi, r.off, slot.imm);
+            r.address = r.at >= 0;
+            if (!r.address) return r;
+            std::uint64_t got = 4ull * slot.n, off = 0;
+            gpu::Buffer* b = nullptr;
+            r.mapped = context->buffer_at(std::uint64_t(r.at), got, b, off) && b && got >= 4ull * slot.n;
+            if (!r.mapped) return r;
+            r.written = draw_index::Written::get().overlaps(b, off, 4ull * slot.n);
+            r.cpu = b->cpu_pointer() != nullptr;
+            if (!r.cpu) return r;
+            r.have = read(std::uint64_t(r.at), r.words.data(), slot.n);
+            for (std::uint32_t i = slot.n; i < 8; ++i) r.words[i] = draw_index::kNone;
+            return r;
+        };
     }
     static Fate pipeline_fate(const gpu::Pipeline* pl, const char*& why) {
         if (!pl) return Fate::library_pending;

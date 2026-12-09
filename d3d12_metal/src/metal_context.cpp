@@ -1973,6 +1973,10 @@ void SceneProbe::pixel_tsharp_report(std::size_t p, const std::map<std::size_t, 
                 char b[96];
                 std::snprintf(b, sizeof b, "|%u.%u:%d", s.stage, s.slot, int(s.have));
                 sig += b;
+                if (!s.have && s.va >= 0) {
+                    std::snprintf(b, sizeof b, "@%lld", static_cast<long long>(s.va));
+                    sig += b;
+                }
                 for (std::uint32_t w : s.words) {
                     std::snprintf(b, sizeof b, " %x", w);
                     sig += b;
@@ -2018,19 +2022,48 @@ void SceneProbe::pixel_tsharp_report(std::size_t p, const std::map<std::size_t, 
         std::size_t lines = 0;
         for (const TsharpSlot& s : d.slots) {
             if (lines++ >= 64) break;
-            std::string heap = "-", state;
+            std::string heap = "-", state, from, tail;
             char head[160], words[96] = "unreadable";
-            if (s.have) {
-                std::snprintf(words, sizeof words, "%08x %08x %08x %08x %08x %08x %08x %08x", s.words[0], s.words[1], s.words[2],
-                              s.words[3], s.words[4], s.words[5], s.words[6], s.words[7]);
+            SceneProbe::TsharpSlot again;
+            const SceneProbe::TsharpSlot* use = &s;
+            if (!s.have && s.reread) {
+                const SceneProbe::TsharpReread r = s.reread();
+                char f[200];
+                tail = " (read at report)";
+                if (s.va >= 0) std::snprintf(f, sizeof f, " reads 0x%llx (address known at encode)", static_cast<unsigned long long>(s.va));
+                else if (r.address)
+                    std::snprintf(f, sizeof f, " reads 0x%llx (cb base lo %08x hi %08x + off %x + imm %llx, evaluated at report)",
+                                  static_cast<unsigned long long>(r.at), r.lo, r.hi, r.off, static_cast<unsigned long long>(r.imm));
+                else
+                    std::snprintf(f, sizeof f, " address not evaluable at report (%s)",
+                                  r.failed == 1 ? "lo program" : r.failed == 2 ? "hi program" : r.failed == 3 ? "off program" : "negative address");
+                from = f;
+                if (r.have) {
+                    again = s;
+                    again.have = true;
+                    again.words = r.words;
+                    again.va = r.at;
+                    use = &again;
+                    from += r.written ? ", a GPU command of the layer wrote the range" : ", no layer GPU write seen there";
+                } else if (r.address) {
+                    from += !r.mapped ? ", no layer buffer maps the address (not readable)"
+                            : !r.cpu  ? ", the buffer is not CPU-visible"
+                                      : ", read failed";
+                }
+            }
+            if (use->have) {
+                std::snprintf(words, sizeof words, "%08x %08x %08x %08x %08x %08x %08x %08x", use->words[0], use->words[1],
+                              use->words[2], use->words[3], use->words[4], use->words[5], use->words[6], use->words[7]);
                 char ck[128];
-                std::snprintf(ck, sizeof ck, "%s %lld", words, static_cast<long long>(s.va));
+                std::snprintf(ck, sizeof ck, "%s %lld", words, static_cast<long long>(use->va));
                 auto it = cache.find(ck);
                 if (it == cache.end())
-                    it = cache.emplace(ck, describe ? describe(s.words.data(), s.va, world)
+                    it = cache.emplace(ck, describe ? describe(use->words.data(), use->va, world)
                                                     : std::pair<std::string, std::string>("-", "no describer")).first;
                 heap = it->second.first;
                 state = it->second.second;
+            } else if (!tail.empty()) {
+                state = "T# words not readable at report";
             } else {
                 state = s.cb_data ? "not read at encode: its address goes through constant-buffer data, or the bytes were "
                                     "written by a GPU command"
@@ -2041,8 +2074,8 @@ void SceneProbe::pixel_tsharp_report(std::size_t p, const std::map<std::size_t, 
             else
                 std::snprintf(head, sizeof head, "t%u %s slot %u%s %s", s.slot, stages[s.stage < 5 ? s.stage : 0], s.slot,
                               s.cb_data ? " (cb data)" : "", heap.c_str());
-            std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u draw %s: %s T# %s -> %s\n", x, y, d.pipeline.c_str(), head,
-                         words, state.c_str());
+            std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u draw %s: %s%s T# %s -> %s%s\n", x, y, d.pipeline.c_str(),
+                         head, from.c_str(), words, state.c_str(), tail.c_str());
         }
         if (d.slots.size() > 64)
             std::fprintf(stderr, "[rt] d3d12-metal scene pixel %u,%u draw %s: %zu more T#s not listed\n", x, y,
