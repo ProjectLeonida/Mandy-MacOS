@@ -74,6 +74,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <unordered_map>
 #include <condition_variable>
 #include <bit>
 #include <cctype>
@@ -2107,6 +2108,9 @@ struct DeviceState {
     void title_texture_mapped(const void* resource, std::uint64_t address, void** slot = nullptr);
     void title_texture_unmapped(const void* resource, std::uint64_t address);  // the title wrote texels
     void title_texture_gone(const void* resource, std::uint64_t address);
+    // A registry pointer whose Resource was destructed (Resource::alive): logged rate-limited, counted.
+    void note_title_dead(const char* branch, std::uint64_t title, std::uint64_t key, int owned, const void* resource);
+    std::atomic<std::uint64_t> titles_dead{0}, title_gone_misses{0}, title_gone_absent{0};
     // Textures destroyed while their thread held title_texture_mutex (inside the registry, t_in_title_textures): a
     // descriptor it overwrote held the last reference. Their GPU placement is removed at once; title_texture_gone
     // cannot take the registry mutex again there (MSVC's
@@ -7741,6 +7745,7 @@ struct DeviceState {
     }
 
     TitleGpuPlacements<Resource> gpu_placements;  // descriptor_mutex
+    std::unordered_map<const void*, std::uint64_t> placement_keys;  // the key each placement was added under; descriptor_mutex
     std::map<std::uint64_t, const void*> images_by_address;  // a Resource
     // GTA6RT_METAL_TSHARP_TWINS: textures over a registered title texture's bytes in another format of the same block
     // size (the title reuses same-size slots), by title address; the registered one keeps images_by_address.
@@ -8582,6 +8587,9 @@ public:
     }
     const Resource* storage_image() const { return storage_; }
 
+    // Heuristic: a freed Resource whose memory was reused can read as alive, and one still being freed reads as dead.
+    bool alive() const { return liveness_.load(std::memory_order_acquire) == kAliveWord; }
+
     ~Resource() override {
         if (alias_watch_) device_.rt_alias.remove(this);
         {
@@ -8606,6 +8614,7 @@ public:
             storage_->Release();
         }
         if (title_texture_) device_.title_texture_gone(this, reinterpret_cast<std::uint64_t>(title_address_));
+        liveness_.store(kDeadWord, std::memory_order_release);
         if (indexed_bda_) device_.backing(indexed_bda_, desc_.Width, id(), false);
         if (aliased_) leonida::title_va_aliases().remove(va_, title_alias_);
         if (image_address_ && device_.image_owner(image_address_) == this) device_.forget_image(image_address_);
@@ -9786,6 +9795,8 @@ private:
     leonida::gpu::TextureDesc deferred_desc_{};
     const char* deferred_label_ = nullptr;
     VkDeviceSize deferred_bytes_ = 0;
+    static constexpr std::uint32_t kAliveWord = 0x4c495645u, kDeadWord = 0xdeadd3adu;
+    std::atomic<std::uint32_t> liveness_{kAliveWord};
     mutable std::mutex back_mutex_;
     mutable std::vector<PendingView> pending_views_;
     std::unique_ptr<leonida::gpu::Buffer> in_place_buffer_;
@@ -12082,27 +12093,71 @@ void DeviceState::title_texture_unmapped(const void* resource, std::uint64_t add
     }
 }
 
+void DeviceState::note_title_dead(const char* branch, std::uint64_t title, std::uint64_t key, int owned,
+                                  const void* resource) {
+    const std::uint64_t n = titles_dead.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || !(n & 1023))
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: title texture gone: %s title 0x%llx key 0x%llx owned %d resource %p count %llu\n",
+                     branch, static_cast<unsigned long long>(title), static_cast<unsigned long long>(key), owned, resource,
+                     static_cast<unsigned long long>(n));
+}
+
 void DeviceState::title_texture_gone(const void* resource, std::uint64_t address) {
-    if (t_in_title_textures) {  // this thread holds title_texture_mutex
-        {
-            // Never held here: ~Resource takes descriptor_mutex itself (image_owner, forget_image). The submit path
-            // reads gpu_placements under descriptor_mutex alone, so the placement must not outlive the resource.
-            std::lock_guard descriptors(descriptor_mutex);
-            gpu_placements.remove(address, resource);
+    const bool inside = t_in_title_textures;  // this thread holds title_texture_mutex
+    std::unique_lock<std::mutex> registry(title_texture_mutex, std::defer_lock);
+    if (!inside) registry.lock();
+    // A heuristic for a pointer that went into a registry under another key than the one ~Resource has: found by a
+    // scan, only after the lookup by key missed.
+    bool entry_hit = false;
+    std::uint64_t entry_key = address;
+    const auto it = title_textures.find(address);
+    if (it != title_textures.end() && it->second->resource == resource) {
+        entry_hit = true;
+    } else {
+        for (const auto& [key, t] : title_textures)
+            if (t->resource == resource) {
+                entry_key = key;
+                break;
+            }
+    }
+    bool placed = false;
+    std::uint64_t placement_key = address;
+    {
+        // Never held here: ~Resource takes descriptor_mutex itself (image_owner, forget_image). The submit path
+        // reads gpu_placements under descriptor_mutex alone, so the placement must not outlive the resource.
+        std::lock_guard descriptors(descriptor_mutex);
+        const auto at = placement_keys.find(resource);
+        if (at != placement_keys.end()) {
+            placed = true;
+            placement_key = at->second;
+            placement_keys.erase(at);
         }
-        const auto it = title_textures.find(address);
-        if (it != title_textures.end() && it->second->resource == resource) it->second->resource = nullptr;
-        titles_gone.push_back({resource, address});
+        gpu_placements.remove(address, resource);
+        if (placed && placement_key != address) gpu_placements.remove(placement_key, resource);
+    }
+    const bool entry_miss = !entry_hit && entry_key != address;
+    const bool placement_miss = placed && placement_key != address;
+    const bool absent = !entry_hit && !entry_miss && !placed;
+    if (entry_miss || placement_miss || absent) {
+        const std::uint64_t n = (absent ? title_gone_absent : title_gone_misses).fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= (absent ? 4 : 16) || (!absent && !(n & 255)))
+            std::fprintf(stderr,
+                         "[rt] d3d12-metal: title texture gone: miss key 0x%llx entry key 0x%llx placement key 0x%llx "
+                         "resource %p %s count %llu\n",
+                         static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(entry_miss ? entry_key : 0),
+                         static_cast<unsigned long long>(placement_miss ? placement_key : 0), resource,
+                         absent ? "found nowhere" : "found under another key", static_cast<unsigned long long>(n));
+    }
+    const auto found = entry_hit ? it : title_textures.find(entry_key);
+    if (inside) {
+        if (found != title_textures.end() && found->second->resource == resource) found->second->resource = nullptr;
+        titles_gone.push_back({resource, found != title_textures.end() ? found->first : address});
         titles_gone_pending.store(true, std::memory_order_release);
         return;
     }
-    std::lock_guard lock(title_texture_mutex);
-    {
-        std::lock_guard descriptors(descriptor_mutex);
-        gpu_placements.remove(address, resource);
-    }
-    const auto it = title_textures.find(address);
-    if (it != title_textures.end() && it->second->resource == resource) title_textures.erase(it);
+    if (found != title_textures.end() && found->second->resource == resource) title_textures.erase(found);
 }
 
 void DeviceState::drain_titles_gone() {
@@ -12345,7 +12400,9 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
                 found = device.images_by_address.find(other);
         const Resource* owner = found == device.images_by_address.end()
                                     ? nullptr : static_cast<const Resource*>(found->second);
-        const auto matches = [&](const Resource& r) { return TitleGpuPlacements<Resource>::matches(image, r.desc()); };
+        const auto matches = [&](const Resource& r) {
+            return r.alive() && TitleGpuPlacements<Resource>::matches(image, r.desc());
+        };
         if (!owner || !matches(*owner)) {
             const auto alias = leonida::title_gpu_views::other_view(image.address);
             if (auto* candidate = device.gpu_placements.find(image.address, alias, matches)) owner = candidate;
@@ -14491,7 +14548,14 @@ public:
         if (it == state_.title_textures.end())
             it = state_.title_textures.find(leonida::title_gpu_views::other_view(address));
         Resource* candidate = matching_gpu_placement(d, address, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        if (!candidate && it != state_.title_textures.end() && !it->second->owned) candidate = it->second->resource;
+        if (!candidate && it != state_.title_textures.end() && !it->second->owned && it->second->resource) {
+            if (it->second->resource->alive()) {
+                candidate = it->second->resource;
+            } else {
+                state_.note_title_dead("entry", address, it->first, it->second->owned, it->second->resource);
+                it->second->resource = nullptr;
+            }
+        }
         if (!candidate) return false;
         Resource& r = *candidate;
         const auto& rd = r.desc();
@@ -14561,6 +14625,7 @@ public:
             if (entry->gpu_written && !(address & 0xff) && texture->image_address() != address) {
                 std::lock_guard descriptors(state_.descriptor_mutex);
                 state_.gpu_placements.add(address, texture);
+                state_.placement_keys[texture] = address;
             }
             if (entry->layout_known) {
                 entry->span = entry->layout.layout.size;
@@ -15513,9 +15578,22 @@ private:
     Resource* matching_gpu_placement(const rt::xg_xs::ResourceDesc& d, std::uint64_t address,
                                      D3D12_RESOURCE_FLAGS required = D3D12_RESOURCE_FLAG_NONE) {
         std::lock_guard descriptors(state_.descriptor_mutex);
-        return state_.gpu_placements.find(address, leonida::title_gpu_views::other_view(address), [&](const Resource& r) {
+        std::vector<Resource*> dead;
+        const std::uint64_t alias = leonida::title_gpu_views::other_view(address);
+        Resource* found = state_.gpu_placements.find(address, alias, [&](const Resource& r) {
+            if (!r.alive()) {
+                dead.push_back(const_cast<Resource*>(&r));
+                return false;
+            }
             return (r.desc().Flags & required) == required && TitleGpuPlacements<Resource>::matches(d, r);
         });
+        for (Resource* r : dead) {
+            state_.note_title_dead("gpu placement", address, address, -1, r);
+            state_.gpu_placements.remove(address, r);
+            if (alias) state_.gpu_placements.remove(alias, r);
+            state_.placement_keys.erase(r);
+        }
+        return found;
     }
 
     bool place_title_view(const rt::xg_xs::ResourceDesc& d, const std::array<std::uint32_t, 14>& words,
@@ -15531,6 +15609,11 @@ private:
         const auto it = textures.find(address);
         // An entry without a resource is one destroyed inside the registry, waiting for drain_titles_gone.
         TitleTexture* t = it == textures.end() || !it->second->resource ? nullptr : it->second.get();
+        if (t && !t->resource->alive()) {
+            state_.note_title_dead("entry", address, it->first, t->owned, t->resource);
+            t->resource = nullptr;
+            return refuse_title_view("texture gone", d, address);
+        }
         if (!t || !TitleGpuPlacements<Resource>::matches(d, *t->resource)) {
             if (Resource* gpu = matching_gpu_placement(d, address)) {
                 ++title_stats_.of_slot133;
