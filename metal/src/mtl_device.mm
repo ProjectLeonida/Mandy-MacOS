@@ -125,19 +125,33 @@ kernel void gta6rt_indirect_count(device const uint* args [[buffer(0)]], device 
     for (uint w = 0; w < p.words; ++w)
         out[i * p.words + w] = i < n ? args[p.src_word + i * p.stride_words + w] : 0u;
 }
+inline void gta6rt_watch_note(device atomic_uint* dbg, uint seq, uint i, uint x, uint y, uint z, uint flags) {
+    const uint s = atomic_fetch_add_explicit(&dbg[4096], 1u, memory_order_relaxed);
+    device atomic_uint* r = dbg + 4100u + (s & 255u) * 8u;
+    atomic_store_explicit(r + 0u, seq, memory_order_relaxed);
+    atomic_store_explicit(r + 1u, i, memory_order_relaxed);
+    atomic_store_explicit(r + 2u, x, memory_order_relaxed);
+    atomic_store_explicit(r + 3u, y, memory_order_relaxed);
+    atomic_store_explicit(r + 4u, z, memory_order_relaxed);
+    atomic_store_explicit(r + 5u, flags, memory_order_relaxed);
+}
 struct RectIndirectParams { uint src_word; uint stride_words; uint max_count; uint count_word; uint has_count;
                             uint indexed; uint index_bytes; uint params_stride_words; uint params_word;
-                            uint strides[8]; };
+                            uint strides[8]; uint seq; uint watch; uint limit; uint debug; };
 kernel void gta6rt_rect_indirect(device const uint* args [[buffer(0)]], device const uint* count [[buffer(1)]],
                                  device uint* out [[buffer(2)]], constant RectIndirectParams& p [[buffer(3)]],
-                                 uint i [[thread_position_in_grid]]) {
+                                 device atomic_uint* dbg [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.max_count) return;
     const uint n = p.has_count != 0u ? min(count[p.count_word], p.max_count) : p.max_count;
     device const uint* a = args + p.src_word + i * p.stride_words;
-    const uint vertices = i < n ? a[0] : 0u;
+    const uint inst = i < n ? a[1] : 0u;
+    if (p.debug != 0u && p.watch != 0u && i < n && inst >= p.watch)
+        gta6rt_watch_note(dbg, p.seq, i, a[0], inst, 0u, p.limit != 0u && inst > p.limit ? 3u : 2u);
+    const bool drop = p.limit != 0u && inst > p.limit;
+    const uint vertices = i < n && !drop ? a[0] : 0u;
     device uint* draw = out + i * 4u;
     draw[0] = vertices / 3u * 6u;
-    draw[1] = i < n ? a[1] : 0u;
+    draw[1] = drop ? 0u : inst;
     draw[2] = 0u;
     draw[3] = i < n ? (p.indexed != 0u ? a[4] : a[3]) : 0u;
     device uint* w = out + p.params_word + i * p.params_stride_words;
@@ -147,7 +161,7 @@ kernel void gta6rt_rect_indirect(device const uint* args [[buffer(0)]], device c
     w[3] = draw[3];
     for (uint k = 0; k < 8u; ++k) w[4u + k] = p.strides[k];
 }
-struct IndirectGroupsParams { uint stride_words; uint max_count; uint count_word; uint has_count; uint mesh; uint mesh_max; uint cs_max; uint debug; };
+struct IndirectGroupsParams { uint stride_words; uint max_count; uint count_word; uint has_count; uint mesh; uint mesh_max; uint cs_max; uint debug; uint seq; uint watch; };
 kernel void gta6rt_indirect_groups(device const uint* args [[buffer(0)]], device const uint* count [[buffer(1)]],
                                    device uint* out [[buffer(2)]], constant IndirectGroupsParams& p [[buffer(3)]],
                                    device atomic_uint* dbg [[buffer(4)]], uint i [[thread_position_in_grid]]) {
@@ -159,6 +173,8 @@ kernel void gta6rt_indirect_groups(device const uint* args [[buffer(0)]], device
     const ulong groups = ulong(g.x) * ulong(g.y) * ulong(g.z);
     const bool legal = p.mesh != 0u ? g.x <= 65535u && g.y <= 65535u && g.z <= 65535u && groups <= ulong(p.mesh_max)
                                     : groups <= ulong(p.cs_max);
+    if (p.debug != 0u && p.watch != 0u && i < n && groups >= ulong(p.watch))
+        gta6rt_watch_note(dbg, p.seq, i, g.x, g.y, g.z, legal ? 0u : 1u);
     if (!legal) g = uint3(0u);
     out[i * 3u + 0u] = g.x;
     out[i * 3u + 1u] = g.y;
