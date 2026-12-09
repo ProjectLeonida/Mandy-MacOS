@@ -732,6 +732,83 @@ static double slow_command_buffer_ms() {
 // that ends in a GPU timeout has its culprit in the log even when the process does not survive the timeout. A command
 // buffer that waits on another queue's event counts as running too (the line says so).
 namespace {
+// GTA6RT_METAL_INDIRECT_WATCH=N (needs GTA6RT_METAL_GPU_DEBUG=1; 1 means 16384): the indirect pre-passes note every
+// compute or mesh record with at least N groups and every rect-list record with at least N instances into a ring in
+// the GPU debug buffer (words 4096..6147, a 256-entry ring), with the pre-pass sequence number; names are kept here.
+// The in-flight watch prints the ring at the over-budget warning and at the abort, so the record that made a command
+// buffer long is named with its pipeline. GTA6RT_METAL_INDIRECT_RECT_LIMIT=N (default 0, off): rect-list records with
+// more than N instances are zeroed, like compute and mesh records past their limits.
+id<MTLBuffer> g_watch_buffer = nil;
+std::atomic<std::uint32_t> g_watch_seq{0};
+std::mutex g_watch_mutex;
+std::string g_watch_names[1024];
+
+std::uint32_t indirect_watch_limit() {
+    static const std::uint32_t v = [] {
+        const char* e = std::getenv("GTA6RT_METAL_INDIRECT_WATCH");
+        if (!e || !*e) return std::uint32_t(0);
+        const unsigned long n = std::strtoul(e, nullptr, 0);
+        return std::uint32_t(n == 1 ? 16384 : n);
+    }();
+    return v;
+}
+
+std::uint32_t indirect_rect_limit() {
+    static const std::uint32_t v = [] {
+        const char* e = std::getenv("GTA6RT_METAL_INDIRECT_RECT_LIMIT");
+        return std::uint32_t(e && *e ? std::strtoul(e, nullptr, 0) : 0);
+    }();
+    return v;
+}
+
+std::uint32_t watch_name(const std::string& name) {
+    const std::uint32_t seq = ++g_watch_seq;
+    std::lock_guard lock(g_watch_mutex);
+    g_watch_names[seq & 1023u] = name.empty() ? std::string("(unlabelled)") : name;
+    return seq;
+}
+
+std::string indirect_watch_report() {
+    id<MTLBuffer> b = g_watch_buffer;
+    if (!b || !indirect_watch_limit()) return {};
+    const volatile std::uint32_t* w = static_cast<const volatile std::uint32_t*>([b contents]);
+    const std::uint32_t total = w[4096];
+    char text[160];
+    std::snprintf(text, sizeof text, "indirect watch (>= %u): %u records so far, ring of the last %u", indirect_watch_limit(),
+                  total, std::min<std::uint32_t>(total, 256));
+    std::string out = text;
+    struct Agg {
+        unsigned long long biggest = 0;
+        std::uint32_t hits = 0, newest = 0, x = 0, y = 0, z = 0, flags = 0, record = 0;
+    };
+    std::map<std::string, Agg> by_name;
+    for (std::uint32_t slot = 0; slot < std::min<std::uint32_t>(total, 256); ++slot) {
+        const volatile std::uint32_t* r = w + 4100 + slot * 8;
+        const std::uint32_t seq = r[0], flags = r[5];
+        std::string name;
+        {
+            std::lock_guard lock(g_watch_mutex);
+            name = g_watch_names[seq & 1023u];
+        }
+        const unsigned long long size = flags >= 2 ? r[3] : (unsigned long long)r[2] * r[3] * r[4];
+        Agg& a = by_name[name + (flags >= 2 ? " (rect-list instances)" : "")];
+        ++a.hits;
+        a.newest = std::max(a.newest, seq);
+        if (size >= a.biggest) a.biggest = size, a.x = r[2], a.y = r[3], a.z = r[4], a.flags = flags, a.record = r[1];
+    }
+    std::vector<std::pair<std::string, Agg>> rows(by_name.begin(), by_name.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& l, const auto& r) { return l.second.biggest > r.second.biggest; });
+    for (std::size_t k = 0; k < rows.size() && k < 8; ++k) {
+        const Agg& a = rows[k].second;
+        std::snprintf(text, sizeof text, "; %s: %u records, largest %u x %u x %u at record %u (%s), newest pre-pass #%u",
+                      rows[k].first.c_str(), a.hits, a.x, a.y, a.z, a.record,
+                      a.flags == 1 ? "past the limit, zeroed" : a.flags == 3 ? "past the rect limit, zeroed" : "launched",
+                      a.newest);
+        out += text;
+    }
+    return out;
+}
+
 class InFlight {
 public:
     static InFlight& get() {
@@ -815,11 +892,13 @@ private:
                     log("command buffer %llu has run %.0f ms without completing, past GTA6RT_METAL_CB_ABORT_MS %.0f: "
                         "ending the process before the GPU watchdog does: %s",
                         (unsigned long long)key.second, ms, abort_ms_, e.summary.c_str());
+                    if (indirect_watch_limit()) log("%s", indirect_watch_report().c_str());
                     std::fflush(stderr);
                     std::_Exit(5);
                 }
                 if (e.told || ms < budget_ms_ || e.summary.empty()) continue;
                 e.told = true;
+                if (indirect_watch_limit() && over_ < 64) log("%s", indirect_watch_report().c_str());
                 if (++over_ <= 64)
                     log("command buffer %llu has run %.0f ms without completing (budget %.0f ms; or it waits on another "
                         "queue), %zu behind it: %s",
@@ -1054,6 +1133,7 @@ bool set_debug_buffer(gpu::Device* device, gpu::Buffer* buffer) {
     auto* d = dynamic_cast<MetalDevice*>(device);
     if (!d) return false;
     d->set_debug_buffer(buffer ? static_cast<MetalBuffer*>(buffer)->mtl() : nil);
+    g_watch_buffer = d->debug_buffer();
     return true;
 }
 
@@ -1859,7 +1939,7 @@ private:
     bool needs_prepass(const Cmd& c) const;
     Prepared run_prepass(const Cmd& c);
     Prepared count_prepass(const IndirectDesc& d);
-    Prepared groups_prepass(const IndirectDesc& d);
+    Prepared groups_prepass(const IndirectDesc& d, const std::string& label = std::string());
     Prepared rect_indirect_prepass(const IndirectDesc& d, const DrawState& s);
     void indirect_rect(const CmdIndirect& c, MetalRenderPipeline* p);
     Prepared quad_prepass(const CmdDraw& d, const DrawState& s, bool* ok);
@@ -3132,7 +3212,7 @@ Prepared Encoder::run_prepass(const Cmd& c) {
         return quad_prepass(*d, *d->state, &ok);
     }
     const CmdIndirect& i = std::get<CmdIndirect>(c);
-    if (i.desc.kind == IndirectKind::dispatch_mesh) return groups_prepass(i.desc);
+    if (i.desc.kind == IndirectKind::dispatch_mesh) return groups_prepass(i.desc, i.state && i.state->mesh ? i.state->mesh->label_text : std::string());
     if (i.state && i.state->topology == topology::rect_list) return rect_indirect_prepass(i.desc, *i.state);
     return count_prepass(i.desc);
 }
@@ -3150,7 +3230,7 @@ static bool indirect_limits() {
     return on;
 }
 
-Prepared Encoder::groups_prepass(const IndirectDesc& d) {
+Prepared Encoder::groups_prepass(const IndirectDesc& d, const std::string& label) {
     if (!indirect_limits()) return d.count_buffer ? count_prepass(d) : Prepared{};
     Prepared out;
     id<MTLComputePipelineState> k = d_->builtin_kernel("gta6rt_indirect_groups");
@@ -3170,9 +3250,13 @@ Prepared Encoder::groups_prepass(const IndirectDesc& d) {
     }();
     id<MTLBuffer> dbg = d_->debug_buffer();
     struct {
-        std::uint32_t stride_words, max_count, count_word, has_count, mesh, mesh_max, cs_max, debug;
+        std::uint32_t stride_words, max_count, count_word, has_count, mesh, mesh_max, cs_max, debug, seq, watch;
     } params{d.stride / 4, d.max_count, 0, d.count_buffer ? 1u : 0u, d.kind == IndirectKind::dispatch_mesh ? 1u : 0u,
-             mesh_max, cs_max, dbg ? 1u : 0u};
+             mesh_max, cs_max, dbg ? 1u : 0u, 0u, 0u};
+    if (dbg && indirect_watch_limit()) {
+        params.watch = indirect_watch_limit();
+        params.seq = watch_name(label);
+    }
     id<MTLComputeCommandEncoder> e = compute();
     auto* args = static_cast<MetalBuffer*>(d.arguments);
     auto* count = static_cast<MetalBuffer*>(d.count_buffer);
@@ -3205,6 +3289,7 @@ Prepared Encoder::rect_indirect_prepass(const IndirectDesc& d, const DrawState& 
         std::uint32_t src_word, stride_words, max_count, count_word, has_count, indexed, index_bytes, params_stride_words;
         std::uint32_t params_word;
         std::uint32_t strides[8];
+        std::uint32_t seq, watch, limit, debug;
     } params{};
     params.params_word = std::uint32_t(params_at / 4);
     params.stride_words = d.stride / 4;
@@ -3214,6 +3299,13 @@ Prepared Encoder::rect_indirect_prepass(const IndirectDesc& d, const DrawState& 
     params.index_bytes = s.index.format == format::r32_uint ? 4u : 2u;
     params.params_stride_words = kRectParamsStride / 4;
     for (std::uint32_t slot = 0; slot < 8; ++slot) params.strides[slot] = s.vertex_buffers[slot].stride;
+    id<MTLBuffer> dbg = d_->debug_buffer();
+    params.limit = indirect_rect_limit();
+    if (dbg && indirect_watch_limit()) {
+        params.debug = 1u;
+        params.watch = indirect_watch_limit();
+        params.seq = watch_name(s.pipeline ? s.pipeline->label_text : std::string());
+    }
     id<MTLComputeCommandEncoder> e = compute();
     auto* args = static_cast<MetalBuffer*>(d.arguments);
     auto* count = static_cast<MetalBuffer*>(d.count_buffer);
@@ -3223,6 +3315,7 @@ Prepared Encoder::rect_indirect_prepass(const IndirectDesc& d, const DrawState& 
     [e setBuffer:count ? count->mtl() : args->mtl() offset:count ? d.count_offset : 0 atIndex:1];
     [e setBuffer:out.buffer offset:out.offset atIndex:2];
     [e setBytes:&params length:sizeof(params) atIndex:3];
+    [e setBuffer:dbg ? dbg : out.buffer offset:dbg ? 0 : out.offset atIndex:4];
     [e dispatchThreads:MTLSizeMake(d.max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<std::uint32_t>(64, d.max_count), 1, 1)];
     d_->counters().indirect_prepasses++;
     return out;
@@ -3713,7 +3806,7 @@ void Encoder::indirect(const CmdIndirect& c) {
             return;
         }
         if (d.count_buffer || indirect_limits()) {
-            const Prepared pr = indirect_limits() ? groups_prepass(d) : count_prepass(d);
+            const Prepared pr = indirect_limits() ? groups_prepass(d, p->label_text) : count_prepass(d);
             if (!pr.buffer) {
                 status_ = Status::invalid_argument;
                 return;
