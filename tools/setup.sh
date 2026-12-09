@@ -118,7 +118,7 @@ prep="$port/build/setup-cache-x86_64/prepare_shaders"
 defaults="$port/d3d12_metal/tools/default_overlays.txt"
 
 find_py() {
-    for c in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
+    for c in python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
         for d in /opt/homebrew/bin /usr/local/bin ""; do
             p="$d/$c"; [ -z "$d" ] && p="$(command -v "$c" 2>/dev/null)"
             [ -n "$p" ] && [ -x "$p" ] && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null && { echo "$p"; return; }

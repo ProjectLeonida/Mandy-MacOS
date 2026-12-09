@@ -53,7 +53,7 @@ PROBE = os.path.join(TREE, "probe", "gta6rt_sstruct_probe")
 SLOT = os.path.join(HERE, "tmem_slot.sh")
 INPUTS = os.path.join(PORT, "build", "mspeed-x86_64", "inputs")
 MY_INPUTS = os.path.join(TREE, "inputs")
-PY = "/opt/homebrew/bin/python3.14"
+PY = PD.newest_python()
 
 
 PARTS = {"": DISASM, "library": os.path.join(PD.shader_work(), "library", "disasm")}

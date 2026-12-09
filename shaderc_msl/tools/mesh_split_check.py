@@ -24,7 +24,7 @@ CORPUS = port_defaults.shader_work()
 TRANSLATOR = os.path.join(os.environ.get("GTA6RT_TRANSLATOR_TOOLS") or os.path.join(HERE, "..", "..", "shaders_vk", "translator", "tools"),
                           "rdna2spirv.py")
 RUN = os.path.join(HERE, "..", "..", "build", "shaderc_msl", "bin2", "mesh_run")
-PY314 = os.environ.get("GTA6RT_MAKE_GAME_PYTHON") or "/opt/homebrew/bin/python3.14"
+PY314 = os.environ.get("GTA6RT_MAKE_GAME_PYTHON") or port_defaults.newest_python()
 
 
 def gta6rt_running():
