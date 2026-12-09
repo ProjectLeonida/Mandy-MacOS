@@ -89,8 +89,13 @@ struct MetalBinding {
 
 // A pipeline whose Metal object is made at first use: `ensure(owner)` (the PSO) makes it and registers it again
 // with the pipeline set; false while it cannot be drawn with yet.
+inline std::uint32_t pipeline_use_clock_ms() {
+    return std::uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 struct MetalComputePipeline {
     gpu::ComputePipeline* pipeline = nullptr;
+    std::atomic<std::uint32_t>* used = nullptr;
     std::uint64_t code_base = 0;
     const char* name = "";
     void* owner = nullptr;
@@ -100,6 +105,7 @@ struct MetalComputePipeline {
 
 struct MetalGraphicsPipeline {
     gpu::RenderPipeline* render = nullptr;
+    std::atomic<std::uint32_t>* used = nullptr;
     gpu::MeshPipeline* mesh = nullptr;
     bool split = false;  // mesh: the split64 route (object stage + 64-vertex-chunk mesh stage)
     // The rectangle-list variant (topology type rectangle, vertex-stage expansion) of a triangle PSO the title draws
