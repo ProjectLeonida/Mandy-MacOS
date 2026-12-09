@@ -7783,7 +7783,8 @@ struct DeviceState {
     // the levels its T#s or views name (Device::retire_used_span). 2: also, the T#s a retirement erases are logged here
     // and every resource heap sweeps its slots for them (sweep_retired_tsharps), queueing each one found for a retry,
     // where it finds the texture now at its address or gets one made (make_orphan_textures); this also wakes T#s the
-    // title no longer samples.
+    // title no longer samples. GTA6RT_METAL_TITLE_RETIRE_REQUEUE=1: the logging and sweep of 2 without the overlap
+    // test of 1 (retired textures go as before).
     static int retire_used_level() {
         static const int level = [] {
             const char* v = std::getenv("GTA6RT_METAL_TITLE_RETIRE_USED");
@@ -7792,7 +7793,13 @@ struct DeviceState {
         return level;
     }
     static bool retire_used_on() { return retire_used_level() > 0; }
-    static bool retire_requeue_on() { return retire_used_level() > 1; }
+    static bool retire_requeue_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_RETIRE_REQUEUE");
+            return retire_used_level() > 1 || (v && *v && std::strcmp(v, "0") != 0);
+        }();
+        return on;
+    }
     // GTA6RT_METAL_RETIRE_CENSUS=1 (off): diagnostics only, a line every 10 s (retire_census_report).
     static bool retire_census_on() {
         static const bool on = [] {
