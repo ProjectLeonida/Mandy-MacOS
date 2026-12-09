@@ -2110,7 +2110,7 @@ struct DeviceState {
     void title_texture_gone(const void* resource, std::uint64_t address);
     // A registry pointer whose Resource was destructed (Resource::alive): logged rate-limited, counted.
     void note_title_dead(const char* branch, std::uint64_t title, std::uint64_t key, int owned, const void* resource);
-    std::atomic<std::uint64_t> titles_dead{0}, title_gone_misses{0}, title_gone_absent{0};
+    std::atomic<std::uint64_t> titles_dead{0}, title_gone_misses{0}, title_gone_absent{0}, title_gone_scans{0};
     // Textures destroyed while their thread held title_texture_mutex (inside the registry, t_in_title_textures): a
     // descriptor it overwrote held the last reference. Their GPU placement is removed at once; title_texture_gone
     // cannot take the registry mutex again there (MSVC's
@@ -12114,7 +12114,7 @@ void DeviceState::title_texture_gone(const void* resource, std::uint64_t address
     const auto it = title_textures.find(address);
     if (it != title_textures.end() && it->second->resource == resource) {
         entry_hit = true;
-    } else {
+    } else if (title_gone_scans.fetch_add(1, std::memory_order_relaxed) < 256) {  // bounded: a scan holds the mutex
         for (const auto& [key, t] : title_textures)
             if (t->resource == resource) {
                 entry_key = key;
@@ -14553,6 +14553,8 @@ public:
                 candidate = it->second->resource;
             } else {
                 state_.note_title_dead("entry", address, it->first, it->second->owned, it->second->resource);
+                state_.titles_gone.push_back({it->second->resource, it->first});
+                state_.titles_gone_pending.store(true, std::memory_order_release);
                 it->second->resource = nullptr;
             }
         }
@@ -15609,10 +15611,12 @@ private:
         const auto it = textures.find(address);
         // An entry without a resource is one destroyed inside the registry, waiting for drain_titles_gone.
         TitleTexture* t = it == textures.end() || !it->second->resource ? nullptr : it->second.get();
-        if (t && !t->resource->alive()) {
+        if (t && !t->resource->alive()) {  // dropped like one destroyed inside the registry; a placement may still serve
             state_.note_title_dead("entry", address, it->first, t->owned, t->resource);
+            state_.titles_gone.push_back({t->resource, it->first});
+            state_.titles_gone_pending.store(true, std::memory_order_release);
             t->resource = nullptr;
-            return refuse_title_view("texture gone", d, address);
+            t = nullptr;
         }
         if (!t || !TitleGpuPlacements<Resource>::matches(d, *t->resource)) {
             if (Resource* gpu = matching_gpu_placement(d, address)) {
