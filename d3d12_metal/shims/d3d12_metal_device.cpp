@@ -2115,6 +2115,10 @@ struct DeviceState {
     std::vector<std::pair<const void*, std::uint64_t>> titles_gone;
     std::atomic<bool> titles_gone_pending{false};
     void drain_titles_gone();
+    // GTA6RT_METAL_FILL_TSHARP_RETRY_LATER: bytes charged to the T# fill budget for textures that left the registry or
+    // were retired, taken back by the registry pass (Device::tsharp_retry_drain). Callers hold title_texture_mutex.
+    std::atomic<std::uint64_t> tsharp_returned{0};
+    void tsharp_give_back(TitleTexture& t);
 
     // Windows of the title's own memory in the GPU address arena (src/title_va_alias.h, docs/d3d12_vulkan.md
     // section 3.3 "Title-chosen addresses"): a root view or buffer V# that names the title's memory outside any
@@ -12002,6 +12006,7 @@ struct TitleTexture {
     std::uint32_t resident_mip = 0;  // the first level whose bytes are mapped (a texture streamed in part)
     std::uint32_t base_floor = 0;    // a T#-made texture: the T#'s BASE_LEVEL (the levels above are not the title's)
     bool base_floor_made = false;    // made from a title-built T# (make_orphan_textures)
+    std::uint64_t tsharp_charged = 0;  // bytes charged to tsharp_fill_bytes_ for it (only with FILL_TSHARP_RETRY_LATER)
     std::uint64_t twin_of = 0;       // a format twin (GTA6RT_METAL_TSHARP_TWINS): the registered texture's address
     std::uint64_t twin_base_fills = 0;  // the registered texture's fills when the twin was last filled
     std::uint32_t view_base = ~0u;   // the lowest first level its slot-70 views named (GTA6RT_METAL_TITLE_RETIRE_USED)
@@ -12082,6 +12087,11 @@ void DeviceState::title_texture_unmapped(const void* resource, std::uint64_t add
     }
 }
 
+void DeviceState::tsharp_give_back(TitleTexture& t) {
+    if (const std::uint64_t charged = std::exchange(t.tsharp_charged, 0))
+        tsharp_returned.fetch_add(charged, std::memory_order_relaxed);
+}
+
 void DeviceState::title_texture_gone(const void* resource, std::uint64_t address) {
     if (t_in_title_textures) {  // this thread holds title_texture_mutex
         {
@@ -12091,7 +12101,10 @@ void DeviceState::title_texture_gone(const void* resource, std::uint64_t address
             gpu_placements.remove(address, resource);
         }
         const auto it = title_textures.find(address);
-        if (it != title_textures.end() && it->second->resource == resource) it->second->resource = nullptr;
+        if (it != title_textures.end() && it->second->resource == resource) {
+            tsharp_give_back(*it->second);
+            it->second->resource = nullptr;
+        }
         titles_gone.push_back({resource, address});
         titles_gone_pending.store(true, std::memory_order_release);
         return;
@@ -12102,7 +12115,10 @@ void DeviceState::title_texture_gone(const void* resource, std::uint64_t address
         gpu_placements.remove(address, resource);
     }
     const auto it = title_textures.find(address);
-    if (it != title_textures.end() && it->second->resource == resource) title_textures.erase(it);
+    if (it != title_textures.end() && it->second->resource == resource) {
+        tsharp_give_back(*it->second);
+        title_textures.erase(it);
+    }
 }
 
 void DeviceState::drain_titles_gone() {
@@ -12110,7 +12126,10 @@ void DeviceState::drain_titles_gone() {
     std::lock_guard lock(title_texture_mutex);
     for (const auto& [resource, address] : titles_gone) {
         const auto it = title_textures.find(address);
-        if (it != title_textures.end() && !it->second->resource) title_textures.erase(it);
+        if (it != title_textures.end() && !it->second->resource) {
+            tsharp_give_back(*it->second);
+            title_textures.erase(it);
+        }
     }
     titles_gone.clear();
     titles_gone_pending.store(false, std::memory_order_release);
@@ -14580,6 +14599,7 @@ public:
             retire_overlapped_title_textures(address, entry->span, "a slot-133 texture");
             if (entry->gpu_written) texture->note_title_pages(entry->cpu, entry->span);
             auto& slot = state_.title_textures[address];
+            if (slot) state_.tsharp_give_back(*slot);
             if (slot && slot->owned) retire_title_texture(*slot);
             max_title_span_ = std::max(max_title_span_, entry->span);
             slot = std::move(entry);
@@ -14686,7 +14706,10 @@ public:
         // erased by drain_titles_gone after the pass. Every walk below visits a snapshot, never an iterator into the
         // registry, and skips an entry without a resource.
         const auto entries = leonida::title_texture_snapshot(state_.title_textures);
-        if (fill_tsharp_textures()) take_tsharp_wanted();
+        if (fill_tsharp_textures()) {
+            take_tsharp_wanted();
+            if (tsharp_retry_on()) tsharp_retry_drain();
+        }
         if (tsharp_textures_on()) {
             if (tsharp_worker_on()) kick_tsharp_builder();
             else make_orphan_textures();
@@ -15690,6 +15713,8 @@ private:
         }
         retire_overlapped_title_textures(address, span, "an image made for a slot-70 view");
         max_title_span_ = std::max(max_title_span_, span);
+        if (const auto old = state_.title_textures.find(address); old != state_.title_textures.end() && old->second)
+            state_.tsharp_give_back(*old->second);
         state_.title_textures[address] = std::move(entry);
         if (title_fill_async() && !t->memory.pending()) queue_title_fill(address);
         return t;
@@ -15744,6 +15769,7 @@ private:
 
     // overlapped: retired by retire_overlapped_title_textures (DeviceState::forget_retired_image).
     void retire_title_texture(TitleTexture& t, bool overlapped = false) {
+        state_.tsharp_give_back(t);
         if (!t.owned || !t.resource) return;
         // Its T#s leave the hash table now (a later texture at the address takes them over); the image itself goes
         // once every queue completed what it had submitted by now.
@@ -15927,6 +15953,7 @@ private:
             }
             t.over_budget = true;
             t.stale = false;
+            state_.tsharp_give_back(t);
             return false;
         }
         title_back_bytes_ += t.unbound_bytes;
@@ -16020,6 +16047,7 @@ private:
                 }
                 t.over_budget = true;
                 t.stale = false;
+                state_.tsharp_give_back(t);
                 return 0;
             }
             if (!t.back_bytes) {
@@ -16180,6 +16208,158 @@ private:
             return (v && *v ? std::strtoull(v, nullptr, 10) : 3072ull) << 20;
         }();
         return bytes;
+    }
+
+
+    // GTA6RT_METAL_FILL_TSHARP_RETRY_LATER=1 (off): a named texture refused for the fill budget is kept (address, bytes,
+    // first and last time named) instead of dropped, the budget counts the bytes of live filled textures (a retired or
+    // destroyed texture gives its charge back), and the pass fills waiting textures at a token-bucket rate
+    // (GTA6RT_METAL_FILL_TSHARP_RETRY_LATER_MBPS, 32 MiB/s) while the live bytes fit the cap and the process footprint
+    // is under 7/8 of GTA6RT_METAL_FOOTPRINT_CAP_MB. Textures a shader view names go first, then the most recently
+    // named. GTA6RT_METAL_FILL_TSHARP_RETRY_LATER_MAX (8192): most waiting. Under title_texture_mutex.
+    static bool tsharp_retry_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_FILL_TSHARP_RETRY_LATER");
+            return v && *v == '1';
+        }();
+        return on;
+    }
+    static std::uint64_t tsharp_retry_setting(const char* name, std::uint64_t fallback) {
+        const char* v = std::getenv(name);
+        return v && *v ? std::strtoull(v, nullptr, 10) : fallback;
+    }
+    struct TsharpRetry {
+        std::uint64_t bytes = 0;
+        std::chrono::steady_clock::time_point first, named;
+    };
+    std::map<std::uint64_t, TsharpRetry> tsharp_retry_;
+    std::uint64_t tsharp_retry_drained_ = 0, tsharp_retry_drained_bytes_ = 0, tsharp_given_back_ = 0;
+    std::uint64_t tsharp_retry_held_ = 0, tsharp_retry_evicted_ = 0;
+    double tsharp_retry_tokens_ = 0;
+    std::chrono::steady_clock::time_point tsharp_retry_step_{}, tsharp_retry_logged_{}, tsharp_footprint_at_{};
+    std::uint64_t tsharp_footprint_ = 0;
+
+    void tsharp_retry_note(std::uint64_t address, std::uint64_t bytes) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto [it, fresh] = tsharp_retry_.try_emplace(address);
+        it->second.bytes = bytes;
+        it->second.named = now;
+        if (!fresh) return;
+        it->second.first = now;
+        static const std::size_t cap = std::size_t(std::max<std::uint64_t>(
+            16, tsharp_retry_setting("GTA6RT_METAL_FILL_TSHARP_RETRY_LATER_MAX", 8192)));
+        if (tsharp_retry_.size() <= cap) return;
+        std::vector<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>> by_age;
+        by_age.reserve(tsharp_retry_.size());
+        for (const auto& [a, r] : tsharp_retry_) by_age.emplace_back(r.named, a);
+        const std::size_t drop = std::max<std::size_t>(1, by_age.size() / 8);
+        std::nth_element(by_age.begin(), by_age.begin() + std::ptrdiff_t(drop), by_age.end());
+        for (std::size_t i = 0; i < drop; ++i) tsharp_retry_.erase(by_age[i].second);
+        tsharp_retry_evicted_ += drop;
+    }
+
+    void tsharp_charge_note(std::uint64_t address, TitleTexture& t, std::uint64_t bytes) {
+        if (t.tsharp_charged) tsharp_fill_bytes_ -= std::min(tsharp_fill_bytes_, t.tsharp_charged);
+        t.tsharp_charged = bytes;
+        tsharp_retry_.erase(address);
+    }
+
+    bool tsharp_footprint_held() {
+        static const std::uint64_t cap = tsharp_retry_setting("GTA6RT_METAL_FOOTPRINT_CAP_MB", 16384) << 20;
+        if (!cap) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - tsharp_footprint_at_ >= std::chrono::seconds(1)) {
+            tsharp_footprint_at_ = now;
+            tsharp_footprint_ = state_.gpu->memory_budget().process_footprint;
+        }
+        return tsharp_footprint_ * 8 >= cap * 7;
+    }
+
+    void tsharp_retry_log(std::chrono::steady_clock::time_point now) {
+        if (now - tsharp_retry_logged_ < std::chrono::seconds(10)) return;
+        tsharp_retry_logged_ = now;
+        std::uint64_t waiting = 0;
+        for (const auto& [a, r] : tsharp_retry_) waiting += r.bytes;
+        const auto mib = [](std::uint64_t b) { return double(b) / 1048576.0; };
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: fill retry: waiting %zu (%.0f MiB), filled %llu (%.0f MiB), given back %.0f MiB, "
+                     "live %.0f of %.0f MiB, held by footprint %llu\n",
+                     tsharp_retry_.size(), mib(waiting), static_cast<unsigned long long>(tsharp_retry_drained_),
+                     mib(tsharp_retry_drained_bytes_), mib(tsharp_given_back_), mib(tsharp_fill_bytes_),
+                     mib(tsharp_fill_budget()), static_cast<unsigned long long>(tsharp_retry_held_));
+    }
+
+    // Once a pass, caller holds title_texture_mutex. Marks at most a few waiting textures stale exactly as
+    // take_tsharp_wanted does; the visit loop and the T# worker fill them as before.
+    void tsharp_retry_drain() {
+        using clock = std::chrono::steady_clock;
+        const auto now = clock::now();
+        if (const std::uint64_t back = state_.tsharp_returned.exchange(0, std::memory_order_relaxed)) {
+            tsharp_given_back_ += back;
+            tsharp_fill_bytes_ -= std::min(tsharp_fill_bytes_, back);
+        }
+        tsharp_retry_log(now);
+        if (tsharp_retry_.empty() || now - tsharp_retry_step_ < std::chrono::milliseconds(100)) return;
+        static const double rate =
+            double(tsharp_retry_setting("GTA6RT_METAL_FILL_TSHARP_RETRY_LATER_MBPS", 32)) * 1048576.0;
+        const double dt = std::chrono::duration<double>(now - tsharp_retry_step_).count();
+        tsharp_retry_step_ = now;
+        tsharp_retry_tokens_ = std::min(rate * 2.0, tsharp_retry_tokens_ + rate * dt);
+        const std::uint64_t budget = tsharp_fill_budget();
+
+        struct Candidate {
+            int tier;
+            clock::time_point named, first;
+            std::uint64_t address;
+        };
+        std::vector<Candidate> candidates;
+        for (auto it = tsharp_retry_.begin(); it != tsharp_retry_.end();) {
+            const auto entry = state_.title_textures.find(it->first);
+            if (entry == state_.title_textures.end() || !entry->second->resource) {
+                it = tsharp_retry_.erase(it);
+                continue;
+            }
+            TitleTexture& t = *entry->second;
+            if (t.gpu_written || !t.layout_known || t.over_budget || t.stale || !t.resource->unbound_bytes()) {
+                it = tsharp_retry_.erase(it);
+                continue;
+            }
+            candidates.push_back({t.resource->shader_views() ? 0 : 1, it->second.named, it->second.first, it->first});
+            ++it;
+        }
+        const std::size_t top = std::min<std::size_t>(candidates.size(), 64);
+        std::partial_sort(candidates.begin(), candidates.begin() + std::ptrdiff_t(top), candidates.end(),
+                          [](const Candidate& a, const Candidate& b) {
+                              if (a.tier != b.tier) return a.tier < b.tier;
+                              if (a.named != b.named) return a.named > b.named;
+                              return a.first < b.first;
+                          });
+        static const std::size_t max_textures = std::size_t(tsharp_retry_setting("GTA6RT_METAL_FILL_TSHARP_RETRY_LATER_PASS", 4));
+        static const std::uint64_t max_pass_bytes = std::uint64_t(16) << 20;
+        std::size_t acted = 0;
+        std::uint64_t pass_bytes = 0;
+        for (std::size_t i = 0; i < top && acted < max_textures && pass_bytes < max_pass_bytes && tsharp_retry_tokens_ > 0;
+             ++i) {
+            const auto entry = state_.title_textures.find(candidates[i].address);
+            TitleTexture& t = *entry->second;
+            const std::uint64_t full = t.resource->unbound_bytes();
+            const std::uint64_t bytes = t.resident_mip ? t.resource->levels_bytes(t.resident_mip) : full;
+            if (tsharp_fill_bytes_ + bytes > budget) continue;
+            if (tsharp_footprint_held()) {
+                ++tsharp_retry_held_;
+                break;
+            }
+            t.stale = true;
+            tsharp_fill_bytes_ += bytes;
+            tsharp_charge_note(entry->first, t, bytes);
+            ++tsharp_fill_queued_;
+            ++tsharp_fill_by_layout_[t.layout_from_xg ? 1 : t.layout_guessed ? 2 : 0];
+            ++tsharp_retry_drained_;
+            tsharp_retry_drained_bytes_ += bytes;
+            tsharp_retry_tokens_ -= double(bytes);
+            pass_bytes += bytes;
+            ++acted;
+        }
     }
 
     std::uint64_t orphan_made_ = 0, orphan_bytes_ = 0, orphan_replaced_ = 0, orphan_passes_cut_ = 0;  // likewise
@@ -16731,6 +16911,7 @@ private:
                     t.stale = true;  // its first fill is the T# texture worker's (visit leaves it)
                     tsharp_fill_queue_.push_back(it->first);
                     ++tsharp_fill_queued_;
+                    if (tsharp_retry_on()) tsharp_retry_.erase(it->first);
                     continue;
                 }
                 const std::uint64_t bytes = full && t.resident_mip ? t.resource->levels_bytes(t.resident_mip) : full;
@@ -16738,16 +16919,21 @@ private:
                     t.memory.retry();
                     t.stale = true;
                     ++tsharp_regrow_;
+                    if (tsharp_retry_on()) tsharp_retry_.erase(it->first);
                     continue;
                 }
                 if (t.gpu_written) skip = "GPU-written";
                 else if (!t.layout_known) skip = "layout unknown";
                 else if (!full) skip = "has its Metal texture";
                 else if (t.stale) skip = "already stale";
-                else if (tsharp_fill_bytes_ + bytes > tsharp_fill_budget()) skip = "over the budget";
+                else if (tsharp_fill_bytes_ + bytes > tsharp_fill_budget()) {
+                    skip = "over the budget";
+                    if (tsharp_retry_on()) tsharp_retry_note(it->first, bytes);
+                }
                 if (!skip) {
                     t.stale = true;
                     tsharp_fill_bytes_ += bytes;
+                    if (tsharp_retry_on()) tsharp_charge_note(it->first, t, bytes);
                     ++tsharp_fill_queued_;
                     ++tsharp_fill_by_layout_[t.layout_from_xg ? 1 : t.layout_guessed ? 2 : 0];
                     continue;
