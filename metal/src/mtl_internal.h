@@ -988,6 +988,7 @@ private:
 public:
     void set_archive_tag(const std::string& tag);
     void note_world_entered();
+    void archive_close_counts(std::uint32_t* now, std::uint32_t* closed, std::uint32_t* reopened);
     void set_compile_limits(std::uint32_t active, std::uint32_t background) { compiler_.set_limits(active, background); }
     // set_debug_buffer (metal_backend.h): set before the first command list is encoded, never changed after.
     void set_debug_buffer(id<MTLBuffer> buffer) { debug_buffer_ = buffer; }

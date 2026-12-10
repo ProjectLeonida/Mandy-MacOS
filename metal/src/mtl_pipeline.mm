@@ -1681,6 +1681,13 @@ void MetalDevice::note_world_entered() {
     if (archive_close_s_ > 0) archive_world_t_.store(now_seconds());
 }
 
+void MetalDevice::archive_close_counts(std::uint32_t* now, std::uint32_t* closed, std::uint32_t* reopened) {
+    std::lock_guard lock(archive_reopen_mutex_);
+    *now = archive_closed_count_.load();
+    *closed = archive_closed_total_;
+    *reopened = archive_reopened_total_;
+}
+
 void MetalDevice::close_idle_archive() {
     if (archive_world_t_.load() <= 0) return;
     std::lock_guard reopen_lock(archive_reopen_mutex_);
@@ -2017,6 +2024,13 @@ bool note_world_entered(gpu::Device* device) {
     auto* d = dynamic_cast<MetalDevice*>(device);
     if (!d) return false;
     d->note_world_entered();
+    return true;
+}
+
+bool archive_close_stats(gpu::Device* device, ArchiveCloseStats* out) {
+    auto* d = dynamic_cast<MetalDevice*>(device);
+    if (!d || !out) return false;
+    d->archive_close_counts(&out->closed_now, &out->closed_total, &out->reopened_total);
     return true;
 }
 

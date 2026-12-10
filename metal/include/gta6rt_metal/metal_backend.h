@@ -28,6 +28,12 @@ bool set_pipeline_cache_tag(gpu::Device* device, const std::string& tag);
 // The player is in the world: GTA6RT_METAL_ARCHIVE_CLOSE_S only closes idle archive shards from here on.
 bool note_world_entered(gpu::Device* device);
 
+struct ArchiveCloseStats {
+    std::uint32_t closed_now = 0, closed_total = 0, reopened_total = 0;
+};
+// Tests: shards closed now, and closed and reopened since the device was created.
+bool archive_close_stats(gpu::Device* device, ArchiveCloseStats* out);
+
 // A window whose content view is a CAMetalLayer, for tests and for hosts without their own window layer.
 // Created on the main thread; visible=false gives a layer without a window.
 class Window {
