@@ -390,7 +390,7 @@ class Analysis:
         return r == "exec" or r in self._after.get(id(ins), ())
 
 
-def analyse(blocks, succ, lane_masks, wave64=True):
+def _solve(blocks, succ, lane_masks, wave64):
     _, _, either = LM.analyse(blocks, succ, include_either=True, wave64=wave64)
     an = Analysis(lane_masks, either)
     an._after = {}
@@ -403,7 +403,6 @@ def analyse(blocks, succ, lane_masks, wave64=True):
     if n:
         entry[0] = State(lu={"exec"} | set(range(128)) | {"vcc"}, full={"exec"})
     work = [0] if n else []
-    seen = set()
     while work:
         b = work.pop()
         st = entry[b].copy()
@@ -414,13 +413,56 @@ def analyse(blocks, succ, lane_masks, wave64=True):
             if entry[s] is None or m.key() != entry[s].key():
                 entry[s] = m
                 work.append(s)
-        seen.add(b)
     an.votes.clear()
     an.rfl.clear()
-    for b in range(n):
+    return an, entry
+
+
+def analyse(blocks, succ, lane_masks, wave64=True):
+    an, entry = _solve(blocks, succ, lane_masks, wave64)
+    for b in range(len(blocks)):
         if entry[b] is None:
             continue
         st = entry[b].copy()
         for ins in blocks[b]:
             an.step(st, ins)
     return {"votes": an.votes, "rfl": an.rfl}
+
+
+EXEC_WRITERS = ("s_mov_b", "s_and_b", "s_or_b", "s_xor_b", "s_andn2_b", "s_orn2_b", "s_nand_b", "s_nor_b",
+                "s_xnor_b", "s_not_b", "s_cselect_b", "v_cmp")
+UNMODELLED = ("s_movrel", "s_setpc", "s_swappc", "s_rfe")
+
+
+def _names_exec_dest(ins):
+    a = ins["args"]
+    return bool(a) and a[0].get("k") == "special" and a[0].get("t", "").startswith("exec")
+
+
+def exec_full(blocks, succ, lane_masks, wave64=True):
+    """Instructions (as id(ins)) that run with EXEC known to have every lane set: the shader entry, until the
+    first write that narrows EXEC, and after each write that sets it back (s_mov_b64 exec, -1, or a copy of a
+    register that was saved from a full EXEC along every path, s_or_b64 exec, exec, <such a register>).
+    The same dataflow as analyse(), reading its `full` fact before each instruction; the entry state is the
+    one analyse() assumes (EXEC full), so the caller must be translating whole waves. Empty when anything
+    writes EXEC or a possibly saved EXEC in a way the dataflow does not model."""
+    if not wave64:
+        return frozenset()
+    for blk in blocks:
+        for ins in blk:
+            op = base_op(ins["op"])
+            if op.startswith(UNMODELLED):
+                return frozenset()
+            if _names_exec_dest(ins) and not op.startswith(EXEC_WRITERS):
+                return frozenset()
+    an, entry = _solve(blocks, succ, lane_masks, wave64)
+    out = set()
+    for b in range(len(blocks)):
+        if entry[b] is None:
+            continue
+        st = entry[b].copy()
+        for ins in blocks[b]:
+            if "exec" in st.full:
+                out.add(id(ins))
+            an.step(st, ins)
+    return frozenset(out)
