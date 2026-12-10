@@ -333,6 +333,121 @@ void phase_async(Device& dev, Device& single, std::vector<Pair>& pairs, std::map
     CHECK(after.completed[0] >= 2, "first-scene compiles counted (%llu)", (unsigned long long)after.completed[0]);
 }
 
+void draw_once(Device& dev, RenderPipeline* pso, const RootLayout* root, const Shader& ps) {
+    auto q = dev.create_queue(QueueType::direct, "close");
+    TextureDesc td;
+    td.format = format::r8g8b8a8_unorm;
+    td.width = td.height = 64;
+    td.usage = usage::render_target;
+    auto rt = dev.create_texture(td);
+    auto vb = dev.create_buffer({4096, MemoryKind::upload, usage::vertex, "zero vertices"});
+    std::memset(vb->cpu_pointer(), 0, 4096);
+    std::vector<std::unique_ptr<DescriptorHeap>> tables;
+    auto list = dev.create_command_list(QueueType::direct);
+    TargetView v{rt.get(), 0, 0, 0};
+    list->set_render_targets(std::span<const TargetView>(&v, 1), nullptr);
+    list->set_pipeline(pso);
+    list->set_root_layout(root);
+    for (std::uint32_t b : ps.bindings) {
+        tables.push_back(dev.create_descriptor_heap({b == 1 ? DescriptorKind::sampler : b == 2 ? DescriptorKind::buffer
+                                                                                                : DescriptorKind::texture,
+                                                     16, "empty"}));
+        list->set_descriptor_table(b, tables.back().get());
+    }
+    VertexBufferView vv{vb->gpu_va(), 4096, 64};
+    list->set_vertex_buffers(0, std::span<const VertexBufferView>(&vv, 1));
+    list->set_topology(topology::triangle_list);
+    list->draw(3, 1, 0, 0);
+    list->close();
+    CommandList* ls[] = {list.get()};
+    const auto s0 = dev.stats();
+    CHECK(q->execute(ls) == Status::ok, "execute a pipeline served from a reopened shard");
+    CHECK(q->wait_idle(10'000'000'000ull) == Status::ok, "queue idle");
+    const auto s1 = dev.stats();
+    CHECK(s1.draws_skipped_not_ready == s0.draws_skipped_not_ready, "the draw was not skipped");
+}
+
+void phase_close(const char* dir, std::vector<Pair>& pairs, std::map<std::string, Shader>& shaders) {
+    std::filesystem::remove_all(dir);
+    std::string err;
+    PipelineCacheDesc cd;
+    cd.directory = dir;
+    cd.translator_version = kTranslator;
+    CHECK(pairs.size() >= 3, "manifest has at least three pairs");
+    if (pairs.size() < 3) return;
+    const std::size_t picks[3] = {pairs.size() - 1, 0, 1};
+    const Pair& target = pairs.back();
+    unsetenv("GTA6RT_METAL_ARCHIVE_CLOSE_S");
+    {
+        auto dev = gta6rt::metal::create_device();
+        CHECK(dev, "create device");
+        if (!dev) return;
+        CHECK(dev->open_pipeline_cache(cd, &err) == Status::ok, "open cache: %s", err.c_str());
+        auto root = split_root(*dev);
+        for (std::size_t pick : picks) {
+            const Pair& p = pairs[pick];
+            auto vl = dev->create_library_msl(test::read_file(shaders[p.vs].split), MslOptions{}, &err);
+            auto pl = dev->create_library_msl(test::read_file(shaders[p.ps].split), MslOptions{}, &err);
+            CHECK(vl && pl, "%s libraries: %s", p.label.c_str(), err.c_str());
+            if (!vl || !pl) return;
+            auto pso = dev->create_render_pipeline(pair_desc(shaders[p.vs], shaders[p.ps], vl.get(), pl.get(), root.get(), format::r8g8b8a8_unorm));
+            CHECK(pso->status() == Status::ok, "%s pipeline: %s", p.label.c_str(), pso->error().c_str());
+            CHECK(dev->flush_pipeline_cache(&err) == Status::ok, "flush: %s", err.c_str());
+        }
+        const PipelineCacheStats st = dev->pipeline_cache_stats();
+        CHECK(st.shards == 3 && st.added == 3, "three shards written (%u shards, %llu added)", st.shards,
+              (unsigned long long)st.added);
+    }
+
+    setenv("GTA6RT_METAL_ARCHIVE_CLOSE_S", "1", 1);
+    auto dev = gta6rt::metal::create_device();
+    CHECK(dev, "create device");
+    if (!dev) return;
+    CHECK(dev->open_pipeline_cache(cd, &err) == Status::ok, "reopen cache: %s", err.c_str());
+    const std::uint32_t shards = dev->pipeline_cache_stats().shards;
+    CHECK(shards == 3, "three shards loaded (%u)", shards);
+    gta6rt::metal::ArchiveCloseStats cs;
+    CHECK(gta6rt::metal::archive_close_stats(dev.get(), &cs), "close stats");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    CHECK(gta6rt::metal::archive_close_stats(dev.get(), &cs) && cs.closed_now == 0 && cs.closed_total == 0,
+          "nothing closed before the world was entered (%u now, %u total)", cs.closed_now, cs.closed_total);
+
+    CHECK(gta6rt::metal::note_world_entered(dev.get()), "note_world_entered");
+    const auto t0 = std::chrono::steady_clock::now();
+    while (since(t0) < 8.0) {
+        gta6rt::metal::archive_close_stats(dev.get(), &cs);
+        if (cs.closed_now) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::printf("archive close: %u shards closed %.2f s after world entry\n", cs.closed_now, since(t0));
+    CHECK(cs.closed_now == shards && cs.closed_total == shards, "every shard closed (%u now, %u total)", cs.closed_now,
+          cs.closed_total);
+    CHECK(cs.reopened_total == 0, "nothing reopened yet");
+
+    const PipelineCacheStats before = dev->pipeline_cache_stats();
+    auto root = split_root(*dev);
+    auto vl = dev->create_library_msl(test::read_file(shaders[target.vs].split), MslOptions{}, &err);
+    auto pl = dev->create_library_msl(test::read_file(shaders[target.ps].split), MslOptions{}, &err);
+    CHECK(vl && pl, "%s libraries: %s", target.label.c_str(), err.c_str());
+    if (!vl || !pl) return;
+    auto pso = dev->create_render_pipeline(pair_desc(shaders[target.vs], shaders[target.ps], vl.get(), pl.get(), root.get(), format::r8g8b8a8_unorm));
+    CHECK(pso->status() == Status::ok, "%s pipeline: %s", target.label.c_str(), pso->error().c_str());
+    gta6rt::metal::archive_close_stats(dev.get(), &cs);
+    const PipelineCacheStats after = dev->pipeline_cache_stats();
+    std::printf("archive close: reopened %u, from archive %d, hits %llu -> %llu\n", cs.reopened_total, pso->from_archive(),
+                (unsigned long long)before.hits, (unsigned long long)after.hits);
+    CHECK(cs.closed_now == 0 && cs.reopened_total == shards, "shards reopened by the lookup (%u now closed, %u reopened)",
+          cs.closed_now, cs.reopened_total);
+    const char* sv = std::getenv("MTL_SHADER_VALIDATION");
+    if (!(sv && *sv && *sv != '0')) {
+        CHECK(pso->from_archive(), "pipeline served from the reopened archive");
+        CHECK(after.hits == before.hits + 1, "archive hit counted");
+    }
+    draw_once(*dev, pso.get(), root.get(), shaders[target.ps]);
+    std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -348,6 +463,10 @@ int main(int argc, char** argv) {
     if (manifest.empty() || !load(manifest.c_str(), pairs, shaders)) {
         std::printf("SKIP: no manifest\n");
         return 77;
+    }
+    if (phase == "close") {
+        phase_close(dir.c_str(), pairs, shaders);
+        return test::finish("metal_archive_close");
     }
     auto dev = gta6rt::metal::create_device();
     if (!dev) return 1;

@@ -1095,6 +1095,7 @@ private:
             unsupported("Dispatch with an unknown compute pipeline");
             return Fate::pso_unknown;
         }
+        if (p.used) p.used->store(pipeline_use_clock_ms(), std::memory_order_relaxed);
         if (forced_skip(p.name)) return Fate::compiling;
         if (p.refused) {
             why = p.name;
@@ -1850,6 +1851,7 @@ private:
             unsupported("draw with an unknown graphics pipeline");
             return Fate::pso_unknown;
         }
+        if (p.used) p.used->store(pipeline_use_clock_ms(), std::memory_order_relaxed);
         if (p.refused) {
             why = p.name;
             return Fate::pso_refused;

@@ -74,6 +74,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <unordered_map>
 #include <condition_variable>
 #include <bit>
 #include <cctype>
@@ -1724,6 +1725,11 @@ struct DeviceState {
             return true;
         });
     }
+    // GTA6RT_METAL_PCACHE_RELEASE_DEMAND_S: pipelines taken off their PSO wait here until the queues reach the marks
+    // taken after the PSO's registry entry stopped naming them.
+    std::mutex pso_graveyard_mutex;  // leaf
+    std::vector<std::pair<std::vector<std::pair<leonida::gpu::Fence*, std::uint64_t>>, std::vector<std::shared_ptr<void>>>>
+        pso_graveyard;
     std::mutex host_window_mutex;  // leaf
     std::map<std::uintptr_t, std::pair<std::uint64_t, double>> host_window_ranges;  // base -> (bytes, made at s)
     std::atomic<std::uint64_t> uploads{0}, upload_bytes{0}, zeroed_textures{0};
@@ -2107,6 +2113,9 @@ struct DeviceState {
     void title_texture_mapped(const void* resource, std::uint64_t address, void** slot = nullptr);
     void title_texture_unmapped(const void* resource, std::uint64_t address);  // the title wrote texels
     void title_texture_gone(const void* resource, std::uint64_t address);
+    // A registry pointer whose Resource was destructed (Resource::alive): logged rate-limited, counted.
+    void note_title_dead(const char* branch, std::uint64_t title, std::uint64_t key, int owned, const void* resource);
+    std::atomic<std::uint64_t> titles_dead{0}, title_gone_misses{0}, title_gone_absent{0}, title_gone_scans{0};
     // Textures destroyed while their thread held title_texture_mutex (inside the registry, t_in_title_textures): a
     // descriptor it overwrote held the last reference. Their GPU placement is removed at once; title_texture_gone
     // cannot take the registry mutex again there (MSVC's
@@ -7741,6 +7750,7 @@ struct DeviceState {
     }
 
     TitleGpuPlacements<Resource> gpu_placements;  // descriptor_mutex
+    std::unordered_map<const void*, std::uint64_t> placement_keys;  // the key each placement was added under; descriptor_mutex
     std::map<std::uint64_t, const void*> images_by_address;  // a Resource
     // GTA6RT_METAL_TSHARP_TWINS: textures over a registered title texture's bytes in another format of the same block
     // size (the title reuses same-size slots), by title address; the registered one keeps images_by_address.
@@ -8589,6 +8599,9 @@ public:
     }
     const Resource* storage_image() const { return storage_; }
 
+    // Heuristic: a freed Resource whose memory was reused can read as alive, and one still being freed reads as dead.
+    bool alive() const { return liveness_.load(std::memory_order_acquire) == kAliveWord; }
+
     ~Resource() override {
         if (alias_watch_) device_.rt_alias.remove(this);
         {
@@ -8613,6 +8626,7 @@ public:
             storage_->Release();
         }
         if (title_texture_) device_.title_texture_gone(this, reinterpret_cast<std::uint64_t>(title_address_));
+        liveness_.store(kDeadWord, std::memory_order_release);
         if (indexed_bda_) device_.backing(indexed_bda_, desc_.Width, id(), false);
         if (aliased_) leonida::title_va_aliases().remove(va_, title_alias_);
         if (image_address_ && device_.image_owner(image_address_) == this) device_.forget_image(image_address_);
@@ -9793,6 +9807,8 @@ private:
     leonida::gpu::TextureDesc deferred_desc_{};
     const char* deferred_label_ = nullptr;
     VkDeviceSize deferred_bytes_ = 0;
+    static constexpr std::uint32_t kAliveWord = 0x4c495645u, kDeadWord = 0xdeadd3adu;
+    std::atomic<std::uint32_t> liveness_{kAliveWord};
     mutable std::mutex back_mutex_;
     mutable std::vector<PendingView> pending_views_;
     std::unique_ptr<leonida::gpu::Buffer> in_place_buffer_;
@@ -10686,6 +10702,11 @@ public:
     static constexpr GUID kTag{0x8d2f6c14, 0xb0e7, 0x4a93, {0x9c, 0x58, 0x1f, 0x4a, 0x7e, 0x3b, 0x6d, 0x20}};
     explicit PipelineState(DeviceState& device) : device_(device) {
         ++live_pipeline_state_count;
+        if (demand_release_s() > 0) {
+            std::lock_guard lock(demand_mutex());
+            demand_list().push_back(this);
+            demand_listed_ = true;
+        }
         if (!malloc_cut_on()) {
             render_desc();
             mesh_desc();
@@ -10694,6 +10715,10 @@ public:
     }
 
     ~PipelineState() override {
+        if (demand_listed_) {
+            std::lock_guard lock(demand_mutex());
+            std::erase(demand_list(), this);
+        }
         if (probed_) {
             std::lock_guard lock(probe_mutex());
             std::erase(probes(), this);
@@ -11052,6 +11077,7 @@ public:
         entry.name = label_.c_str();
         entry.owner = this;
         entry.ensure = &PipelineState::ensure_built_thunk;
+        entry.used = used_slot();
         device_.context->add_graphics_pipeline(id(), entry);
         registered_ = true;
         is_graphics_ = true;
@@ -11128,6 +11154,7 @@ public:
         e.name = label_.c_str();
         e.owner = this;
         e.ensure = &PipelineState::ensure_built_thunk;
+        e.used = used_slot();
         device_.context->add_pipeline(id(), e);
         registered_ = true;
         is_graphics_ = false;
@@ -11139,6 +11166,128 @@ public:
     // libraries are loaded from the store (or their build is queued), and the Metal pipeline is created to compile on
     // the backend's threads. False while there is nothing to draw with yet (the draw is skipped and counted).
     static bool ensure_built_thunk(void* self) { return static_cast<PipelineState*>(self)->ensure_built(); }
+
+    // GTA6RT_METAL_PCACHE_RELEASE_DEMAND_S=<s> (off): a pipeline made at first use that no replay has named for that
+    // many seconds is taken off its PSO and freed once the queues reach the marks taken after its registry entry
+    // stopped naming it; the entry goes back to its unbuilt form, so the next replay that names the PSO builds it
+    // again through ensure_built (an archive lookup or a compile).
+    static double demand_release_s() {
+        static const double v = [] {
+            const char* e = std::getenv("GTA6RT_METAL_PCACHE_RELEASE_DEMAND_S");
+            return e && *e ? std::atof(e) : 0.0;
+        }();
+        return v;
+    }
+    struct DemandStats {
+        std::atomic<std::uint64_t> remade{0};
+    };
+    static DemandStats& demand_stats() {
+        static DemandStats s;
+        return s;
+    }
+    static std::mutex& demand_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::vector<PipelineState*>& demand_list() {
+        static std::vector<PipelineState*> v;
+        return v;
+    }
+    std::atomic<std::uint32_t>* used_slot() { return demand_release_s() > 0 ? &used_ms_ : nullptr; }
+
+    bool demand_release(std::uint32_t now_ms, std::uint32_t idle_ms, std::vector<std::shared_ptr<void>>& retired) {
+        namespace gpu = leonida::gpu;
+        std::unique_lock lock(build_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || !built_ || failed_ || probed_ || native_owner_ || !registered_ || unregistered_) return false;
+        if (std::uint32_t(now_ms - used_ms_.load(std::memory_order_relaxed)) < idle_ms) return false;
+        const bool compute = stage_kinds_[0][0] == 'c';
+        const gpu::Pipeline* main = compute ? static_cast<const gpu::Pipeline*>(compute_pipeline_.get())
+                                    : mesh_pipeline_ ? static_cast<const gpu::Pipeline*>(mesh_pso_.get())
+                                                     : static_cast<const gpu::Pipeline*>(render_pipeline_.get());
+        if (!main || main->state() != gpu::PipelineState::ready) return false;
+        if (rect_pipeline_ && rect_pipeline_->state() != gpu::PipelineState::ready) return false;
+        if (compute) {
+            leonida::MetalComputePipeline e;
+            e.code_base = code_base_;
+            e.name = label_.c_str();
+            e.owner = this;
+            e.ensure = &PipelineState::ensure_built_thunk;
+            e.used = used_slot();
+            device_.context->add_pipeline(id(), e);
+        } else {
+            leonida::MetalGraphicsPipeline e;
+            e.code_base = code_base_;
+            e.topology_type = topology_type_;
+            e.name = label_.c_str();
+            e.owner = this;
+            e.ensure = &PipelineState::ensure_built_thunk;
+            e.used = used_slot();
+            device_.context->add_graphics_pipeline(id(), e);
+        }
+        gta6rt::pcache::forget(this);
+        if (compute_pipeline_) retired.push_back(std::shared_ptr<gpu::ComputePipeline>(std::move(compute_pipeline_)));
+        if (mesh_pso_) retired.push_back(std::shared_ptr<gpu::MeshPipeline>(std::move(mesh_pso_)));
+        if (render_pipeline_) retired.push_back(std::shared_ptr<gpu::RenderPipeline>(std::move(render_pipeline_)));
+        if (rect_pipeline_) retired.push_back(std::shared_ptr<gpu::RenderPipeline>(std::move(rect_pipeline_)));
+        built_ = false;
+        released_ = true;
+        return true;
+    }
+
+    // From the present thread's refresh, at most every max(2, s / 5) seconds.
+    static void demand_release_pass(DeviceState& dev) {
+        const double idle_s = demand_release_s();
+        if (idle_s <= 0 || !dev.context || !dev.gpu) return;
+        using clock = std::chrono::steady_clock;
+        struct Pass {
+            std::mutex m;
+            clock::time_point last_pass{}, last_log{};
+            std::uint64_t released = 0;
+            double freed_mib = 0;
+        };
+        static Pass pass;
+        std::unique_lock lock(pass.m, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        const auto now = clock::now();
+        if (pass.last_log == clock::time_point{}) pass.last_log = now;
+        if (now - pass.last_pass < std::chrono::duration<double>(std::max(2.0, idle_s / 5))) return;
+        pass.last_pass = now;
+        std::vector<std::shared_ptr<void>> retired;
+        const std::uint32_t now_ms = leonida::pipeline_use_clock_ms();
+        const std::uint32_t idle_ms = std::uint32_t(std::min(idle_s * 1000.0, 4.0e9));
+        std::uint64_t n = 0;
+        {
+            std::lock_guard list_lock(demand_mutex());
+            for (PipelineState* p : demand_list())
+                if (p->demand_release(now_ms, idle_ms, retired)) ++n;
+        }
+        std::vector<std::vector<std::shared_ptr<void>>> freed;
+        std::size_t waiting = 0;
+        {
+            std::lock_guard grave(dev.pso_graveyard_mutex);
+            if (!retired.empty()) dev.pso_graveyard.emplace_back(dev.context->submitted(), std::move(retired));
+            std::erase_if(dev.pso_graveyard, [&](auto& e) {
+                if (!dev.context->reached(e.first)) return false;
+                freed.push_back(std::move(e.second));
+                return true;
+            });
+            for (const auto& e : dev.pso_graveyard) waiting += e.second.size();
+        }
+        pass.released += n;
+        if (!freed.empty()) {
+            const std::uint64_t before = dev.gpu->memory_budget().device_allocated;
+            freed.clear();
+            const std::uint64_t after = dev.gpu->memory_budget().device_allocated;
+            if (before > after) pass.freed_mib += double(before - after) / 1048576.0;
+        }
+        if (now - pass.last_log >= std::chrono::seconds(10)) {
+            pass.last_log = now;
+            std::fprintf(stderr, "[rt] pcache: demand release: released %llu (%.0f MiB), remade %llu, waiting for queues %zu\n",
+                         static_cast<unsigned long long>(pass.released), pass.freed_mib,
+                         static_cast<unsigned long long>(demand_stats().remade.load(std::memory_order_relaxed)), waiting);
+        }
+    }
+
     bool ensure_built() {
         namespace gpu = leonida::gpu;
         std::lock_guard lock(build_mutex_);
@@ -11196,6 +11345,7 @@ public:
             e.pipeline = compute_pipeline_.get();
             e.code_base = code_base_;
             e.name = label_.c_str();
+            e.used = used_slot();
             device_.context->add_pipeline(id(), e);
         } else if (mesh_pipeline_) {
             mesh_desc().mesh = refs[0];
@@ -11238,6 +11388,7 @@ public:
             e.code_base = code_base_;
             e.topology_type = topology_type_;
             e.name = label_.c_str();
+            e.used = used_slot();
             device_.context->add_graphics_pipeline(id(), e);
         } else {
             render_desc().vs = refs[0];
@@ -11264,6 +11415,13 @@ public:
             publish_render();
         }
         built_ = true;
+        if (demand_release_s() > 0) {
+            used_ms_.store(leonida::pipeline_use_clock_ms(), std::memory_order_relaxed);
+            if (released_) {
+                released_ = false;
+                demand_stats().remade.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         leonida::run_counters::add(stage_kinds_[0][0] == 'c' ? leonida::run_counters::counters().vk_compute_built
                                                              : leonida::run_counters::counters().vk_graphics_built);
         return true;
@@ -11278,6 +11436,7 @@ public:
         e.code_base = code_base_;
         e.topology_type = topology_type_;
         e.name = label_.c_str();
+        e.used = used_slot();
         device_.context->add_graphics_pipeline(id(), e);
     }
     // The rectangle variant: the same description with topology type rectangle (the backend expands each rect in a
@@ -11465,7 +11624,8 @@ private:
     leonida::gpu::MeshPipelineDesc& mesh_desc() { return desc_of(mesh_); }
     leonida::gpu::ComputePipelineDesc& compute_desc() { return desc_of(compute_); }
     std::mutex build_mutex_;
-    bool built_ = false, failed_ = false;
+    bool built_ = false, failed_ = false, released_ = false, demand_listed_ = false;
+    std::atomic<std::uint32_t> used_ms_{0};
     std::shared_ptr<leonida::gpu::ShaderLibrary> libraries_[2];
     std::unique_ptr<leonida::gpu::RenderPipeline> render_pipeline_;
     std::unique_ptr<leonida::gpu::RenderPipeline> rect_pipeline_;
@@ -12089,27 +12249,71 @@ void DeviceState::title_texture_unmapped(const void* resource, std::uint64_t add
     }
 }
 
+void DeviceState::note_title_dead(const char* branch, std::uint64_t title, std::uint64_t key, int owned,
+                                  const void* resource) {
+    const std::uint64_t n = titles_dead.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || !(n & 1023))
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: title texture gone: %s title 0x%llx key 0x%llx owned %d resource %p count %llu\n",
+                     branch, static_cast<unsigned long long>(title), static_cast<unsigned long long>(key), owned, resource,
+                     static_cast<unsigned long long>(n));
+}
+
 void DeviceState::title_texture_gone(const void* resource, std::uint64_t address) {
-    if (t_in_title_textures) {  // this thread holds title_texture_mutex
-        {
-            // Never held here: ~Resource takes descriptor_mutex itself (image_owner, forget_image). The submit path
-            // reads gpu_placements under descriptor_mutex alone, so the placement must not outlive the resource.
-            std::lock_guard descriptors(descriptor_mutex);
-            gpu_placements.remove(address, resource);
+    const bool inside = t_in_title_textures;  // this thread holds title_texture_mutex
+    std::unique_lock<std::mutex> registry(title_texture_mutex, std::defer_lock);
+    if (!inside) registry.lock();
+    // A heuristic for a pointer that went into a registry under another key than the one ~Resource has: found by a
+    // scan, only after the lookup by key missed.
+    bool entry_hit = false;
+    std::uint64_t entry_key = address;
+    const auto it = title_textures.find(address);
+    if (it != title_textures.end() && it->second->resource == resource) {
+        entry_hit = true;
+    } else if (title_gone_scans.fetch_add(1, std::memory_order_relaxed) < 256) {  // bounded: a scan holds the mutex
+        for (const auto& [key, t] : title_textures)
+            if (t->resource == resource) {
+                entry_key = key;
+                break;
+            }
+    }
+    bool placed = false;
+    std::uint64_t placement_key = address;
+    {
+        // Never held here: ~Resource takes descriptor_mutex itself (image_owner, forget_image). The submit path
+        // reads gpu_placements under descriptor_mutex alone, so the placement must not outlive the resource.
+        std::lock_guard descriptors(descriptor_mutex);
+        const auto at = placement_keys.find(resource);
+        if (at != placement_keys.end()) {
+            placed = true;
+            placement_key = at->second;
+            placement_keys.erase(at);
         }
-        const auto it = title_textures.find(address);
-        if (it != title_textures.end() && it->second->resource == resource) it->second->resource = nullptr;
-        titles_gone.push_back({resource, address});
+        gpu_placements.remove(address, resource);
+        if (placed && placement_key != address) gpu_placements.remove(placement_key, resource);
+    }
+    const bool entry_miss = !entry_hit && entry_key != address;
+    const bool placement_miss = placed && placement_key != address;
+    const bool absent = !entry_hit && !entry_miss && !placed;
+    if (entry_miss || placement_miss || absent) {
+        const std::uint64_t n = (absent ? title_gone_absent : title_gone_misses).fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= (absent ? 4 : 16) || (!absent && !(n & 255)))
+            std::fprintf(stderr,
+                         "[rt] d3d12-metal: title texture gone: miss key 0x%llx entry key 0x%llx placement key 0x%llx "
+                         "resource %p %s count %llu\n",
+                         static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(entry_miss ? entry_key : 0),
+                         static_cast<unsigned long long>(placement_miss ? placement_key : 0), resource,
+                         absent ? "found nowhere" : "found under another key", static_cast<unsigned long long>(n));
+    }
+    const auto found = entry_hit ? it : title_textures.find(entry_key);
+    if (inside) {
+        if (found != title_textures.end() && found->second->resource == resource) found->second->resource = nullptr;
+        titles_gone.push_back({resource, found != title_textures.end() ? found->first : address});
         titles_gone_pending.store(true, std::memory_order_release);
         return;
     }
-    std::lock_guard lock(title_texture_mutex);
-    {
-        std::lock_guard descriptors(descriptor_mutex);
-        gpu_placements.remove(address, resource);
-    }
-    const auto it = title_textures.find(address);
-    if (it != title_textures.end() && it->second->resource == resource) title_textures.erase(it);
+    if (found != title_textures.end() && found->second->resource == resource) title_textures.erase(found);
 }
 
 void DeviceState::drain_titles_gone() {
@@ -12352,7 +12556,9 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
                 found = device.images_by_address.find(other);
         const Resource* owner = found == device.images_by_address.end()
                                     ? nullptr : static_cast<const Resource*>(found->second);
-        const auto matches = [&](const Resource& r) { return TitleGpuPlacements<Resource>::matches(image, r.desc()); };
+        const auto matches = [&](const Resource& r) {
+            return r.alive() && TitleGpuPlacements<Resource>::matches(image, r.desc());
+        };
         if (!owner || !matches(*owner)) {
             const auto alias = leonida::title_gpu_views::other_view(image.address);
             if (auto* candidate = device.gpu_placements.find(image.address, alias, matches)) owner = candidate;
@@ -12930,6 +13136,7 @@ public:
             refresh_title_textures();
             service_title_evictions();
             state_.collect_window_graveyard();
+            PipelineState::demand_release_pass(state_);
         });
         if (const char* v = std::getenv("LEONIDA_REFRESH_PER_FRAME"); !v || !*v || std::atoi(v) == 0)
             state_.context->set_heaps_ahead([this] {
@@ -14498,7 +14705,16 @@ public:
         if (it == state_.title_textures.end())
             it = state_.title_textures.find(leonida::title_gpu_views::other_view(address));
         Resource* candidate = matching_gpu_placement(d, address, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        if (!candidate && it != state_.title_textures.end() && !it->second->owned) candidate = it->second->resource;
+        if (!candidate && it != state_.title_textures.end() && !it->second->owned && it->second->resource) {
+            if (it->second->resource->alive()) {
+                candidate = it->second->resource;
+            } else {
+                state_.note_title_dead("entry", address, it->first, it->second->owned, it->second->resource);
+                state_.titles_gone.push_back({it->second->resource, it->first});
+                state_.titles_gone_pending.store(true, std::memory_order_release);
+                it->second->resource = nullptr;
+            }
+        }
         if (!candidate) return false;
         Resource& r = *candidate;
         const auto& rd = r.desc();
@@ -14568,6 +14784,7 @@ public:
             if (entry->gpu_written && !(address & 0xff) && texture->image_address() != address) {
                 std::lock_guard descriptors(state_.descriptor_mutex);
                 state_.gpu_placements.add(address, texture);
+                state_.placement_keys[texture] = address;
             }
             if (entry->layout_known) {
                 entry->span = entry->layout.layout.size;
@@ -15520,9 +15737,22 @@ private:
     Resource* matching_gpu_placement(const rt::xg_xs::ResourceDesc& d, std::uint64_t address,
                                      D3D12_RESOURCE_FLAGS required = D3D12_RESOURCE_FLAG_NONE) {
         std::lock_guard descriptors(state_.descriptor_mutex);
-        return state_.gpu_placements.find(address, leonida::title_gpu_views::other_view(address), [&](const Resource& r) {
+        std::vector<Resource*> dead;
+        const std::uint64_t alias = leonida::title_gpu_views::other_view(address);
+        Resource* found = state_.gpu_placements.find(address, alias, [&](const Resource& r) {
+            if (!r.alive()) {
+                dead.push_back(const_cast<Resource*>(&r));
+                return false;
+            }
             return (r.desc().Flags & required) == required && TitleGpuPlacements<Resource>::matches(d, r);
         });
+        for (Resource* r : dead) {
+            state_.note_title_dead("gpu placement", address, address, -1, r);
+            state_.gpu_placements.remove(address, r);
+            if (alias) state_.gpu_placements.remove(alias, r);
+            state_.placement_keys.erase(r);
+        }
+        return found;
     }
 
     bool place_title_view(const rt::xg_xs::ResourceDesc& d, const std::array<std::uint32_t, 14>& words,
@@ -15538,6 +15768,13 @@ private:
         const auto it = textures.find(address);
         // An entry without a resource is one destroyed inside the registry, waiting for drain_titles_gone.
         TitleTexture* t = it == textures.end() || !it->second->resource ? nullptr : it->second.get();
+        if (t && !t->resource->alive()) {  // dropped like one destroyed inside the registry; a placement may still serve
+            state_.note_title_dead("entry", address, it->first, t->owned, t->resource);
+            state_.titles_gone.push_back({t->resource, it->first});
+            state_.titles_gone_pending.store(true, std::memory_order_release);
+            t->resource = nullptr;
+            t = nullptr;
+        }
         if (!t || !TitleGpuPlacements<Resource>::matches(d, *t->resource)) {
             if (Resource* gpu = matching_gpu_placement(d, address)) {
                 ++title_stats_.of_slot133;
