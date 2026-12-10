@@ -1552,6 +1552,52 @@ bool malloc_cut_on() {
     return on;
 }
 
+// GTA6RT_METAL_ZERO_FILL_LOG=1 (off): diagnostics only. Title texture fills of a sampled texture whose largest level
+// is all zero, and the hash-table keys erased per site, with a summary every 10 s.
+enum class ErasureSite : int {
+    ResourceDtor, ParkPlane, PlaceImage, PlaceVa, RegisterSlot, Gone, Slot70Shape, OrphanOld, OrphanOlder, Twin,
+    Overlap, Count
+};
+struct ZeroFillLog {
+    static constexpr int kSites = int(ErasureSite::Count);
+    static constexpr const char* kNames[kSites] = {"dtor",   "park",         "place", "placeva", "regslot", "gone",
+                                                   "slot70", "orphan_old",   "orphan_older", "twin", "overlap"};
+    static bool on() {
+        static const bool enabled = [] {
+            const char* v = std::getenv("GTA6RT_METAL_ZERO_FILL_LOG");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        return enabled;
+    }
+    static bool block_compressed(int format) { return (format >= 70 && format <= 84) || (format >= 94 && format <= 99); }
+    std::atomic<std::uint64_t> fills{0}, zero{0}, zero_bc{0}, total_fills{0}, total_zero{0}, total_zero_bc{0};
+    std::atomic<std::uint64_t> logged{0};
+    std::atomic<std::uint64_t> erased[kSites] = {};
+    std::atomic<std::int64_t> last_ns{0};
+
+    void tick() {
+        const std::int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+        std::int64_t last = last_ns.load(std::memory_order_relaxed);
+        if (last && now - last < 10'000'000'000ll) return;
+        if (!last_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+        if (!last) return;
+        logged.store(0, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: zero fill summary last 10 s: fills %llu zero %llu zero BC %llu (total %llu/%llu/%llu)\n",
+                     (unsigned long long)fills.exchange(0), (unsigned long long)zero.exchange(0),
+                     (unsigned long long)zero_bc.exchange(0), (unsigned long long)total_fills.load(),
+                     (unsigned long long)total_zero.load(), (unsigned long long)total_zero_bc.load());
+        std::string line;
+        for (int i = 0; i < kSites; ++i)
+            line += std::string(i ? " " : "") + kNames[i] + "=" + std::to_string(erased[i].exchange(0));
+        std::fprintf(stderr, "[rt] d3d12-metal: key erasures last 10 s: %s\n", line.c_str());
+    }
+};
+ZeroFillLog& zero_fill_log() {
+    static ZeroFillLog log;
+    return log;
+}
+
 // The first refused T#s of each reason, with where they sit in the heap and their words, and counts of the
 // distinct slots refused overall and per reason (a slot is scanned again every pass over the heap).
 struct UnboundTsharpTracker {
@@ -7764,14 +7810,19 @@ struct DeviceState {
         const auto it = images_by_address.find(address);
         return it == images_by_address.end() ? nullptr : it->second;
     }
-    void forget_image(std::uint64_t address) {
+    void forget_image(std::uint64_t address, ErasureSite site) {
         std::lock_guard lock(descriptor_mutex);
         images_by_address.erase(address);
-        forget_image_views_locked(address);
+        forget_image_views_locked(address, site);
     }
-    void forget_image_views_locked(std::uint64_t address) {
+    void forget_image_views_locked(std::uint64_t address, ErasureSite site) {
         if (!bindless) return;
         const auto [first, last] = image_keys.equal_range(address);
+        if (ZeroFillLog::on()) {
+            auto& log = zero_fill_log();
+            log.erased[int(site)].fetch_add(std::distance(first, last), std::memory_order_relaxed);
+            log.tick();
+        }
         for (auto it = first; it != last; ++it) {
             const auto entry = image_entries.find(it->second);
             bindless->erase_key(it->second);
@@ -7864,7 +7915,7 @@ struct DeviceState {
             }
         }
         images_by_address.erase(address);
-        forget_image_views_locked(address);
+        forget_image_views_locked(address, ErasureSite::Overlap);
     }
     // descriptor_mutex held: a T# that found no texture at its address.
     void note_retired_miss(std::uint64_t address) {
@@ -8605,7 +8656,8 @@ public:
     ~Resource() override {
         // Unpublished from the registries other threads find it through before anything it owns is released.
         if (title_texture_) device_.title_texture_gone(this, reinterpret_cast<std::uint64_t>(title_address_));
-        if (image_address_ && device_.image_owner(image_address_) == this) device_.forget_image(image_address_);
+        if (image_address_ && device_.image_owner(image_address_) == this)
+            device_.forget_image(image_address_, ErasureSite::ResourceDtor);
         liveness_.store(kDeadWord, std::memory_order_release);
         if (alias_watch_) device_.rt_alias.remove(this);
         {
@@ -8837,7 +8889,7 @@ public:
                 v.storage = e->second.storage != nullptr;
                 views.push_back(v);
             }
-            device_.forget_image_views_locked(image_address_);
+            device_.forget_image_views_locked(image_address_, ErasureSite::ParkPlane);
         }
         std::shared_ptr<leonida::gpu::Texture> old = std::move(texture_);
         leonida::metal_ledger::remove(ledger_, ledger_bytes_);
@@ -9449,8 +9501,8 @@ public:
         const auto va = reinterpret_cast<std::uint64_t>(address);
         if (!is_texture() || !image_address_ || (va & 0xff)) return;  // a T# keeps the address without its low 8 bits
         if (separate_image_key) return;
-        device_.forget_image(image_address_);
-        device_.forget_image(va);  // an earlier texture placed at this address, still alive: its views are stale
+        device_.forget_image(image_address_, ErasureSite::PlaceImage);
+        device_.forget_image(va, ErasureSite::PlaceVa);  // an earlier texture placed at this address, still alive: its views are stale
         image_address_ = va;
         device_.note_image_address(image_address_, this);
     }
@@ -14805,7 +14857,7 @@ public:
             retire_overlapped_title_textures(address, entry->span, "a slot-133 texture");
             if (entry->gpu_written) texture->note_title_pages(entry->cpu, entry->span);
             auto& slot = state_.title_textures[address];
-            if (slot && slot->owned) retire_title_texture(*slot);
+            if (slot && slot->owned) retire_title_texture(*slot, ErasureSite::RegisterSlot);
             max_title_span_ = std::max(max_title_span_, entry->span);
             slot = std::move(entry);
             ++title_stats_.registered;
@@ -15042,7 +15094,7 @@ public:
             if (title_texture_readable(t)) continue;
             ++gone_retired_;
             gone_retired_bytes_ += t.resource->image_backing_bytes();
-            retire_title_texture(t);
+            retire_title_texture(t, ErasureSite::Gone);
             state_.title_textures.erase(it);
         }
         gone_candidates_.clear();
@@ -15816,7 +15868,7 @@ private:
                 return a == b && rt::xg_xs::format_info(t->desc[8]).bytes == rt::xg_xs::format_info(words[8]).bytes &&
                        rt::xg_xs::format_info(t->desc[8]).side == rt::xg_xs::format_info(words[8]).side;
             }();
-            retire_title_texture(*t);
+            retire_title_texture(*t, ErasureSite::Slot70Shape);
             textures.erase(address);
             t = make_title_texture(d, words, srv, address, same_shape ? formats : std::vector<DXGI_FORMAT>{});
         } else if (t) {
@@ -15981,21 +16033,22 @@ private:
                              static_cast<unsigned long long>(t.resource->desc().Width), t.resource->desc().Height,
                              int(t.resource->desc().Format), by, static_cast<unsigned long long>(address),
                              static_cast<unsigned long long>(span));
-            retire_title_texture(t, true);
+            retire_title_texture(t, ErasureSite::Overlap);
             it = textures.erase(it);
         }
     }
     std::uint64_t max_title_span_ = 0, overlap_retired_ = 0, overlap_retired_bytes_ = 0;
 
     // overlapped: retired by retire_overlapped_title_textures (DeviceState::forget_retired_image).
-    void retire_title_texture(TitleTexture& t, bool overlapped = false) {
+    void retire_title_texture(TitleTexture& t, ErasureSite site) {
         if (!t.owned || !t.resource) return;
+        const bool overlapped = site == ErasureSite::Overlap;
         // Its T#s leave the hash table now (a later texture at the address takes them over); the image itself goes
         // once every queue completed what it had submitted by now.
         if (const std::uint64_t image = t.resource->image_address(); image && overlapped)
             state_.forget_retired_image(image, t.resource->tsharp_base() != ~0u);
         else if (image)
-            state_.forget_image(image);
+            state_.forget_image(image, site);
         retired_backing_ += t.resource->image_backing_bytes();
         retired_title_textures_.emplace_back(state_.context->submitted(), t.resource);
         t.resource = nullptr;
@@ -16210,6 +16263,33 @@ private:
         if (!t.hashed || hash != t.hash || t.stale) fill_title_texture(t, true);
     }
 
+    void note_zero_fill(const TitleTexture& t, bool zero, std::uint32_t level, std::uint64_t bytes) {
+        auto& log = zero_fill_log();
+        const int format = int(t.resource->desc().Format);
+        log.fills.fetch_add(1, std::memory_order_relaxed);
+        log.total_fills.fetch_add(1, std::memory_order_relaxed);
+        if (zero) {
+            const bool bc = ZeroFillLog::block_compressed(format);
+            log.zero.fetch_add(1, std::memory_order_relaxed);
+            log.total_zero.fetch_add(1, std::memory_order_relaxed);
+            if (bc) {
+                log.zero_bc.fetch_add(1, std::memory_order_relaxed);
+                log.total_zero_bc.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (log.logged.fetch_add(1, std::memory_order_relaxed) < 64)
+                std::fprintf(stderr,
+                             "[rt] d3d12-metal: zero fill: title 0x%llx fmt %d %llux%u mips %u-%u level %u bytes %llu "
+                             "layout %d guessed %d xg %d owned %d t=%.1f count %llu\n",
+                             static_cast<unsigned long long>(t.address), format,
+                             static_cast<unsigned long long>(t.resource->desc().Width), t.resource->desc().Height,
+                             level, t.layout.layout.mips - 1, level, static_cast<unsigned long long>(bytes),
+                             int(t.layout.mode), int(t.layout_guessed), int(t.layout_from_xg), int(t.owned),
+                             leonida::run_counters::process_age_s(),
+                             static_cast<unsigned long long>(log.total_zero.load(std::memory_order_relaxed)));
+        }
+        log.tick();
+    }
+
     // Snapshot the whole footprint before uploading any subresource. A concurrent unmap defers the fill.
     // Private title staging bypasses the D3D12 submit callbacks. Generic staged copies require an outer fill.
     std::uint64_t fill_title_texture(TitleTexture& t, bool staged) {
@@ -16313,6 +16393,10 @@ private:
         const bool trace_pool = leonida::dstorage::trace_enabled() && leonida::title_gpu_views::other_view(t.cpu);
         bool nonzero = false;
         bool ok = true;
+        const bool zero_log = ZeroFillLog::on() && t.resource->shader_views();
+        bool top_measured = false, top_zero = true;
+        std::uint32_t top_level = 0;
+        std::uint64_t top_bytes = 0;
         if (t.resource->staged_title()) {
             const auto start = std::chrono::steady_clock::now();
             ok = t.resource->upload_staged_title(layout, title_tiled_.data(), title_columns_, trace_pool, nonzero);
@@ -16333,6 +16417,13 @@ private:
                                                     row_pitch, slice_pitch, title_columns_);
                     if (trace_pool && !nonzero)
                         nonzero = std::any_of(title_linear_.begin(), title_linear_.end(), [](auto byte) { return byte != 0; });
+                    if (zero_log && level == first) {
+                        top_measured = true;
+                        top_level = level;
+                        top_bytes = title_linear_.size();
+                        if (top_zero)
+                            top_zero = std::none_of(title_linear_.begin(), title_linear_.end(), [](auto byte) { return byte != 0; });
+                    }
                     if (levels) {
                         if (!t.resource->upload_title_level(level, title_linear_.data(), row_pitch)) {
                             log_once("a level of a title texture streamed in part could not be filled; level", int(level));
@@ -16367,6 +16458,7 @@ private:
             std::fprintf(stderr, "[rt] ds-pool-fill cpu=%llx size=%llu staged=%d nonzero=%d\n",
                          static_cast<unsigned long long>(t.cpu), static_cast<unsigned long long>(span),
                          int(staged), int(nonzero));
+        if (zero_log && top_measured && top_bytes) note_zero_fill(t, top_zero, top_level, top_bytes);
         if (t.owned && !t.fills) t.resource->publish_streamed_texture();
         t.hash = hash;
         t.hashed = true;
@@ -16711,7 +16803,7 @@ private:
                 }
                 ++orphan_replaced_;
                 orphan_bytes_ -= std::min(orphan_bytes_, old.span);
-                retire_title_texture(old);
+                retire_title_texture(old, ErasureSite::OrphanOld);
                 state_.title_textures.erase(it);
             }
             for (const std::uint64_t a : older) {
@@ -16719,7 +16811,7 @@ private:
                 if (it == state_.title_textures.end()) continue;
                 ++orphan_replaced_;
                 orphan_bytes_ -= std::min(orphan_bytes_, it->second->span);
-                retire_title_texture(*it->second);
+                retire_title_texture(*it->second, ErasureSite::OrphanOlder);
                 state_.title_textures.erase(it);
             }
             if (base_floor_bytes_zero(layout, base_floor, image.address)) {
@@ -16850,7 +16942,7 @@ private:
                             }
                     }
                     orphan_bytes_ -= std::min(orphan_bytes_, t.span);
-                    retire_title_texture(t);
+                    retire_title_texture(t, ErasureSite::Twin);
                     ++twins_retired_;
                 }
                 it = twin_textures_.erase(it);
