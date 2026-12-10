@@ -1545,9 +1545,13 @@ void MetalDevice::set_archive_tag(const std::string& tag) {
 template <class P, class Make, class Add>
 P MetalDevice::archive_build(id descriptor, bool* hit, NSError** error, Make&& make, Add&& add) {
     NSArray* lookup = nil;
-    {
+    if (archive_close_s_ > 0) archive_last_lookup_.store(now_seconds());
+    for (;;) {
+        if (archive_closed_count_.load()) reopen_archive_shards();
         std::lock_guard lock(archive_mutex_);
+        if (archive_closed_count_.load()) continue;
         if (archive_) lookup = archive_lookup_locked();
+        break;
     }
     *hit = false;
     if (lookup) {
@@ -1628,6 +1632,90 @@ id<MTLComputePipelineState> MetalDevice::build_compute(MTLComputePipelineDescrip
             return [device_ newComputePipelineStateWithDescriptor:pd options:o reflection:refl error:e];
         },
         [&](id<MTLBinaryArchive> a, NSError** e) { return [a addComputePipelineFunctionsWithDescriptor:pd error:e]; });
+}
+
+void MetalDevice::reopen_archive_shards() {
+    std::lock_guard reopen_lock(archive_reopen_mutex_);
+    std::vector<std::string> paths;
+    {
+        std::lock_guard lock(archive_mutex_);
+        paths.swap(archive_closed_files_);
+    }
+    if (paths.empty()) return;
+    const double t0 = now_seconds();
+    std::vector<id<MTLBinaryArchive>> opened(paths.size());
+    const unsigned threads = std::min<unsigned>(unsigned(paths.size()), std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency())));
+    std::atomic<std::size_t> next{0};
+    auto work = [&] {
+        for (std::size_t i; (i = next.fetch_add(1)) < paths.size();) {
+            @autoreleasepool {
+                NSError* e = nil;
+                opened[i] = open_file(device_, paths[i], &e);
+                if (!opened[i]) log("archive close: shard %s does not reopen (%s): dropped", paths[i].c_str(), ns_error(e, "unknown").c_str());
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+    std::uint32_t n = 0;
+    {
+        std::lock_guard lock(archive_mutex_);
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            if (!opened[i]) continue;
+            archive_shards_.push_back(opened[i]);
+            archive_files_.push_back(paths[i]);
+            ++n;
+        }
+        archive_closed_count_.store(0);
+    }
+    const double ms = (now_seconds() - t0) * 1e3;
+    archive_reopened_total_ += n;
+    archive_reopen_longest_ms_ = std::max(archive_reopen_longest_ms_, ms);
+    log("archive close: closed %u shards (%.0f MiB), reopened %u (longest %.0f ms)", archive_closed_total_,
+        archive_closed_bytes_ / 1048576.0, archive_reopened_total_, archive_reopen_longest_ms_);
+}
+
+void MetalDevice::note_world_entered() {
+    if (archive_close_s_ > 0) archive_world_t_.store(now_seconds());
+}
+
+void MetalDevice::close_idle_archive() {
+    if (archive_world_t_.load() <= 0) return;
+    std::lock_guard reopen_lock(archive_reopen_mutex_);
+    std::unique_lock flush_lock(archive_flush_mutex_, std::try_to_lock);
+    if (!flush_lock.owns_lock()) return;
+    std::vector<id<MTLBinaryArchive>> dropped;
+    {
+        std::lock_guard lock(archive_mutex_);
+        if (archive_closed_count_.load() || archive_shards_.empty() || archive_shards_.size() != archive_files_.size()) return;
+        const double world_t = archive_world_t_.load();
+        if (world_t <= 0 || now_seconds() - std::max(archive_last_lookup_.load(), world_t) < archive_close_s_) return;
+        std::uint64_t bytes = 0;
+        for (const std::string& f : archive_files_) bytes += size_of(f);
+        archive_closed_files_ = std::move(archive_files_);
+        archive_files_.clear();
+        dropped = std::move(archive_shards_);
+        archive_shards_.clear();
+        archive_closed_total_ += std::uint32_t(dropped.size());
+        archive_closed_bytes_ += bytes;
+        archive_closed_count_.store(std::uint32_t(dropped.size()));
+    }
+    dropped.clear();
+    log("archive close: closed %u shards (%.0f MiB), reopened %u (longest %.0f ms)", archive_closed_total_,
+        archive_closed_bytes_ / 1048576.0, archive_reopened_total_, archive_reopen_longest_ms_);
+}
+
+void MetalDevice::archive_close_loop() {
+    const auto period = std::chrono::duration<double>(std::clamp(archive_close_s_ / 4, 1.0, 5.0));
+    std::unique_lock lock(archive_closer_mutex_);
+    while (!archive_closer_stop_) {
+        if (archive_closer_cv_.wait_for(lock, period, [&] { return archive_closer_stop_; })) break;
+        lock.unlock();
+        close_idle_archive();
+        lock.lock();
+    }
 }
 
 Status MetalDevice::open_pipeline_cache(const PipelineCacheDesc& desc, std::string* error) {
@@ -1767,6 +1855,15 @@ Status MetalDevice::open_pipeline_cache(const PipelineCacheDesc& desc, std::stri
     archive_stats_.shards = std::uint32_t(archive_shards_.size());
     archive_stats_.shards_unreadable = unreadable;
     archive_stats_.load_threads = threads;
+    if (!archive_closer_.joinable()) {
+        const char* v = std::getenv("GTA6RT_METAL_ARCHIVE_CLOSE_S");
+        const double close_s = v && *v ? std::atof(v) : 0.0;
+        if (close_s > 0) {
+            archive_close_s_ = close_s;
+            archive_last_lookup_.store(now_seconds());
+            archive_closer_ = std::thread([this] { archive_close_loop(); });
+        }
+    }
     return Status::ok;
 }
 
@@ -1913,6 +2010,13 @@ bool set_pipeline_cache_tag(gpu::Device* device, const std::string& tag) {
     auto* d = dynamic_cast<MetalDevice*>(device);
     if (!d) return false;
     d->set_archive_tag(tag);
+    return true;
+}
+
+bool note_world_entered(gpu::Device* device) {
+    auto* d = dynamic_cast<MetalDevice*>(device);
+    if (!d) return false;
+    d->note_world_entered();
     return true;
 }
 

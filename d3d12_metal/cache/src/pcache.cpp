@@ -594,6 +594,7 @@ void set_phase_locked(State& s, Phase p) {
     if (p == Phase::world) {
         s.quiet_until = process_age_s() + s.quiet_s;
         s.world_t0 = s.world_next = process_age_s();
+        if (s.cfg.device) gta6rt::metal::note_world_entered(s.cfg.device);
         s.world_skips0 = s.cfg.device ? s.cfg.device->stats().draws_skipped_not_ready : 0;
         s.world_first_uses0 = s.stats.first_uses;
         s.world_ready0 = s.stats.adopted_ready;

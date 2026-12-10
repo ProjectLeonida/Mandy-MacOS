@@ -8,6 +8,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+
 #include <gta6rt/isa.h>
 #include <gta6rt/os.h>
 
@@ -487,6 +490,136 @@ void describe_address(uint64_t pc, char* buf, size_t size) {
         snprintf(buf, size, "0x%llx%s", static_cast<unsigned long long>(pc), pc_in_guest_image(pc) ? "" : " (not guest code)");
 }
 
+namespace {
+
+struct vm_page_info {
+    uint64_t start, end;
+    int prot, max_prot, share_mode;
+};
+
+bool query_region(uint64_t addr, vm_page_info& out, bool want_share) {
+    mach_vm_address_t a = addr;
+    mach_vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t bi;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&bi), &cnt,
+                       &obj) != KERN_SUCCESS || a > addr)
+        return false;
+    out = {a, a + sz, bi.protection, bi.max_protection, -1};
+    if (want_share) {
+        mach_vm_address_t a2 = addr;
+        mach_vm_size_t sz2 = 0;
+        vm_region_extended_info_data_t ei;
+        cnt = VM_REGION_EXTENDED_INFO_COUNT;
+        obj = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &a2, &sz2, VM_REGION_EXTENDED_INFO, reinterpret_cast<vm_region_info_t>(&ei), &cnt,
+                           &obj) == KERN_SUCCESS && a2 <= addr)
+            out.share_mode = ei.share_mode;
+    }
+    return true;
+}
+
+size_t read_guest(uint64_t addr, void* dst, size_t want) {
+    vm_page_info r;
+    if (!query_region(addr, r, false) || !(r.prot & VM_PROT_READ)) return 0;
+    size_t n = want < r.end - addr ? want : static_cast<size_t>(r.end - addr);
+    n &= ~static_cast<size_t>(7);
+    if (!n) return 0;
+    mach_vm_size_t got = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), addr, n, reinterpret_cast<mach_vm_address_t>(dst), &got) != KERN_SUCCESS) return 0;
+    return static_cast<size_t>(got) & ~static_cast<size_t>(7);
+}
+
+struct dump_budget {
+    int left = 200;
+};
+
+void dump_log(dump_budget& b, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void dump_log(dump_budget& b, const char* fmt, ...) {
+    if (b.left <= 0) return;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    log("%s", buf);
+    if (--b.left == 0) log("dump output capped");
+}
+
+void log_page(dump_budget& b, const char* what, uint64_t addr) {
+    vm_page_info r;
+    if (!query_region(addr, r, true)) {
+        dump_log(b, "page %s 0x%llx: not mapped", what, static_cast<unsigned long long>(addr));
+        return;
+    }
+    auto p = [](int v, int bit, char c) { return (v & bit) ? c : '-'; };
+    dump_log(b, "page %s 0x%llx: region 0x%llx-0x%llx prot %c%c%c max_prot %c%c%c share_mode %d", what,
+             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(r.start),
+             static_cast<unsigned long long>(r.end), p(r.prot, VM_PROT_READ, 'r'), p(r.prot, VM_PROT_WRITE, 'w'),
+             p(r.prot, VM_PROT_EXECUTE, 'x'), p(r.max_prot, VM_PROT_READ, 'r'), p(r.max_prot, VM_PROT_WRITE, 'w'),
+             p(r.max_prot, VM_PROT_EXECUTE, 'x'), r.share_mode);
+}
+
+void dump_access_violation(const rec_t* rec, const ctx_t* ctx) {
+    const char* e = getenv("GTA6RT_SEH_DUMP");
+    if (e && *e == '0') return;
+    dump_budget b;
+    if (rec->n_params >= 2) log_page(b, "fault", rec->params[1]);
+    if (!ctx) return;
+    log_page(b, "rdi", ctx->rdi);
+    log_page(b, "rbp", ctx->rbp);
+
+    struct reg {
+        const char* name;
+        uint64_t value;
+    };
+    const reg regs[] = {{"rdi", ctx->rdi}, {"rsi", ctx->rsi}, {"rbx", ctx->rbx}, {"rbp", ctx->rbp}, {"r12", ctx->r12},
+                        {"r13", ctx->r13}, {"r14", ctx->r14}, {"r15", ctx->r15}, {"rax", ctx->rax}, {"rcx", ctx->rcx},
+                        {"rdx", ctx->rdx}};
+    constexpr size_t kN = sizeof regs / sizeof regs[0];
+    constexpr size_t kRdiBytes = 0x260, kRegBytes = 128;
+    uint64_t snap[(kRdiBytes + (kN - 1) * kRegBytes) / 8];
+    size_t off[kN], len[kN];
+    size_t used = 0;
+    for (size_t i = 0; i < kN; ++i) {
+        off[i] = used;
+        len[i] = 0;
+        if (regs[i].value < 0x10000) continue;
+        len[i] = read_guest(regs[i].value, snap + used / 8, i == 0 ? kRdiBytes : kRegBytes);
+        used += len[i];
+        if (!len[i]) continue;
+        dump_log(b, "dump %s 0x%llx:", regs[i].name, static_cast<unsigned long long>(regs[i].value));
+        const uint64_t* w = snap + off[i] / 8;
+        for (size_t j = 0; j < len[i] / 8; j += 8) {
+            char line[200];
+            int n = snprintf(line, sizeof line, "  +0x%03zx:", j * 8);
+            for (size_t k = j; k < j + 8 && k < len[i] / 8 && n < static_cast<int>(sizeof line) - 20; ++k)
+                n += snprintf(line + n, sizeof line - static_cast<size_t>(n), " %016llx", static_cast<unsigned long long>(w[k]));
+            dump_log(b, "%s", line);
+        }
+    }
+
+    usleep(20000);
+
+    bool changed = false;
+    uint64_t now[kRdiBytes / 8];
+    for (size_t i = 0; i < kN; ++i) {
+        if (!len[i]) continue;
+        const size_t got = read_guest(regs[i].value, now, len[i]);
+        const uint64_t* old = snap + off[i] / 8;
+        for (size_t k = 0; k < got / 8; ++k) {
+            if (now[k] == old[k]) continue;
+            changed = true;
+            dump_log(b, "changed after 20 ms: %s+0x%zx 0x%llx -> 0x%llx", regs[i].name, k * 8,
+                     static_cast<unsigned long long>(old[k]), static_cast<unsigned long long>(now[k]));
+        }
+    }
+    if (!changed) dump_log(b, "nothing changed after 20 ms");
+}
+
+}  // namespace
+
 void fatal_exception(const rec_t* rec, const ctx_t* ctx, const char* why, int throw_frame) {
     if (t_state.in_fatal++) {
         static const char msg[] = "[seh] FATAL: exception while reporting an exception\n";
@@ -535,6 +668,7 @@ void fatal_exception(const rec_t* rec, const ctx_t* ctx, const char* why, int th
             static_cast<unsigned long long>(ctx->r13));
         log("  r14 %016llx r15 %016llx", static_cast<unsigned long long>(ctx->r14), static_cast<unsigned long long>(ctx->r15));
     }
+    if (rec->code == kStatusAccessViolation) dump_access_violation(rec, ctx);
     abort();
 }
 

@@ -262,6 +262,14 @@ MetalDevice::MetalDevice(id<MTLDevice> device, const DeviceOptions& options) : d
 }
 
 MetalDevice::~MetalDevice() {
+    if (archive_closer_.joinable()) {
+        {
+            std::lock_guard lock(archive_closer_mutex_);
+            archive_closer_stop_ = true;
+        }
+        archive_closer_cv_.notify_all();
+        archive_closer_.join();
+    }
     if (machine_guard_) dispatch_source_cancel(machine_guard_);
     if (pressure_source_) dispatch_source_cancel(pressure_source_);
     collect_retired(true);

@@ -1725,6 +1725,11 @@ struct DeviceState {
             return true;
         });
     }
+    // GTA6RT_METAL_PCACHE_RELEASE_DEMAND_S: pipelines taken off their PSO wait here until the queues reach the marks
+    // taken after the PSO's registry entry stopped naming them.
+    std::mutex pso_graveyard_mutex;  // leaf
+    std::vector<std::pair<std::vector<std::pair<leonida::gpu::Fence*, std::uint64_t>>, std::vector<std::shared_ptr<void>>>>
+        pso_graveyard;
     std::mutex host_window_mutex;  // leaf
     std::map<std::uintptr_t, std::pair<std::uint64_t, double>> host_window_ranges;  // base -> (bytes, made at s)
     std::atomic<std::uint64_t> uploads{0}, upload_bytes{0}, zeroed_textures{0};
@@ -7788,7 +7793,8 @@ struct DeviceState {
     // the levels its T#s or views name (Device::retire_used_span). 2: also, the T#s a retirement erases are logged here
     // and every resource heap sweeps its slots for them (sweep_retired_tsharps), queueing each one found for a retry,
     // where it finds the texture now at its address or gets one made (make_orphan_textures); this also wakes T#s the
-    // title no longer samples.
+    // title no longer samples. GTA6RT_METAL_TITLE_RETIRE_REQUEUE=1: the logging and sweep of 2 without the overlap
+    // test of 1 (retired textures go as before).
     static int retire_used_level() {
         static const int level = [] {
             const char* v = std::getenv("GTA6RT_METAL_TITLE_RETIRE_USED");
@@ -7797,7 +7803,13 @@ struct DeviceState {
         return level;
     }
     static bool retire_used_on() { return retire_used_level() > 0; }
-    static bool retire_requeue_on() { return retire_used_level() > 1; }
+    static bool retire_requeue_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_RETIRE_REQUEUE");
+            return retire_used_level() > 1 || (v && *v && std::strcmp(v, "0") != 0);
+        }();
+        return on;
+    }
     // GTA6RT_METAL_RETIRE_CENSUS=1 (off): diagnostics only, a line every 10 s (retire_census_report).
     static bool retire_census_on() {
         static const bool on = [] {
@@ -10690,6 +10702,11 @@ public:
     static constexpr GUID kTag{0x8d2f6c14, 0xb0e7, 0x4a93, {0x9c, 0x58, 0x1f, 0x4a, 0x7e, 0x3b, 0x6d, 0x20}};
     explicit PipelineState(DeviceState& device) : device_(device) {
         ++live_pipeline_state_count;
+        if (demand_release_s() > 0) {
+            std::lock_guard lock(demand_mutex());
+            demand_list().push_back(this);
+            demand_listed_ = true;
+        }
         if (!malloc_cut_on()) {
             render_desc();
             mesh_desc();
@@ -10698,6 +10715,10 @@ public:
     }
 
     ~PipelineState() override {
+        if (demand_listed_) {
+            std::lock_guard lock(demand_mutex());
+            std::erase(demand_list(), this);
+        }
         if (probed_) {
             std::lock_guard lock(probe_mutex());
             std::erase(probes(), this);
@@ -11056,6 +11077,7 @@ public:
         entry.name = label_.c_str();
         entry.owner = this;
         entry.ensure = &PipelineState::ensure_built_thunk;
+        entry.used = used_slot();
         device_.context->add_graphics_pipeline(id(), entry);
         registered_ = true;
         is_graphics_ = true;
@@ -11132,6 +11154,7 @@ public:
         e.name = label_.c_str();
         e.owner = this;
         e.ensure = &PipelineState::ensure_built_thunk;
+        e.used = used_slot();
         device_.context->add_pipeline(id(), e);
         registered_ = true;
         is_graphics_ = false;
@@ -11143,6 +11166,128 @@ public:
     // libraries are loaded from the store (or their build is queued), and the Metal pipeline is created to compile on
     // the backend's threads. False while there is nothing to draw with yet (the draw is skipped and counted).
     static bool ensure_built_thunk(void* self) { return static_cast<PipelineState*>(self)->ensure_built(); }
+
+    // GTA6RT_METAL_PCACHE_RELEASE_DEMAND_S=<s> (off): a pipeline made at first use that no replay has named for that
+    // many seconds is taken off its PSO and freed once the queues reach the marks taken after its registry entry
+    // stopped naming it; the entry goes back to its unbuilt form, so the next replay that names the PSO builds it
+    // again through ensure_built (an archive lookup or a compile).
+    static double demand_release_s() {
+        static const double v = [] {
+            const char* e = std::getenv("GTA6RT_METAL_PCACHE_RELEASE_DEMAND_S");
+            return e && *e ? std::atof(e) : 0.0;
+        }();
+        return v;
+    }
+    struct DemandStats {
+        std::atomic<std::uint64_t> remade{0};
+    };
+    static DemandStats& demand_stats() {
+        static DemandStats s;
+        return s;
+    }
+    static std::mutex& demand_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::vector<PipelineState*>& demand_list() {
+        static std::vector<PipelineState*> v;
+        return v;
+    }
+    std::atomic<std::uint32_t>* used_slot() { return demand_release_s() > 0 ? &used_ms_ : nullptr; }
+
+    bool demand_release(std::uint32_t now_ms, std::uint32_t idle_ms, std::vector<std::shared_ptr<void>>& retired) {
+        namespace gpu = leonida::gpu;
+        std::unique_lock lock(build_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || !built_ || failed_ || probed_ || native_owner_ || !registered_ || unregistered_) return false;
+        if (std::uint32_t(now_ms - used_ms_.load(std::memory_order_relaxed)) < idle_ms) return false;
+        const bool compute = stage_kinds_[0][0] == 'c';
+        const gpu::Pipeline* main = compute ? static_cast<const gpu::Pipeline*>(compute_pipeline_.get())
+                                    : mesh_pipeline_ ? static_cast<const gpu::Pipeline*>(mesh_pso_.get())
+                                                     : static_cast<const gpu::Pipeline*>(render_pipeline_.get());
+        if (!main || main->state() != gpu::PipelineState::ready) return false;
+        if (rect_pipeline_ && rect_pipeline_->state() != gpu::PipelineState::ready) return false;
+        if (compute) {
+            leonida::MetalComputePipeline e;
+            e.code_base = code_base_;
+            e.name = label_.c_str();
+            e.owner = this;
+            e.ensure = &PipelineState::ensure_built_thunk;
+            e.used = used_slot();
+            device_.context->add_pipeline(id(), e);
+        } else {
+            leonida::MetalGraphicsPipeline e;
+            e.code_base = code_base_;
+            e.topology_type = topology_type_;
+            e.name = label_.c_str();
+            e.owner = this;
+            e.ensure = &PipelineState::ensure_built_thunk;
+            e.used = used_slot();
+            device_.context->add_graphics_pipeline(id(), e);
+        }
+        gta6rt::pcache::forget(this);
+        if (compute_pipeline_) retired.push_back(std::shared_ptr<gpu::ComputePipeline>(std::move(compute_pipeline_)));
+        if (mesh_pso_) retired.push_back(std::shared_ptr<gpu::MeshPipeline>(std::move(mesh_pso_)));
+        if (render_pipeline_) retired.push_back(std::shared_ptr<gpu::RenderPipeline>(std::move(render_pipeline_)));
+        if (rect_pipeline_) retired.push_back(std::shared_ptr<gpu::RenderPipeline>(std::move(rect_pipeline_)));
+        built_ = false;
+        released_ = true;
+        return true;
+    }
+
+    // From the present thread's refresh, at most every max(2, s / 5) seconds.
+    static void demand_release_pass(DeviceState& dev) {
+        const double idle_s = demand_release_s();
+        if (idle_s <= 0 || !dev.context || !dev.gpu) return;
+        using clock = std::chrono::steady_clock;
+        struct Pass {
+            std::mutex m;
+            clock::time_point last_pass{}, last_log{};
+            std::uint64_t released = 0;
+            double freed_mib = 0;
+        };
+        static Pass pass;
+        std::unique_lock lock(pass.m, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        const auto now = clock::now();
+        if (pass.last_log == clock::time_point{}) pass.last_log = now;
+        if (now - pass.last_pass < std::chrono::duration<double>(std::max(2.0, idle_s / 5))) return;
+        pass.last_pass = now;
+        std::vector<std::shared_ptr<void>> retired;
+        const std::uint32_t now_ms = leonida::pipeline_use_clock_ms();
+        const std::uint32_t idle_ms = std::uint32_t(std::min(idle_s * 1000.0, 4.0e9));
+        std::uint64_t n = 0;
+        {
+            std::lock_guard list_lock(demand_mutex());
+            for (PipelineState* p : demand_list())
+                if (p->demand_release(now_ms, idle_ms, retired)) ++n;
+        }
+        std::vector<std::vector<std::shared_ptr<void>>> freed;
+        std::size_t waiting = 0;
+        {
+            std::lock_guard grave(dev.pso_graveyard_mutex);
+            if (!retired.empty()) dev.pso_graveyard.emplace_back(dev.context->submitted(), std::move(retired));
+            std::erase_if(dev.pso_graveyard, [&](auto& e) {
+                if (!dev.context->reached(e.first)) return false;
+                freed.push_back(std::move(e.second));
+                return true;
+            });
+            for (const auto& e : dev.pso_graveyard) waiting += e.second.size();
+        }
+        pass.released += n;
+        if (!freed.empty()) {
+            const std::uint64_t before = dev.gpu->memory_budget().device_allocated;
+            freed.clear();
+            const std::uint64_t after = dev.gpu->memory_budget().device_allocated;
+            if (before > after) pass.freed_mib += double(before - after) / 1048576.0;
+        }
+        if (now - pass.last_log >= std::chrono::seconds(10)) {
+            pass.last_log = now;
+            std::fprintf(stderr, "[rt] pcache: demand release: released %llu (%.0f MiB), remade %llu, waiting for queues %zu\n",
+                         static_cast<unsigned long long>(pass.released), pass.freed_mib,
+                         static_cast<unsigned long long>(demand_stats().remade.load(std::memory_order_relaxed)), waiting);
+        }
+    }
+
     bool ensure_built() {
         namespace gpu = leonida::gpu;
         std::lock_guard lock(build_mutex_);
@@ -11200,6 +11345,7 @@ public:
             e.pipeline = compute_pipeline_.get();
             e.code_base = code_base_;
             e.name = label_.c_str();
+            e.used = used_slot();
             device_.context->add_pipeline(id(), e);
         } else if (mesh_pipeline_) {
             mesh_desc().mesh = refs[0];
@@ -11242,6 +11388,7 @@ public:
             e.code_base = code_base_;
             e.topology_type = topology_type_;
             e.name = label_.c_str();
+            e.used = used_slot();
             device_.context->add_graphics_pipeline(id(), e);
         } else {
             render_desc().vs = refs[0];
@@ -11268,6 +11415,13 @@ public:
             publish_render();
         }
         built_ = true;
+        if (demand_release_s() > 0) {
+            used_ms_.store(leonida::pipeline_use_clock_ms(), std::memory_order_relaxed);
+            if (released_) {
+                released_ = false;
+                demand_stats().remade.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         leonida::run_counters::add(stage_kinds_[0][0] == 'c' ? leonida::run_counters::counters().vk_compute_built
                                                              : leonida::run_counters::counters().vk_graphics_built);
         return true;
@@ -11282,6 +11436,7 @@ public:
         e.code_base = code_base_;
         e.topology_type = topology_type_;
         e.name = label_.c_str();
+        e.used = used_slot();
         device_.context->add_graphics_pipeline(id(), e);
     }
     // The rectangle variant: the same description with topology type rectangle (the backend expands each rect in a
@@ -11469,7 +11624,8 @@ private:
     leonida::gpu::MeshPipelineDesc& mesh_desc() { return desc_of(mesh_); }
     leonida::gpu::ComputePipelineDesc& compute_desc() { return desc_of(compute_); }
     std::mutex build_mutex_;
-    bool built_ = false, failed_ = false;
+    bool built_ = false, failed_ = false, released_ = false, demand_listed_ = false;
+    std::atomic<std::uint32_t> used_ms_{0};
     std::shared_ptr<leonida::gpu::ShaderLibrary> libraries_[2];
     std::unique_ptr<leonida::gpu::RenderPipeline> render_pipeline_;
     std::unique_ptr<leonida::gpu::RenderPipeline> rect_pipeline_;
@@ -12980,6 +13136,7 @@ public:
             refresh_title_textures();
             service_title_evictions();
             state_.collect_window_graveyard();
+            PipelineState::demand_release_pass(state_);
         });
         if (const char* v = std::getenv("LEONIDA_REFRESH_PER_FRAME"); !v || !*v || std::atoi(v) == 0)
             state_.context->set_heaps_ahead([this] {

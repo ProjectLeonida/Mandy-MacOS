@@ -25,6 +25,8 @@ std::unique_ptr<gpu::Device> create_device(const DeviceOptions& options = {});
 bool set_compile_limits(gpu::Device* device, std::uint32_t active, std::uint32_t background);
 // Name part of the shards the next flushes write (for example a title phase).
 bool set_pipeline_cache_tag(gpu::Device* device, const std::string& tag);
+// The player is in the world: GTA6RT_METAL_ARCHIVE_CLOSE_S only closes idle archive shards from here on.
+bool note_world_entered(gpu::Device* device);
 
 // A window whose content view is a CAMetalLayer, for tests and for hosts without their own window layer.
 // Created on the main thread; visible=false gives a layer without a window.
