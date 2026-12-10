@@ -23,6 +23,7 @@
 # fmix32 overlay (which goes first) and its tier holds their pipelines. About -35 ms of GPU a world frame.
 # setup.sh does not build it yet.
 
+overlay build/r85-speed-x86_64/overlay.tsv
 overlay build/r44-skin-x86_64/half/overlay.tsv
 overlay build/r29-gpu-x86_64/overlay.tsv
 overlay build/r28-drawidx-x86_64/overlay.tsv
@@ -38,6 +39,7 @@ overlay build/mcc-x86_64/overlay.tsv
 overlay build/d3d12_metal-msl-overrides/manifest.tsv
 overlay build/uintps-x86_64/overlay.tsv
 
+tier build/r85-speed-x86_64/tier-r85
 tier build/r26-diequiv-x86_64/world/arch
 tier build/pc7/arch-world
 tier build/wired2-x86_64/csov/arch
@@ -48,5 +50,5 @@ tier build/r44-skin-x86_64/tier/arch
 
 # fmix32 (stage rehash, then drawidx_fmix32.py for the r28-drawidx pixel libraries): descriptor table 160 -> 5-10 MiB,
 # about -300 MiB footprint in the world, GPU time unchanged (3 A/B pairs, Dec 6).
-fmix32-overlay build/r44-skin-x86_64/half-ps/fmix32-overlay.tsv
+fmix32-overlay build/r85-speed-x86_64/fmix32-overlay.tsv
 fmix32-tier build/r40-fmix32-x86_64/fmix32/arch
