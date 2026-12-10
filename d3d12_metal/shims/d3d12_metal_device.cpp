@@ -8603,6 +8603,10 @@ public:
     bool alive() const { return liveness_.load(std::memory_order_acquire) == kAliveWord; }
 
     ~Resource() override {
+        // Unpublished from the registries other threads find it through before anything it owns is released.
+        if (title_texture_) device_.title_texture_gone(this, reinterpret_cast<std::uint64_t>(title_address_));
+        if (image_address_ && device_.image_owner(image_address_) == this) device_.forget_image(image_address_);
+        liveness_.store(kDeadWord, std::memory_order_release);
         if (alias_watch_) device_.rt_alias.remove(this);
         {
             std::lock_guard guard(device_.mapped_texture_mutex);
@@ -8625,11 +8629,8 @@ public:
             }
             storage_->Release();
         }
-        if (title_texture_) device_.title_texture_gone(this, reinterpret_cast<std::uint64_t>(title_address_));
-        liveness_.store(kDeadWord, std::memory_order_release);
         if (indexed_bda_) device_.backing(indexed_bda_, desc_.Width, id(), false);
         if (aliased_) leonida::title_va_aliases().remove(va_, title_alias_);
-        if (image_address_ && device_.image_owner(image_address_) == this) device_.forget_image(image_address_);
         device_.context->remove_resource(id());
         if (shadow_) device_.remove_shadow(shadow_);
         if (host_buffer_) {
