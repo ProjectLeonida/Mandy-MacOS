@@ -12439,7 +12439,7 @@ void note_tsharp_wanted(const void* title_address) {
 // there (measured: 2, 0x47521000, 0xc518dc00 on 2D BC7/BC1 T#s), which gfx10::decode reads as a layer range: "T# names
 // layers the texture lacks", or no T# at all when that range runs backwards. The words stay the lookup key.
 std::atomic<std::uint64_t> g_tsharp_2d_layers_cleared{0};
-bool decode_title_tsharp(const leonida::gfx10::ImageWords& words, leonida::gfx10::Image& image) {
+bool decode_title_tsharp(const leonida::gfx10::ImageWords& words, leonida::gfx10::Image& image, bool count = true) {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_TSHARP_2D_LAYERS");
         return !v || std::strcmp(v, "0") != 0;
@@ -12452,7 +12452,7 @@ bool decode_title_tsharp(const leonida::gfx10::ImageWords& words, leonida::gfx10
         return leonida::gfx10::decode(words, image);
     leonida::gfx10::ImageWords w = words;
     w[4] &= ~kArrayFields;
-    g_tsharp_2d_layers_cleared.fetch_add(1, std::memory_order_relaxed);
+    if (count) g_tsharp_2d_layers_cleared.fetch_add(1, std::memory_order_relaxed);
     return leonida::gfx10::decode(w, image);
 }
 
@@ -12683,6 +12683,131 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
     }
     (void)sparse;
     return TitleImage::bound;
+}
+
+// GTA6RT_METAL_MISS_RING: what the layer has for a T# a shader looked up and missed, and what bind_title_image would do
+// with it now (its checks run without binding, registering or counting anything). The first part of each text is the
+// bindless table and the image entry, then the title texture registry at the T#'s address, then the verdict.
+std::string explain_title_tsharp(DeviceState& device, const leonida::gfx10::ImageWords& words) {
+    namespace g = leonida::gfx10;
+    namespace tr = tsharp_rules;
+    char b[768];
+    std::string out;
+    g::Image image{};
+    const bool decoded = decode_title_tsharp(words, image, false);
+    std::uint32_t index = 0;
+    if (device.bindless) {
+        leonida::DescriptorKey key;
+        std::copy(words.begin(), words.end(), key.begin());
+        device.bindless->lookup_keys(&key, 1, &index);
+    }
+    if (index) {
+        std::snprintf(b, sizeof b, "hash entry present (index %u; the GPU's table generation lacked it or hashes it differently)", index);
+        out = b;
+    } else {
+        out = "hash entry absent (reads the fallback)";
+    }
+    std::unique_lock title_lock(device.title_texture_mutex, std::try_to_lock);
+    for (int tries = 0; !title_lock.owns_lock() && tries < 200; ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        title_lock.try_lock();
+    }
+    if (!title_lock.owns_lock()) return out + "; title texture registry busy";
+    std::lock_guard descriptor_lock(device.descriptor_mutex);
+    const auto entry = device.image_entries.find(words);
+    if (entry == device.image_entries.end()) {
+        out += "; no image entry";
+    } else {
+        std::snprintf(b, sizeof b, "; image entry index %u dim %d sampled view %s address 0x%llx%s", entry->second.index,
+                      int(entry->second.dimension), entry->second.sampled ? "yes" : "no",
+                      static_cast<unsigned long long>(entry->second.address),
+                      index && index != entry->second.index ? " (table index differs)" : "");
+        out += b;
+    }
+    if (!decoded) return out + "; not a T# (swizzle, levels or layers): bind_title_image: not_tsharp";
+    if (!image.address) return out + "; null T# (address 0)";
+    {
+        auto it = device.title_textures.upper_bound(image.address);
+        const TitleTexture* tt = nullptr;
+        if (it != device.title_textures.begin()) {
+            --it;
+            if (it->second && (it->first == image.address || image.address - it->first < it->second->span)) tt = it->second.get();
+        }
+        if (!tt) {
+            out += "; no title texture registered there";
+        } else {
+            const TitleTexture& t = *tt;
+            const D3D12_RESOURCE_DESC* d = t.resource ? &t.resource->desc() : nullptr;
+            std::snprintf(b, sizeof b,
+                          "; title texture 0x%llx (+0x%llx) %s, DXGI %d %llux%u mips %u layers %u%s%s%s, resident_mip %u, "
+                          "base_floor %u, fills %llu",
+                          static_cast<unsigned long long>(t.address), static_cast<unsigned long long>(image.address - t.address),
+                          t.base_floor_made ? "orphan (made for a title T#)" : t.owned ? "owned (made for slot-70 views)" : "slot-133",
+                          d ? int(d->Format) : -1, static_cast<unsigned long long>(d ? d->Width : 0), d ? d->Height : 0u,
+                          d ? unsigned(d->MipLevels) : 0u, d ? unsigned(d->DepthOrArraySize) : 0u,
+                          t.gpu_written ? ", gpu_written" : "", t.stale ? ", stale" : "", t.over_budget ? ", over_budget" : "",
+                          t.resident_mip, t.base_floor, static_cast<unsigned long long>(t.fills));
+            out += b;
+        }
+    }
+    if (entry != device.image_entries.end()) return out + "; bind_title_image: known (an image entry exists)";
+    if (!device.bindless) return out + "; bind_title_image would refuse: no bindless set";
+    const bool slice_offset = g::has_hardware_volume_uav_slice_offset(words, image);
+    const auto capped = [](tr::Class c) { return tr::counters().bound[c].load(std::memory_order_relaxed) >= tr::kBindCap[c]; };
+    if (slice_offset && (!tr::class_on(tr::volume) || capped(tr::volume)))
+        return out + "; bind_title_image would refuse: a title-written 3D UAV with a slice offset is not supported";
+    auto found = device.images_by_address.find(image.address);
+    if (found == device.images_by_address.end())
+        if (const std::uint64_t other = leonida::title_gpu_views::other_view(image.address))
+            found = device.images_by_address.find(other);
+    const Resource* owner = found == device.images_by_address.end() ? nullptr : static_cast<const Resource*>(found->second);
+    const auto matches = [&](const Resource& r) { return r.alive() && TitleGpuPlacements<Resource>::matches(image, r.desc()); };
+    if (!owner || !matches(*owner)) {
+        const auto alias = leonida::title_gpu_views::other_view(image.address);
+        if (auto* candidate = device.gpu_placements.find(image.address, alias, matches)) owner = candidate;
+    }
+    if (!owner) return out + "; bind_title_image would refuse: no texture at T# address (queued as an orphan T#)";
+    const Resource& r = *owner;
+    const D3D12_RESOURCE_DESC& d = r.desc();
+    std::snprintf(b, sizeof b, "; bind owner 0x%llx DXGI %d %llux%u mips %u layers %u%s",
+                  static_cast<unsigned long long>(r.image_address()), int(d.Format), static_cast<unsigned long long>(d.Width),
+                  d.Height, unsigned(d.MipLevels), unsigned(d.DepthOrArraySize), matches(r) ? "" : " (does not match the T#'s shape)");
+    out += b;
+    const bool volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool line = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    const bool msaa = d.SampleDesc.Count > 1;
+    const UINT layers = volume ? 1 : d.DepthOrArraySize;
+    const bool type_fits = image.type == g::ImageType::image_3d ? volume
+                           : image.type == g::ImageType::image_1d ? line && image.layer_count == 1
+                           : g::multisampled(image.type) ? msaa && !volume && !line && image.samples == d.SampleDesc.Count
+                                                         : !volume && !line && !msaa;
+    const char* refusal = nullptr;
+    if (!r.descriptor_image() && !r.deferrable_sample()) refusal = "the texture has no image";
+    else if (!type_fits) refusal = "T# type or samples do not fit the texture";
+    else if (!msaa && image.first_mip + image.mip_count > d.MipLevels && (!tr::class_on(tr::mips) || capped(tr::mips)))
+        refusal = "T# names mips the texture lacks";
+    else if (image.type == g::ImageType::cube && !(r.format() && layers >= 6)) refusal = "cube T# on fewer than six layers";
+    else if (!volume && image.first_layer + image.layer_count > layers && (!tr::class_on(tr::layers) || capped(tr::layers)))
+        refusal = "T# names layers the texture lacks";
+    else if (slice_offset && tr::volume_slices_inside(image, d.DepthOrArraySize))
+        refusal = "a title-written 3D UAV slice range inside the volume needs the translator";
+    if (!refusal && r.descriptor_image()) {
+        const VkImageAspectFlags aspects = r.aspects();
+        const bool stencil = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && image.format == g::stencil_format;
+        VkFormat view = stencil ? r.format() : g::vulkan_view_format(r.format(), image.format, r.has_view_format_list());
+        if (view == VK_FORMAT_UNDEFINED) view = rgb96_view_format(r.format(), image.format);
+        const bool depth_or_stencil = (aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+        if (view == VK_FORMAT_UNDEFINED || (depth_or_stencil && !stencil && !(aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+                                            !g::is_depth_stencil_format(view))) {
+            std::snprintf(b, sizeof b, "%s (T# format %u, texture DXGI %d)",
+                          twin_wanted(r, image) ? "another BC format of the texture's block size (a format twin is wanted)"
+                                                : "no view for the T#'s format or range",
+                          image.format, int(d.Format));
+            return out + "; bind_title_image would refuse: " + b;
+        }
+    }
+    if (refusal) return out + "; bind_title_image would refuse: " + refusal;
+    return out + "; bind_title_image would bind it";
 }
 
 bool image_descriptor(const Resource& resource, const TextureView& asked, bool storage, leonida::gfx10::Image& out,
@@ -13473,6 +13598,7 @@ public:
         const unsigned census_s = std::max(1u, unsigned(setting("GTA6RT_METAL_CENSUS_S", 2)));
         const unsigned work_s = unsigned(setting("GTA6RT_METAL_WORK_REPORT_S", 10));
         const bool trace_footprint = setting("GTA6RT_METAL_FOOTPRINT_TRACE", 0) != 0;
+        const bool miss_ring = state_.context->gpu_debug() && state_.context->gpu_debug()->miss_ring_enabled();
         std::vector<std::uint64_t> snapshots;
         if (const char* v = std::getenv("GTA6RT_METAL_FOOTPRINT_SNAPSHOT_MB"))
             for (const char* p = v; *p;) {
@@ -13504,6 +13630,7 @@ public:
             if (trace_footprint) footprint_trace(footprint);
             if (report_s && ticks % report_s == 0) report_gpu_memory("periodic");
             if (work_s && ticks % work_s == 0) report_work(work_s);
+            if (miss_ring && ticks % 10 == 0) report_miss_ring(10);
             if (leonida::MetalContext::census_on() && ticks % census_s == 0) {
                 const std::string census = state_.context->take_census();
                 if (!census.empty())
@@ -13575,6 +13702,69 @@ public:
     }
     std::uint64_t work_presents_ = 0;
     std::array<std::uint64_t, leonida::indirect_stats::reason_count> work_indirect_{};
+
+    // GTA6RT_METAL_GPU_DEBUG=1 and GTA6RT_METAL_MISS_RING=1, every 10 s: the T#s the missring.py shader rows looked up and
+    // missed (GpuDebug::take_miss_ring). New word sets (not logged before) are logged, 64 a tick at most, with what the
+    // layer holds for them (explain_title_tsharp); the rest wait for the next tick. Then the per-shader miss totals.
+    std::set<std::array<std::uint32_t, 8>> miss_seen_;
+    std::deque<std::pair<std::array<std::uint32_t, 8>, std::uint32_t>> miss_pending_;
+    std::array<std::uint32_t, 16> miss_last_lookups_{}, miss_last_zero_{};
+    std::uint64_t miss_seen_full_ = 0;
+    void report_miss_ring(unsigned seconds) {
+        auto* dbg = state_.context->gpu_debug();
+        if (!dbg || !dbg->miss_ring_enabled()) return;
+        const auto read = dbg->take_miss_ring();
+        constexpr std::size_t kSeenCap = 65536, kPendingCap = 4096;
+        std::uint64_t fresh = 0;
+        for (const auto& rec : read.records) {
+            if (miss_seen_.count(rec.words)) continue;
+            if (miss_seen_.size() >= kSeenCap || miss_pending_.size() >= kPendingCap) {
+                ++miss_seen_full_;
+                continue;
+            }
+            miss_seen_.insert(rec.words);
+            miss_pending_.emplace_back(rec.words, rec.meta);
+            ++fresh;
+        }
+        unsigned logged = 0;
+        while (!miss_pending_.empty() && logged < 64) {
+            const auto [words, meta] = miss_pending_.front();
+            miss_pending_.pop_front();
+            namespace g = leonida::gfx10;
+            g::Image image{};
+            const bool decoded = decode_title_tsharp(words, image, false);
+            const std::uint64_t address = decoded ? image.address
+                                                  : (std::uint64_t(words[0]) | (std::uint64_t(words[1] & 0xffu) << 32)) << 8;
+            const std::string state = explain_title_tsharp(state_, words);
+            std::fprintf(stderr,
+                         "[rt] d3d12-metal: gpu miss: shader %u T# %08x %08x %08x %08x %08x %08x %08x %08x addr 0x%llx fmt %u "
+                         "%ux%u mips %u-%u -> %s [site %u, variant %u]\n",
+                         meta & 0xffu, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+                         static_cast<unsigned long long>(address), decoded ? image.format : (words[1] >> 20) & 0x1ffu,
+                         decoded ? image.width : 0u, decoded ? image.height : 0u, decoded ? image.first_mip : 0u,
+                         decoded ? image.first_mip + image.mip_count - 1 : 0u, state.c_str(), (meta >> 8) & 0xffu, meta >> 16);
+            ++logged;
+        }
+        std::string totals;
+        bool any = false;
+        for (unsigned id = 0; id < 16; ++id) {
+            const std::uint32_t d = read.lookups[id] - miss_last_lookups_[id], z = read.zero_lookups[id] - miss_last_zero_[id];
+            miss_last_lookups_[id] = read.lookups[id];
+            miss_last_zero_[id] = read.zero_lookups[id];
+            if (!d && !z) continue;
+            any = true;
+            char text[96];
+            std::snprintf(text, sizeof text, "%sshader %u %u lane lookups (+%u all-zero T#)", totals.empty() ? "" : ", ", id, d, z);
+            totals += text;
+        }
+        if (!any && !read.claimed && !read.dropped) return;
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: gpu miss totals t=%.0fs (last %u s): %s; ring: %u claimed, %u new T#s, %u logged, "
+                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far%s\n",
+                     leonida::run_counters::process_age_s(), seconds, totals.empty() ? "no lookups missed" : totals.c_str(),
+                     read.claimed, unsigned(fresh), logged, miss_pending_.size(), read.dropped, read.uncommitted,
+                     miss_seen_.size(), miss_seen_full_ ? " (the seen set or the waiting list was full)" : "");
+    }
 
     void report_gpu_memory(const char* why) {
         namespace L = leonida::metal_ledger;

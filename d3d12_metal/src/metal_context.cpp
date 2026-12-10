@@ -2295,6 +2295,39 @@ std::unique_ptr<GpuDebug> GpuDebug::create(MetalContext& context) {
     }
     std::fprintf(stderr, "[rt] d3d12-metal: GPU debug counters at Metal buffer index 30 (indirect pre-pass, debug "
                          "shader variants)\n");
+    if (const char* ring = std::getenv("GTA6RT_METAL_MISS_RING"); ring && *ring && *ring != '0') {
+        out->miss_ring_ = true;
+        static_cast<volatile std::uint32_t*>(out->buffer_->cpu_pointer())[kMissRingBase + 2] = 0x92;
+        std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_MISS_RING: the miss ring is read every 10 s (words %u-%u of the "
+                             "debug buffer, %u records)\n", kMissRingBase, kMissRingBase + 4095, kMissRingCapacity);
+    }
+    return out;
+}
+
+GpuDebug::MissRead GpuDebug::take_miss_ring() {
+    MissRead out;
+    auto* w = static_cast<volatile std::uint32_t*>(buffer_->cpu_pointer()) + kMissRingBase;
+    for (unsigned i = 0; i < 16; ++i) {
+        out.lookups[i] = w[16 + i];
+        out.zero_lookups[i] = w[32 + i];
+    }
+    out.claimed = __atomic_exchange_n(const_cast<std::uint32_t*>(w), 0u, __ATOMIC_RELAXED);
+    out.dropped = __atomic_exchange_n(const_cast<std::uint32_t*>(w + 1), 0u, __ATOMIC_RELAXED);
+    const std::uint32_t n = std::min(out.claimed, kMissRingCapacity);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        volatile std::uint32_t* r = w + kMissRingRecords + i * 9;
+        const std::uint32_t meta = r[8];
+        if (!meta) {
+            ++out.uncommitted;
+            continue;
+        }
+        MissRecord rec;
+        for (int k = 0; k < 8; ++k) rec.words[k] = r[k];
+        rec.meta = meta;
+        out.records.push_back(rec);
+        r[8] = 0;
+    }
+    for (unsigned i = 0; i < 512; ++i) w[64 + i] = 0;
     return out;
 }
 

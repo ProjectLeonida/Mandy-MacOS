@@ -401,6 +401,27 @@ public:
     // the draw header's V#) in the arena copy and in the title's heap, as they are at record time.
     void note_table_slot(std::uint32_t table, std::uint32_t offset);
 
+    // GTA6RT_METAL_MISS_RING=1: the miss ring of the shader rows built by shaderc_msl/tools/missring.py, words 12288 to
+    // 16383 of the buffer (nothing else writes there). A pixel shader whose bindless image lookup resolves to index 0
+    // appends the 8 T# words to the ring (once per word set until the reader clears the dedupe table) and counts the
+    // lookups per shader id. Layout: +0 records claimed, +1 dropped (ring full), +2 magic, +16..31 lookups per id,
+    // +32..47 the same for an all-zero T#, +64..575 dedupe table, +576 on 384 records of 9 words (T# words, then
+    // shader id | site << 8 | variant << 16, written last).
+    static constexpr std::uint32_t kMissRingBase = 12288, kMissRingRecords = 576, kMissRingCapacity = 384;
+    struct MissRecord {
+        std::array<std::uint32_t, 8> words{};
+        std::uint32_t meta = 0;
+    };
+    struct MissRead {
+        std::vector<MissRecord> records;
+        std::uint32_t claimed = 0, dropped = 0, uncommitted = 0;
+        std::array<std::uint32_t, 16> lookups{}, zero_lookups{};  // running totals (the GPU's 32-bit counters)
+    };
+    bool miss_ring_enabled() const { return miss_ring_; }
+    // Reads the ring and the totals, then hands the ring back to the GPU: the counter, the dropped count, the
+    // committed words of the records read and the dedupe table are cleared (the totals keep running).
+    MissRead take_miss_ring();
+
 private:
     struct Snapshot {
         std::uint32_t arena[4]{}, title[4]{};
@@ -413,6 +434,7 @@ private:
     std::mutex mutex_;
     std::unordered_map<std::uint64_t, Snapshot> snapshots_;
     std::uint64_t slot_kinds_[2][4]{};  // [arena, title][valid, null with format, all zero, unread]
+    bool miss_ring_ = false;
 };
 
 // The frame's render-resolution targets, seen by replay (GTA6RT_METAL_SCENE_SIZE, default 1280x720): the HDR colour
