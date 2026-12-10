@@ -4,7 +4,7 @@ recipe, as one overlay placed first, plus the draw-index table the layer reads (
 
   drawidx_world.py plan WORK [--sample N] [--limit N] [--names-from PCACHE_MANIFEST ...]
                                    the default tiers' shaders resolved through the default overlays (rehash_world's plan)
-  drawidx_world.py build WORK [--jobs J]
+  drawidx_world.py build WORK [--jobs J] [--extra-flags "FORK FLAGS"]
                                    translate (BASE flags + the row's own fork flags + --draw-index), then per shader with
                                    draw-index slots: the row's recipe (store prepare options, private mesh outputs, the
                                    row's MSL passes; hash_noinline where the row's lookup is noinline; no hash_memo when
@@ -48,6 +48,7 @@ PY = os.environ.get("DRAWIDX_PY", "/opt/homebrew/bin/python3.14")
 MSL_PASSES = ["chain_segments", "chain_segments_all", "round_counts_simd", "barrier_tg_only", "simd_votes", "fp_inline",
               "hash_memo", "merge_typed_reads", "rfl_batch"]
 VERSION = "drawidx_world 1"
+EXTRA_FLAGS = []
 SKIP_STAGES = set(os.environ.get("DRAWIDX_SKIP_STAGES", "vs").split(",")) - {""}
 
 
@@ -102,7 +103,7 @@ def translate(out, names_flags, jobs, draw=True):
                 if os.path.exists(src):
                     os.symlink(src, os.path.join(stage, base + ".s"))
             p = subprocess.Popen(["nice", "-n", "14", PY, "-I", FORK, stage, "--out", dst, "--no-asm", *BASE_FLAGS,
-                                  *flags, *(["--draw-index"] if draw else [])],
+                                  *flags, *(EXTRA_FLAGS + ["--draw-index"] if draw else [])],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             procs.append((p, dst, stage, chunk))
     for p, dst, stage, chunk in procs:
@@ -515,6 +516,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--names-from", nargs="*", default=[])
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--extra-flags", default="", help="build: more translator-fork flags for the --draw-index translation (the recipe check still runs on the row's own flags)")
     ap.add_argument("--legacy-opts", action="store_true", help="audit: the previous recipe (prepare options from the store row)")
     ap.add_argument("--deep", type=int, default=1, help="audit: rebuild 1 in N rows that keep MSL text (others: spv identity only)")
     ap.add_argument("--only", default="", help="audit: comma-separated shader names")
@@ -540,6 +542,7 @@ def main():
             json.dump(p, open(os.path.join(work, "plan.json"), "w"))
         print("shaders to rebuild: %d" % len(p["rows"]))
     elif a.cmd == "build":
+        EXTRA_FLAGS[:] = a.extra_flags.split()
         build(work, a.jobs)
     elif a.cmd == "audit":
         if a.legacy_opts:
