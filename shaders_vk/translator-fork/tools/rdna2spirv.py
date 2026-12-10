@@ -65,6 +65,7 @@ DESCRIPTOR_HASH = "fnv1a"
 FOLD_WATERFALLS = False  # translator-fork --fold-waterfalls: waterfall loops of emulated shaders run once per lane
 EXEC_ELIDE = False       # translator-fork --exec-elide: no EXEC select or guard where EXEC is proven full
 EXEC_STRUCTURED = False  # translator-fork --exec-structured: `if (active)` runs of lane-local VALU under --wave64-emulate
+LEGACY_MUL_LITE = False  # translator-fork --legacy-mul-lite: v_mul/mad/mac_legacy_f32 as one select, no denormal-flush chains
 UNIFORM_VOTES = False    # translator-fork --uniform-votes: votes / readfirstlanes over lane-uniform values are local
 READLANE_BATCH = False   # translator-fork --readlane-batch: v_readlanes of one VGPR value share one exchange round
 WAVE64_EMULATE = False   # --wave64-emulate: wave64 compute/mesh shaders exact on any subgroup size (Gen.x_round)
@@ -404,6 +405,8 @@ class Gen:
         self.exec_structured = False        # translator-fork --exec-structured: runs under --wave64-emulate too
         self.struct_runs = 0                # `if (active)` runs emitted under --exec-structured
         self.struct_insns = 0               # VALU instructions inside them
+        self.legacy_mul_lite = False        # translator-fork --legacy-mul-lite
+        self.legacy_lite_count = 0          # legacy multiplies emitted as one select
         self.exec_guards_elided = 0         # EXEC reads (guards, masks) folded to true
         self.cur_uniform_vote = False
         self.x_rl_cache = {}            # translator-fork --readlane-batch: VGPR -> read() of the current round
@@ -6954,6 +6957,19 @@ class Gen:
             self.emit(f"{word} = OpCompositeExtract %uint {pair} {i}")
             self.dst({"k": "vgpr", "r": d["r"] + i, "n": 1}, word)
 
+    def legacy_mul_select(self, x, y):
+        """--legacy-mul-lite: select(x * y, 0, x == 0 || y == 0), no denormal flush. Exact on every non-denormal
+        operand (0 * inf and 0 * NaN are 0, as the legacy rule says); denormal operands and a denormal product are
+        left to the device."""
+        m, zx, zy, either, r = (self.tmp() for _ in range(5))
+        self.emit(f"{m} = OpFMul %float {x} {y}")
+        self.emit(f"{zx} = OpFOrdEqual %bool {x} %f0")
+        self.emit(f"{zy} = OpFOrdEqual %bool {y} %f0")
+        self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
+        self.emit(f"{r} = OpSelect %float {either} %f0 {m}")
+        self.legacy_lite_count += 1
+        return r
+
     def flush_f32_mods(self, v, mods):
         """Flush a subnormal sum before output modifiers and flush again after them (SHADER-340, RDNA1 gfx1010)."""
         v = self.flush_f32(v)
@@ -10220,17 +10236,21 @@ class Gen:
             # zero override gives +0 even when a negative subnormal operand becomes -0 after input flushing.
             # Flush the product before omod: otherwise FLT_MIN * 0.5 mul:2 becomes FLT_MIN, not zero.
             x, y = (self.src_f(t) for t in a[1:3])
-            m, ax, ay, zx, zy, either, r = (self.tmp() for _ in range(7))
-            self.emit(f"{m} = OpFMul %float {x} {y}")
-            self.emit(f"{ax} = OpExtInst %float %glsl FAbs {x}")
-            self.emit(f"{ay} = OpExtInst %float %glsl FAbs {y}")
-            self.emit(f"{zx} = OpFOrdLessThan %bool {ax} {self.fconst(2.0 ** -126)}")
-            self.emit(f"{zy} = OpFOrdLessThan %bool {ay} {self.fconst(2.0 ** -126)}")
-            self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
-            self.emit(f"{r} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
+            if self.legacy_mul_lite:
+                r = self.legacy_mul_select(x, y)
+            else:
+                m, ax, ay, zx, zy, either, r = (self.tmp() for _ in range(7))
+                self.emit(f"{m} = OpFMul %float {x} {y}")
+                self.emit(f"{ax} = OpExtInst %float %glsl FAbs {x}")
+                self.emit(f"{ay} = OpExtInst %float %glsl FAbs {y}")
+                self.emit(f"{zx} = OpFOrdLessThan %bool {ax} {self.fconst(2.0 ** -126)}")
+                self.emit(f"{zy} = OpFOrdLessThan %bool {ay} {self.fconst(2.0 ** -126)}")
+                self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
+                self.emit(f"{r} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
             r = self.clamp_mods(r, mods)
             if any(mod in ("mul:2", "mul:4", "div:2") for mod in mods):
-                r = self.flush_f32(r)
+                if not self.legacy_mul_lite:
+                    r = self.flush_f32(r)
                 # With IEEE off, omod makes -0 (including a flushed subnormal result) +0.
                 z, pos = self.tmp(), self.tmp()
                 self.emit(f"{z} = OpFOrdEqual %bool {r} %f0")
@@ -10242,15 +10262,21 @@ class Gen:
             # v_mac_legacy_f32 is the GFX10.1 VOP2 form with D as the addend, as v_mac_f32 is to v_mad_f32 (LLVM
             # VOP2Instructions.td: V_MAC_LEGACY_F32 is VOP_F32_F32_F32 with $src2 tied to $vdst).
             srcs = (a[1], a[2], a[0]) if op == "v_mac_legacy_f32" else a[1:4]
-            x, y, z = (self.flush_f32(self.src_f(t)) for t in srcs)
-            m, zx, zy, either, sel, r = (self.tmp() for _ in range(6))
-            self.emit(f"{m} = OpFMul %float {x} {y}")
-            self.emit(f"{zx} = OpFOrdEqual %bool {x} %f0")
-            self.emit(f"{zy} = OpFOrdEqual %bool {y} %f0")
-            self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
-            self.emit(f"{sel} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
-            self.emit(f"{r} = OpFAdd %float {sel} {z}")
-            self.dst(a[0], self.tou(self.flush_f32_mods(r, mods)))
+            if self.legacy_mul_lite:
+                x, y, z = (self.src_f(t) for t in srcs)
+                sel, r = self.legacy_mul_select(x, y), self.tmp()
+                self.emit(f"{r} = OpFAdd %float {sel} {z}")
+                self.dst(a[0], self.tou(self.clamp_mods(r, mods)))
+            else:
+                x, y, z = (self.flush_f32(self.src_f(t)) for t in srcs)
+                m, zx, zy, either, sel, r = (self.tmp() for _ in range(6))
+                self.emit(f"{m} = OpFMul %float {x} {y}")
+                self.emit(f"{zx} = OpFOrdEqual %bool {x} %f0")
+                self.emit(f"{zy} = OpFOrdEqual %bool {y} %f0")
+                self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
+                self.emit(f"{sel} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
+                self.emit(f"{r} = OpFAdd %float {sel} {z}")
+                self.dst(a[0], self.tou(self.flush_f32_mods(r, mods)))
         elif op in ("v_min3_i32", "v_min3_u32", "v_max3_i32", "v_max3_u32"):
             x, y, z = (self.src_u(t) for t in a[1:4])
             f = ("S" if op.endswith("i32") else "U") + ("Min" if "min" in op else "Max")
@@ -18780,6 +18806,7 @@ def translate(path):
             and g.x_lanes % 64 == 0:
         g.exec_full_ids = wave_uniform.exec_full(blocks, succ, g.lane_masks)
     g.exec_structured = EXEC_STRUCTURED
+    g.legacy_mul_lite = LEGACY_MUL_LITE
     wave64_emulate_opt.UNIFORM_IDS |= wround_halves.apply(g, blocks, succ, raw_edges)
     g.build_meta = _shader_meta.collect(path, info["name"], blocks, succ,
                                         user_sgpr_limit=user_limit, system_sgprs=sys_sgprs)
@@ -19583,7 +19610,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
          **({"waterfalls_folded": g.waterfall_report.get("folded", 0)} if g.waterfall_report else {}),
          **({"exec_elided": {"insns": len(g.exec_full_ids), "writes": g.exec_elided, "reads": g.exec_guards_elided}}
             if g.exec_full_ids else {}),
-         **({"exec_structured": {"runs": g.struct_runs, "insns": g.struct_insns}} if g.struct_runs else {})}
+         **({"exec_structured": {"runs": g.struct_runs, "insns": g.struct_insns}} if g.struct_runs else {}),
+         **({"legacy_mul_lite": g.legacy_lite_count} if g.legacy_lite_count else {})}
     if g.descriptor_hash != "fnv1a":
         m["descriptor_hash"] = g.descriptor_hash
     if g.w64g:
@@ -20037,6 +20065,10 @@ def main():
                     help="translator-fork: under --wave64-emulate, a run of lane-local VALU instructions (no readlane, "
                          "DPP, mbcnt, permlane, v_cmp or EXEC write) goes inside one `if (active)` and writes its VGPRs "
                          "directly, as in the non-emulated path, instead of an `exec ? new : old` select per write")
+    ap.add_argument("--legacy-mul-lite", action="store_true",
+                    help="translator-fork: v_mul_legacy_f32, v_mad_legacy_f32 and v_mac_legacy_f32 compute "
+                         "select(x * y, 0, x == 0 || y == 0) with no denormal-flush chains: exact on every non-denormal "
+                         "operand (0 * inf and 0 * NaN stay 0); denormal operands and products are left to the device")
     ap.add_argument("--wave64-graphics", choices=("warn", "error", "off"), default="warn",
                     help="wave64 vertex, pixel and geometry shaders that are not exact on 32-wide subgroups (tier C of "
                          "tools/wave64_halves.py): warn = count them in the summary and mark them in the index, "
@@ -20108,7 +20140,7 @@ def main():
     DESCRIPTOR_HASH = a.descriptor_hash
     LOOP_LIMIT = a.loop_limit
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
-    global EXEC_ELIDE, EXEC_STRUCTURED
+    global EXEC_ELIDE, EXEC_STRUCTURED, LEGACY_MUL_LITE
     global FOLD_WATERFALLS, UNIFORM_VOTES, READLANE_BATCH, STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
     global PC_TAIL_UBO
     PC_TAIL_UBO = a.pc_tail_ubo
@@ -20124,6 +20156,7 @@ def main():
     UNIFORM_VOTES = a.uniform_votes
     EXEC_ELIDE = a.exec_elide
     EXEC_STRUCTURED = a.exec_structured
+    LEGACY_MUL_LITE = a.legacy_mul_lite
     READLANE_BATCH = a.readlane_batch
     speckle_fix.configure(a)
     wround_halves.configure(a)
