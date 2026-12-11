@@ -1200,9 +1200,10 @@ private:
         return true;
     }
     void draw_index_wrote(gpu::Buffer* b, std::uint64_t offset, std::uint64_t bytes) {
-        if (!b || !draw_index::Table::get().on()) return;
+        const bool indexed = draw_index::Table::get().on();
+        if (!b || (!indexed && !draw_index::Written::locate_tracking())) return;
         draw_index::Written::get().note(b, offset, bytes);
-        draw_index_.written();
+        if (indexed) draw_index_.written();
     }
     draw_index::Encoder draw_index_;
     // The producer guard (MetalContext::guard_mode): a compute pass not recorded marks the buffer ranges its

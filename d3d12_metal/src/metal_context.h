@@ -147,6 +147,7 @@ public:
     void remove_resource(ResourceId id);
     bool binding(ResourceId id, MetalBinding& out) const;
     bool has_resource(ResourceId id) const;
+    void title_buffer_bindings(std::uint64_t min_va, std::vector<std::pair<ResourceId, MetalBinding>>& out) const;
     // A console VA to the buffer holding it: the resource that covers [va, va + bytes) (bytes cut at its end).
     bool buffer_at(std::uint64_t va, std::uint64_t& bytes, gpu::Buffer*& buffer, std::uint64_t& offset) const;
     bool host_at(std::uint64_t va, std::uint64_t bytes, const std::uint8_t*& host) const;

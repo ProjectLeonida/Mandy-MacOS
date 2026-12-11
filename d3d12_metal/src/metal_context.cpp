@@ -76,6 +76,13 @@ bool MetalContext::has_resource(ResourceId id) const {
     return resources_.count(id) != 0;
 }
 
+void MetalContext::title_buffer_bindings(std::uint64_t min_va, std::vector<std::pair<ResourceId, MetalBinding>>& out) const {
+    out.clear();
+    std::shared_lock lock(resource_mutex_);
+    for (const auto& [id, b] : resources_)
+        if (b.buffer && !b.texture && b.size && b.va >= min_va) out.emplace_back(id, b);
+}
+
 bool MetalContext::buffer_at(std::uint64_t va, std::uint64_t& bytes, gpu::Buffer*& buffer,
                              std::uint64_t& offset) const {
     std::shared_lock lock(resource_mutex_);

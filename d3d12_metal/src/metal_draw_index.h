@@ -359,6 +359,29 @@ public:
         m.emplace(b, e);
         any_.store(true, std::memory_order_release);
     }
+    static bool locate_tracking() {
+        static const bool on = [] {
+            const auto set = [](const char* name) {
+                const char* v = std::getenv(name);
+                return v && *v && std::strcmp(v, "0") != 0;
+            };
+            return set("GTA6RT_METAL_RECORD_LOCATE") && (set("GTA6RT_METAL_MISS_FEED") || set("GTA6RT_METAL_MISS_RING_FEED"));
+        }();
+        return on;
+    }
+    std::uint64_t overlap_bytes(const void* buffer, std::uint64_t offset, std::uint64_t bytes) const {
+        if (!any_.load(std::memory_order_acquire)) return 0;
+        std::shared_lock lock(mutex_);
+        const auto f = ranges_.find(buffer);
+        if (f == ranges_.end()) return 0;
+        std::uint64_t total = 0;
+        const std::uint64_t end = offset + bytes;
+        auto it = f->second.upper_bound(offset);
+        if (it != f->second.begin()) --it;
+        for (; it != f->second.end() && it->first < end; ++it)
+            if (it->second > offset) total += std::min(it->second, end) - std::max(it->first, offset);
+        return total;
+    }
     bool overlaps(const void* buffer, std::uint64_t offset, std::uint64_t bytes) const {
         if (!any_.load(std::memory_order_acquire)) return false;
         std::shared_lock lock(mutex_);

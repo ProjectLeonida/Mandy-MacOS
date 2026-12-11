@@ -40,6 +40,8 @@
 #include "../src/title_texture_memory.h"
 #include "../src/title_texture_refresh.h"
 #include "title_write_hooks.h"
+#include "record_locate.h"
+#include "../src/metal_draw_index.h"
 #include "title_gpu_placements.h"
 #include "../src/title_va_alias.h"
 #include "../src/console_heap_vsharp_slots.h"
@@ -120,6 +122,7 @@ std::uint64_t title_pool_removals(std::uint64_t since, std::vector<std::pair<std
 std::uint64_t title_pool_additions(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& out);
 bool title_pool_range(void** base, std::uint64_t* size);
 void title_pool_live_map(std::vector<std::uint8_t>& out);
+std::vector<std::pair<std::uintptr_t, std::uint64_t>> window_ranges();
 }  // namespace rt::xmem
 
 namespace rt::d3d12 {
@@ -13952,6 +13955,7 @@ public:
         const unsigned seconds = totals ? unsigned(std::chrono::duration_cast<std::chrono::seconds>(t0 - miss_totals_at_).count()) : 0;
         if (totals) miss_totals_at_ = t0;
         drain_miss_ring(totals, seconds, chatty);
+        if (record_locate::enabled()) locate_present(t0);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (totals) {
             miss_drain_max_ms_ = 0;
@@ -13959,6 +13963,251 @@ public:
         }
         miss_drain_max_ms_ = std::max(miss_drain_max_ms_, ms);
         ++miss_drains_;
+    }
+
+    // GTA6RT_METAL_RECORD_LOCATE=1 (with the feed; record_locate.h): at world+20 s and world+40 s (GTA6RT_METAL_RECORD_LOCATE_AT)
+    // the distinct T# word sets the feed has seen are searched for in the title's memory on a thread of its own, and where
+    // they sit is logged. World time is the first upscaled frame (the scene probe's latch), else the first missed T#.
+    std::thread locate_thread_;
+    std::atomic<bool> locate_running_{false}, locate_stop_{false};
+    unsigned locate_round_ = 0;
+    std::chrono::steady_clock::time_point locate_world_{};
+    bool locate_world_known_ = false;
+    struct LocateRegistry {
+        struct Slot133 {
+            std::uint64_t va, end;
+            leonida::ResourceId id;
+            const void* buffer;
+            std::uint64_t buffer_offset;
+            bool window;
+        };
+        struct Alias {
+            std::uint64_t va, end, shader_va;
+            const void* buffer;
+            std::uint64_t buffer_offset;
+        };
+        struct PoolBuffer {
+            const void* buffer;
+            std::uint64_t first, count;
+            std::uint64_t bytes;
+            bool span;
+        };
+        std::vector<Slot133> slot133;
+        std::uint64_t slot133_widest = 0;
+        std::vector<Alias> aliases;
+        std::uint64_t alias_widest = 0;
+        std::vector<PoolBuffer> pool_buffers;
+        const std::uint8_t* pool_base = nullptr;
+        std::uint64_t chunk_bytes = 1, pool_size = 0;
+        bool tracking = false;
+        std::size_t scan_allocations = 0, scan_windows = 0, scan_aliases = 0, scan_slot133 = 0, pool_chunks = 0, pool_spans = 0;
+    };
+    std::shared_ptr<LocateRegistry> locate_registry(std::vector<std::pair<std::uint64_t, std::uint64_t>>& title_ranges,
+                                                   std::vector<std::pair<std::uint64_t, std::uint64_t>>& scan) {
+        auto reg = std::make_shared<LocateRegistry>();
+        auto& aliases = leonida::title_va_aliases();
+        title_ranges = aliases.title_memory_ranges();
+        scan = title_ranges;
+        reg->scan_allocations = scan.size();
+        for (const auto& [base, bytes] : rt::xmem::window_ranges()) scan.emplace_back(base, base + bytes);
+        reg->scan_windows = scan.size() - reg->scan_allocations;
+        reg->tracking = leonida::draw_index::Table::get().on() || leonida::draw_index::Written::locate_tracking();
+        std::vector<leonida::TitleVaAliases::Mapping> maps;
+        aliases.mappings(maps);
+        for (const auto& m : maps) {
+            std::uint64_t bytes = 1, off = 0;
+            leonida::gpu::Buffer* b = nullptr;
+            LocateRegistry::Alias a{m.title_va, m.end, m.shader_va, nullptr, 0};
+            if (state_.context->buffer_at(m.shader_va, bytes, b, off)) a.buffer = b, a.buffer_offset = off;
+            reg->aliases.push_back(a);
+            reg->alias_widest = std::max(reg->alias_widest, m.end - m.title_va);
+            scan.emplace_back(m.title_va, m.end);
+        }
+        reg->scan_aliases = maps.size();
+        std::vector<std::pair<leonida::ResourceId, leonida::MetalBinding>> bindings;
+        state_.context->title_buffer_bindings(state_.arena.size, bindings);
+        for (const auto& [id, b] : bindings) {
+            reg->slot133.push_back({b.va, b.va + b.size, id, b.buffer, b.buffer_offset, b.buffer != state_.arena.buffer});
+            reg->slot133_widest = std::max<std::uint64_t>(reg->slot133_widest, b.size);
+            scan.emplace_back(b.va, b.va + b.size);
+        }
+        reg->scan_slot133 = bindings.size();
+        std::sort(reg->slot133.begin(), reg->slot133.end(), [](const auto& a, const auto& b) { return a.va < b.va; });
+        std::sort(reg->aliases.begin(), reg->aliases.end(), [](const auto& a, const auto& b) { return a.va < b.va; });
+        {
+            std::lock_guard lock(state_.title_window_mutex);
+            reg->pool_base = state_.title_pool_base;
+            reg->chunk_bytes = std::max<std::uint64_t>(1, state_.title_pool_chunk_bytes);
+            reg->pool_size = state_.title_pool_size;
+            for (std::size_t k = 0; k < state_.title_pool_chunks.size(); ++k)
+                if (const auto& buffer = state_.title_pool_chunks[k].buffer) {
+                    reg->pool_buffers.push_back({buffer.get(), k, 1, buffer->size(), false});
+                    ++reg->pool_chunks;
+                }
+            for (const auto& [key, c] : state_.title_pool_spans)
+                if (c.buffer) {
+                    reg->pool_buffers.push_back({c.buffer.get(), key >> 16, key & 0xffff, c.buffer->size(), true});
+                    ++reg->pool_spans;
+                }
+        }
+        std::sort(scan.begin(), scan.end());
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+        for (const auto& r : scan) {
+            if (r.second <= r.first) continue;
+            if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+            else merged.push_back(r);
+        }
+        scan = std::move(merged);
+        return reg;
+    }
+    static void locate_owners(const LocateRegistry& reg, std::uint64_t a, std::vector<record_locate::Owner>& out) {
+        using record_locate::Owner;
+        const auto& written = leonida::draw_index::Written::get();
+        const auto judge = [&](Owner& o, const void* buffer, std::uint64_t buffer_offset, std::uint64_t container_offset,
+                               std::uint64_t container_bytes) {
+            if (!buffer || !reg.tracking) return;
+            o.written = written.overlaps(buffer, buffer_offset, 32) ? 1 : 0;
+            o.written_bytes = written.overlap_bytes(buffer, container_offset, container_bytes);
+        };
+        char text[256];
+        {
+            auto it = std::upper_bound(reg.slot133.begin(), reg.slot133.end(), a,
+                                       [](std::uint64_t v, const auto& s) { return v < s.va; });
+            while (it != reg.slot133.begin()) {
+                --it;
+                if (a - it->va > reg.slot133_widest) break;
+                if (a >= it->end) continue;
+                Owner o;
+                o.kind = "slot-133 buffer";
+                o.id = it->id;
+                o.base = it->va;
+                o.size = it->end - it->va;
+                o.offset = a - it->va;
+                std::snprintf(text, sizeof text, "resource %llu [0x%llx, 0x%llx) %s (%.1f KiB, backing buffer %p)",
+                              static_cast<unsigned long long>(it->id), static_cast<unsigned long long>(it->va),
+                              static_cast<unsigned long long>(it->end), it->window ? "title-page window" : "shadow copy in the arena",
+                              double(o.size) / 1024.0, it->buffer);
+                o.detail = text;
+                judge(o, it->buffer, it->buffer_offset + o.offset, it->buffer_offset, o.size);
+                out.push_back(std::move(o));
+            }
+        }
+        {
+            auto it = std::upper_bound(reg.aliases.begin(), reg.aliases.end(), a,
+                                       [](std::uint64_t v, const auto& m) { return v < m.va; });
+            if (it != reg.aliases.begin()) {
+                --it;
+                if (a < it->end) {
+                    Owner o;
+                    o.kind = "alias window";
+                    o.id = it->shader_va;
+                    o.base = it->va;
+                    o.size = it->end - it->va;
+                    o.offset = a - it->va;
+                    std::snprintf(text, sizeof text, "[0x%llx, 0x%llx) shader VA 0x%llx (%.1f KiB, buffer %p)",
+                                  static_cast<unsigned long long>(it->va), static_cast<unsigned long long>(it->end),
+                                  static_cast<unsigned long long>(it->shader_va), double(o.size) / 1024.0, it->buffer);
+                    o.detail = text;
+                    judge(o, it->buffer, it->buffer_offset + o.offset, it->buffer_offset, o.size);
+                    out.push_back(std::move(o));
+                }
+            }
+        }
+        void* host = nullptr;
+        std::uint64_t run = 0;
+        if (reg.pool_base && rt::xmem::title_pool_view(a, &host, &run) && run) {
+            const auto pool_offset = std::uint64_t(static_cast<const std::uint8_t*>(host) - reg.pool_base);
+            const std::uint64_t k = pool_offset / reg.chunk_bytes;
+            bool any = false;
+            for (const auto& p : reg.pool_buffers) {
+                if (k < p.first || k >= p.first + p.count) continue;
+                any = true;
+                Owner o;
+                o.kind = p.span ? "pool span buffer" : "pool chunk buffer";
+                o.id = p.first;
+                o.base = p.first * reg.chunk_bytes;
+                o.size = p.bytes;
+                o.offset = pool_offset - o.base;
+                std::snprintf(text, sizeof text, "pool offset 0x%llx, %llu chunk(s) from chunk %llu (%.1f KiB, buffer %p)",
+                              static_cast<unsigned long long>(o.base), static_cast<unsigned long long>(p.count),
+                              static_cast<unsigned long long>(p.first), double(o.size) / 1024.0, p.buffer);
+                o.detail = text;
+                judge(o, p.buffer, o.offset, 0, o.size);
+                out.push_back(std::move(o));
+            }
+            if (!any) {
+                Owner o;
+                o.kind = "pool, no chunk buffer";
+                o.id = k;
+                o.base = k * reg.chunk_bytes;
+                o.size = reg.chunk_bytes;
+                o.offset = pool_offset - o.base;
+                std::snprintf(text, sizeof text, "pool offset 0x%llx (chunk %llu has no buffer)",
+                              static_cast<unsigned long long>(o.base), static_cast<unsigned long long>(k));
+                o.detail = text;
+                out.push_back(std::move(o));
+            }
+        }
+    }
+    void locate_present(std::chrono::steady_clock::time_point now) {
+        const auto& when = record_locate::schedule();
+        if (locate_round_ >= when.size() || locate_running_.load(std::memory_order_acquire)) return;
+        if (!locate_world_known_) {
+            auto* scene = state_.context->scene();
+            const bool by_scene = scene && scene->upscaled_frames() >= 1;
+            if (!by_scene && (scene || miss_seen_.empty())) return;
+            locate_world_known_ = true;
+            locate_world_ = now;
+            std::fprintf(stderr, "[rt] d3d12-metal: record locate: world time starts at %s; searches at world+%s s\n",
+                         by_scene ? "the first upscaled frame" : "the first missed T# (no scene probe)",
+                         [&] {
+                             std::string text;
+                             for (const double s : when) text += (text.empty() ? "" : ", ") + std::to_string(int(s));
+                             return text;
+                         }().c_str());
+        }
+        const double since = std::chrono::duration<double>(now - locate_world_).count();
+        if (since < when[locate_round_] || miss_seen_.empty()) return;
+        if (locate_thread_.joinable()) locate_thread_.join();
+        record_locate::Config cfg;
+        cfg.round = ++locate_round_;
+        cfg.world_s = since;
+        cfg.sets.reserve(miss_seen_.size());
+        for (const auto& w : miss_seen_) {
+            if (w[0]) cfg.sets.push_back(w);
+            else ++cfg.skipped_zero;
+        }
+        locate_running_.store(true, std::memory_order_release);
+        locate_thread_ = std::thread([this, cfg = std::move(cfg)]() mutable {
+            auto reg = locate_registry(cfg.title_ranges, cfg.ranges);
+            char note[256];
+            std::snprintf(note, sizeof note,
+                          "%zu title allocations, %zu pool windows, %zu alias windows, %zu slot-133 buffers; pool: %zu chunk "
+                          "and %zu span buffers",
+                          reg->scan_allocations, reg->scan_windows, reg->scan_aliases, reg->scan_slot133, reg->pool_chunks,
+                          reg->pool_spans);
+            cfg.range_note = note;
+            cfg.write_tracking = reg->tracking;
+            cfg.pool_run = [](std::uint64_t va) -> std::uint64_t {
+                void* host = nullptr;
+                std::uint64_t run = 0;
+                return rt::xmem::title_pool_view(va, &host, &run) ? run : 0;
+            };
+            cfg.valid = [](const record_locate::Words& w) {
+                leonida::gfx10::ImageWords words;
+                std::memcpy(words.data(), w.data(), sizeof words);
+                leonida::gfx10::Image image{};
+                return decode_title_tsharp(words, image, false) && image.address && image.width && image.height;
+            };
+            cfg.owners = [reg](std::uint64_t a, std::vector<record_locate::Owner>& out) { locate_owners(*reg, a, out); };
+            cfg.stopped = [this] { return locate_stop_.load(std::memory_order_relaxed); };
+            record_locate::run(std::move(cfg));
+            locate_running_.store(false, std::memory_order_release);
+        });
+    }
+    void locate_join() {
+        locate_stop_.store(true, std::memory_order_relaxed);
+        if (locate_thread_.joinable()) locate_thread_.join();
     }
     void report_miss_ring(unsigned seconds) {
         std::lock_guard lock(miss_mutex_);
@@ -15055,6 +15304,7 @@ public:
         }
         state_.guard_cv.notify_all();
         if (state_.guard.joinable()) state_.guard.join();
+        locate_join();
         if (state_.shaders) state_.shaders->stop(2000);
         state_.upload_queue.reset();
         state_.report_arena();
