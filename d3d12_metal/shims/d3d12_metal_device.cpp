@@ -16329,10 +16329,7 @@ private:
             if (!t->gpu_written && t->layout_known) refresh_title_texture(*t);
             return write(*t);
         }
-        const bool keep_fed = t && t->fed && t->desc == words && miss_protect_enabled() &&
-                              !title_texture_matches(*t, words, srv);
-        if (keep_fed) prot_slot70_.fetch_add(1, std::memory_order_relaxed);
-        if (t && !keep_fed && !title_texture_matches(*t, words, srv)) {
+        if (t && !title_texture_matches(*t, words, srv)) {
             std::vector<DXGI_FORMAT> formats = t->formats;
             const bool same_shape = [&] {
                 auto a = t->desc, b = words;
