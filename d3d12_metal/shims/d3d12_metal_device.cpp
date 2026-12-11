@@ -13720,7 +13720,31 @@ public:
         }();
         return on;
     }
-    std::uint64_t miss_fed_ = 0;
+    std::uint64_t miss_fed_ = 0, miss_bound_ = 0, miss_bind_dropped_ = 0;
+    // Fed T#s have no console heap slot, so no slot refresh binds them once their orphan texture exists: bound here.
+    std::vector<std::pair<std::array<std::uint32_t, 8>, std::uint16_t>> miss_bind_retry_;
+    void retry_miss_binds() {
+        std::size_t budget = 4096;
+        for (std::size_t i = 0; i < miss_bind_retry_.size() && budget;) {
+            --budget;
+            auto& [words, tries] = miss_bind_retry_[i];
+            leonida::gfx10::ImageWords w;
+            std::memcpy(w.data(), words.data(), sizeof(w));
+            const TitleImage r = bind_title_image(state_, w);
+            bool done = r == TitleImage::known || r == TitleImage::bound || r == TitleImage::not_tsharp;
+            if (r == TitleImage::known || r == TitleImage::bound) ++miss_bound_;
+            if (!done && ++tries > 60) {
+                ++miss_bind_dropped_;
+                done = true;
+            }
+            if (done) {
+                miss_bind_retry_[i] = miss_bind_retry_.back();
+                miss_bind_retry_.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
     void report_miss_ring(unsigned seconds) {
         auto* dbg = state_.context->gpu_debug();
         if (!dbg || !dbg->miss_ring_enabled()) return;
@@ -13741,9 +13765,11 @@ public:
                 if (decode_title_tsharp(rec.words, fed, false)) {
                     note_tsharp_miss(fed.address, rec.words);
                     ++miss_fed_;
+                    if (miss_bind_retry_.size() < 16384) miss_bind_retry_.emplace_back(rec.words, 0);
                 }
             }
         }
+        if (miss_feed_on()) retry_miss_binds();
         unsigned logged = 0;
         while (!miss_pending_.empty() && logged < (miss_feed_on() ? 8u : 64u)) {
             const auto [words, meta] = miss_pending_.front();
@@ -13778,10 +13804,12 @@ public:
         if (!any && !read.claimed && !read.dropped) return;
         std::fprintf(stderr,
                      "[rt] d3d12-metal: gpu miss totals t=%.0fs (last %u s): %s; ring: %u claimed, %u new T#s, %u logged, "
-                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans%s\n",
+                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans, %llu bound, %zu waiting to bind, %llu given up%s\n",
                      leonida::run_counters::process_age_s(), seconds, totals.empty() ? "no lookups missed" : totals.c_str(),
                      read.claimed, unsigned(fresh), logged, miss_pending_.size(), read.dropped, read.uncommitted,
                      miss_seen_.size(), static_cast<unsigned long long>(miss_fed_),
+                     static_cast<unsigned long long>(miss_bound_), miss_bind_retry_.size(),
+                     static_cast<unsigned long long>(miss_bind_dropped_),
                      miss_seen_full_ ? " (the seen set or the waiting list was full)" : "");
     }
 
