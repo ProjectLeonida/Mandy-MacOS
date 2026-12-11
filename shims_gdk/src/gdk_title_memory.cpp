@@ -11,6 +11,7 @@ namespace {
 std::atomic<uintptr_t (*)(uintptr_t, uintptr_t)> g_to_cpu{nullptr};
 std::atomic<uintptr_t (*)(uintptr_t)> g_other_view{nullptr};
 std::atomic<void (*)(const void*, size_t)> g_texel_write{nullptr};
+std::atomic<void (*)(const void*, size_t, int)> g_texel_write_from{nullptr};
 std::atomic<bool (*)(void*, const void*, size_t)> g_write{nullptr};
 std::atomic<bool (*)(const void*, size_t)> g_commit{nullptr};
 }  // namespace
@@ -19,6 +20,7 @@ void set_title_memory_hooks(const TitleMemoryHooks& hooks) {
     g_to_cpu = hooks.to_cpu;
     g_other_view = hooks.other_view;
     g_texel_write = hooks.texel_write;
+    g_texel_write_from = hooks.texel_write_from;
     g_write = hooks.write;
     g_commit = hooks.commit;
 }
@@ -35,9 +37,12 @@ uintptr_t title_other_view(uintptr_t address) {
     return fn ? fn(address) : 0;
 }
 
-void title_texel_write(const void* begin, size_t bytes) {
-    if (const auto fn = g_texel_write.load()) fn(begin, bytes);
+void title_texel_write(const void* begin, size_t bytes, int source) {
+    if (const auto from = g_texel_write_from.load()) from(begin, bytes, source);
+    else if (const auto fn = g_texel_write.load()) fn(begin, bytes);
 }
+
+bool title_texel_write_installed() { return g_texel_write_from.load() || g_texel_write.load(); }
 
 bool title_write(void* destination, const void* source, size_t bytes) {
     if (const auto fn = g_write.load()) return fn(destination, source, bytes);

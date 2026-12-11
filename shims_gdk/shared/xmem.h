@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "gpu_label_memory.h"  // leonida::label::Target: the console's value writes (list slots 71 and 72)
@@ -73,6 +74,12 @@ void set_directstorage_used_fn(DirectStorageUsedFn fn);
 // one frame number per 64 KiB page. All pages are resolved before a write starts.
 bool transfer_physical(std::span<const std::uint64_t> pages, std::uint16_t offset,
                        std::span<std::uint8_t> staging, bool write);
+
+// The title addresses [begin, end) that a transfer_physical write of `bytes` at `offset` into `pages` landed at: where
+// those pages are mapped now, appended to `out`. False when xmem does not track them (GTA6RT_METAL_TITLE_WRITE_HOOKS
+// unset), and nothing is appended.
+bool physical_page_ranges(std::span<const std::uint64_t> pages, std::uint16_t offset, std::size_t bytes,
+                          std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& out);
 
 // Console queue slot 31, CopyPageMappingsBatchX (d3d12_xs_device.cpp): maps at `destination` the physical pages that
 // are mapped at `source` now, `pages` 64 KiB pages one after another, or the one page at `source` every time with

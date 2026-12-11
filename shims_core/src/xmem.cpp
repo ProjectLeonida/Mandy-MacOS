@@ -428,6 +428,42 @@ struct LowHold {
 std::vector<LowHold> g_low;
 std::unordered_map<uint64_t, uint64_t> g_held_owner;  // held slot -> page number it backs
 std::map<uintptr_t, uint64_t> g_mapped;      // window page address -> page number
+// GTA6RT_METAL_TITLE_WRITE_HOOKS=1: the same pairs by page number, so that a DirectStorage write into physical pages can
+// be reported at the title addresses that show them without scanning g_mapped.
+std::unordered_multimap<uint64_t, uintptr_t> g_mapped_by_page;
+
+bool track_page_addresses() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_TITLE_WRITE_HOOKS");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+void forget_page_address(uint64_t page, uintptr_t address) {
+    const auto range = g_mapped_by_page.equal_range(page);
+    for (auto it = range.first; it != range.second; ++it)
+        if (it->second == address) {
+            g_mapped_by_page.erase(it);
+            return;
+        }
+}
+
+std::map<uintptr_t, uint64_t>::iterator erase_mapped(std::map<uintptr_t, uint64_t>::iterator it) {
+    if (track_page_addresses()) forget_page_address(it->second, it->first);
+    return g_mapped.erase(it);
+}
+
+void set_mapped(uintptr_t address, uint64_t page) {
+    if (!track_page_addresses()) {
+        g_mapped[address] = page;
+        return;
+    }
+    uint64_t& slot = g_mapped[address];
+    if (slot) forget_page_address(slot, address);
+    slot = page;
+    g_mapped_by_page.emplace(page, address);
+}
 PhysicalPool g_pool;
 bool g_entry = false;  // the pool is a memory entry (entry_pool_wanted and it could be made)
 
@@ -864,7 +900,7 @@ void forget_range(std::map<uintptr_t, Window>& m, uintptr_t start, uintptr_t end
 bool unmap_range_locked(uintptr_t start, uintptr_t end) {
     auto it = g_mapped.lower_bound(start);
     if (g_entry && it != g_mapped.end() && it->first < end) note_removed(start, end);
-    while (it != g_mapped.end() && it->first < end) it = g_mapped.erase(it);
+    while (it != g_mapped.end() && it->first < end) it = erase_mapped(it);
     return gta6rt_vm_decommit(reinterpret_cast<void*>(start), end - start) == GTA6RT_OK;
 }
 
@@ -1272,7 +1308,7 @@ int title_release(void* address, size_t size, uint32_t free_type) {
         }
         if (extent) {
             if (g_entry) note_removed(a, a + extent);
-            for (auto it = g_mapped.lower_bound(a); it != g_mapped.end() && it->first < a + extent;) it = g_mapped.erase(it);
+            for (auto it = g_mapped.lower_bound(a); it != g_mapped.end() && it->first < a + extent;) it = erase_mapped(it);
             forget_range(g_windows, a, a + extent);
         }
         if (auto piece = g_piece_owner.find(a); piece != g_piece_owner.end()) {
@@ -1687,7 +1723,7 @@ bool map_pages_locked(uintptr_t start, const uint64_t* pages, uint64_t count, ui
             return false;
         }
         for (uint64_t k = 0; k < run; ++k) {
-            g_mapped[start + (i + k) * rt::xmem::kPhysicalPageSize] = pages[i + k];
+            set_mapped(start + (i + k) * rt::xmem::kPhysicalPageSize, pages[i + k]);
             g_fresh.erase(pages[i + k]);
         }
         i += run;
@@ -1856,6 +1892,20 @@ bool transfer_physical(std::span<const uint64_t> pages, uint16_t offset, std::sp
         if (write) std::memcpy(host, staging.data() + done, chunk);
         else std::memcpy(staging.data() + done, host, chunk);
         done += chunk;
+    }
+    return true;
+}
+
+bool physical_page_ranges(std::span<const uint64_t> pages, uint16_t offset, size_t bytes,
+                          std::vector<std::pair<uintptr_t, uintptr_t>>& out) {
+    if (!track_page_addresses()) return false;
+    const std::lock_guard lock(g_mutex);
+    const uint64_t end = uint64_t(offset) + bytes;
+    for (uint64_t index = offset / kPhysicalPageSize; index < pages.size() && index * kPhysicalPageSize < end; ++index) {
+        const uint64_t from = std::max<uint64_t>(offset, index * kPhysicalPageSize) - index * kPhysicalPageSize;
+        const uint64_t to = std::min<uint64_t>(end, (index + 1) * kPhysicalPageSize) - index * kPhysicalPageSize;
+        const auto range = g_mapped_by_page.equal_range(pages[index]);
+        for (auto it = range.first; it != range.second; ++it) out.emplace_back(it->second + from, it->second + to);
     }
     return true;
 }

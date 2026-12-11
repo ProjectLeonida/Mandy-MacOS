@@ -50,6 +50,9 @@ generation counter, a callback may terminate its own timer).
 - **title memory hooks** (`support/gdk_title_memory.h`): `set_title_memory_hooks()` is where d3d12_vulkan plugs in
   (`to_cpu`, `other_view`, `texel_write`, `write`, `commit`). Unset, title memory is plain memory and the write is
   `guarded_copy`. The header is private to this module; to let S1.6 call it, it must move to `include/gta6rt/` (not done).
+  `texel_write_from` names the reporter (DirectStorage or other). d3d12_metal installs it behind
+  `GTA6RT_METAL_TITLE_WRITE_HOOKS=1` (d3d12_metal/shims/title_write_hooks.h); DirectStorage reports file, memory and
+  page destinations (the pages through `xmem::physical_page_ranges`, tracked only under that switch).
 - Network, store, user, gamesave and the other xgameruntime classes keep leonida's offline behaviour (unchanged).
 - Not exercised: any call from real guest code. Everything below ran host-side only.
 

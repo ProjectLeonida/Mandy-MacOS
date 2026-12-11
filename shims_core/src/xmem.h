@@ -32,6 +32,12 @@ extern CopyPageMappingsFn copy_page_mappings_fn;
 // resolved before a write starts.
 bool transfer_physical(std::span<const std::uint64_t> pages, std::uint16_t offset, std::span<std::uint8_t> staging, bool write);
 
+// The title addresses [begin, end) that a transfer_physical write of `bytes` at `offset` into `pages` landed at: where
+// those pages are mapped now, appended to `out`. False when xmem does not track them (GTA6RT_METAL_TITLE_WRITE_HOOKS
+// unset), and nothing is appended.
+bool physical_page_ranges(std::span<const std::uint64_t> pages, std::uint16_t offset, std::size_t bytes,
+                          std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& out);
+
 // The title's 32-bit reservations (below 4 GiB) and the run of pool pages each holds: fresh pages mapped there get the
 // slot of their address, so with `contiguous` the reservation [base, base+size) is the same bytes as
 // [host_stretch, host_stretch+size) of the pool, for one no-copy GPU buffer over it.

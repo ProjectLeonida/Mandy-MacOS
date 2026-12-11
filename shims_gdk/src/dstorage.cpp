@@ -1368,8 +1368,17 @@ private:
     // A request that wrote its destination tells the D3D12 layer, whose images of textures in that memory are filled
     // from it (title_texel_writes).
     static HRESULT written(const DSTORAGE_REQUEST& r, HRESULT hr) {
-        if (SUCCEEDED(hr)) rt::gdk::title_texel_write(cpu_destination(r), r.DestinationSize);
+        if (SUCCEEDED(hr)) rt::gdk::title_texel_write(cpu_destination(r), r.DestinationSize, rt::gdk::kTitleWriteDirectStorage);
         return hr;
+    }
+
+    // Where the title sees pages a request wrote: the ranges xmem has them mapped at (none unless it tracks them).
+    static void report_pages(const std::vector<uint64_t>& numbers, uint16_t offset, size_t bytes) {
+        if (!rt::gdk::title_texel_write_installed()) return;
+        std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+        if (!rt::xmem::physical_page_ranges(numbers, offset, bytes, ranges)) return;
+        for (const auto& [begin, end] : ranges)
+            rt::gdk::title_texel_write(reinterpret_cast<const void*>(begin), end - begin, rt::gdk::kTitleWriteDirectStorage);
     }
 
     // The caller may populate or remap the physical page list between enqueue and Submit.
@@ -1379,7 +1388,10 @@ private:
         std::vector<uint64_t> numbers(1 + (buffer.size() - 1 + offset) / 65536);
         if (!guarded_move(numbers.data(), pages, numbers.size() * sizeof(numbers[0])))
             return E_DSTORAGE_ACCESS_VIOLATION;
-        if (rt::xmem::transfer_physical(numbers, offset, buffer, write)) return S_OK;
+        if (rt::xmem::transfer_physical(numbers, offset, buffer, write)) {
+            if (write) report_pages(numbers, offset, buffer.size());
+            return S_OK;
+        }
         return HRESULT_FROM_WIN32(GetLastError());
     }
 

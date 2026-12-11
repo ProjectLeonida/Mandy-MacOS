@@ -26,6 +26,11 @@ namespace rt::xmem {
 
 void set_directstorage_used_fn(DirectStorageUsedFn) {}
 
+bool physical_page_ranges(std::span<const std::uint64_t>, std::uint16_t, std::size_t,
+                          std::vector<std::pair<std::uintptr_t, std::uintptr_t>>&) {
+    return false;
+}
+
 bool transfer_physical(std::span<const std::uint64_t> pages, std::uint16_t offset, std::span<std::uint8_t> staging,
                        bool write) {
     std::lock_guard lock(g_mu);
