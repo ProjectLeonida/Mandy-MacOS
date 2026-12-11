@@ -13630,7 +13630,7 @@ public:
             if (trace_footprint) footprint_trace(footprint);
             if (report_s && ticks % report_s == 0) report_gpu_memory("periodic");
             if (work_s && ticks % work_s == 0) report_work(work_s);
-            if (miss_ring && ticks % 10 == 0) report_miss_ring(10);
+            if (miss_ring && ticks % (miss_feed_on() ? 1 : 10) == 0) report_miss_ring(miss_feed_on() ? 1 : 10);
             if (leonida::MetalContext::census_on() && ticks % census_s == 0) {
                 const std::string census = state_.context->take_census();
                 if (!census.empty())
@@ -13710,6 +13710,17 @@ public:
     std::deque<std::pair<std::array<std::uint32_t, 8>, std::uint32_t>> miss_pending_;
     std::array<std::uint32_t, 16> miss_last_lookups_{}, miss_last_zero_{};
     std::uint64_t miss_seen_full_ = 0;
+    // GTA6RT_METAL_MISS_RING_FEED=1: every T# the shaders report missing is also queued like a CPU-seen miss
+    // (note_tsharp_miss -> make_orphan_textures), so the layer learns T#s that live only in GPU-written records; the
+    // ring is then read every second and at most 8 new T#s a read are logged.
+    static bool miss_feed_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_MISS_RING_FEED");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+    std::uint64_t miss_fed_ = 0;
     void report_miss_ring(unsigned seconds) {
         auto* dbg = state_.context->gpu_debug();
         if (!dbg || !dbg->miss_ring_enabled()) return;
@@ -13725,9 +13736,16 @@ public:
             miss_seen_.insert(rec.words);
             miss_pending_.emplace_back(rec.words, rec.meta);
             ++fresh;
+            if (miss_feed_on()) {
+                leonida::gfx10::Image fed{};
+                if (decode_title_tsharp(rec.words, fed, false)) {
+                    note_tsharp_miss(fed.address, rec.words);
+                    ++miss_fed_;
+                }
+            }
         }
         unsigned logged = 0;
-        while (!miss_pending_.empty() && logged < 64) {
+        while (!miss_pending_.empty() && logged < (miss_feed_on() ? 8u : 64u)) {
             const auto [words, meta] = miss_pending_.front();
             miss_pending_.pop_front();
             namespace g = leonida::gfx10;
@@ -13760,10 +13778,11 @@ public:
         if (!any && !read.claimed && !read.dropped) return;
         std::fprintf(stderr,
                      "[rt] d3d12-metal: gpu miss totals t=%.0fs (last %u s): %s; ring: %u claimed, %u new T#s, %u logged, "
-                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far%s\n",
+                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans%s\n",
                      leonida::run_counters::process_age_s(), seconds, totals.empty() ? "no lookups missed" : totals.c_str(),
                      read.claimed, unsigned(fresh), logged, miss_pending_.size(), read.dropped, read.uncommitted,
-                     miss_seen_.size(), miss_seen_full_ ? " (the seen set or the waiting list was full)" : "");
+                     miss_seen_.size(), static_cast<unsigned long long>(miss_fed_),
+                     miss_seen_full_ ? " (the seen set or the waiting list was full)" : "");
     }
 
     void report_gpu_memory(const char* why) {
