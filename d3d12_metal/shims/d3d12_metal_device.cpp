@@ -12261,6 +12261,8 @@ struct TitleTexture {
     bool hook_marked = false;               // marked stale by a reported write (GTA6RT_METAL_TITLE_WRITE_HOOKS), not refilled yet
     bool hook_waiting = false;              // a reported write hit it while it waited for readable memory, not readable yet
     bool hook_recheck = false;              // ... and its probe is still to be made (at most kHookRechecks a pass)
+    bool wanted_retried = false;            // GTA6RT_METAL_TITLE_WANTED_RETRY_MS asked for its probe; not made yet
+    bool wanted_found = false;              // ... and the probe found it readable; not filled yet
     leonida::TextureReadability memory;     // protected by title_texture_mutex
     std::vector<DXGI_FORMAT> formats;       // owned: the image's format and castable view formats
     std::uint64_t hash = 0;                 // hash_guarded (sampled) of the bytes the image was last filled from
@@ -12833,6 +12835,30 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
     return TitleImage::bound;
 }
 
+std::uint64_t title_readable_prefix(std::uint64_t va, std::uint64_t bytes) {
+    std::uint64_t at = va;
+    while (at < va + bytes) {
+        MEMORY_BASIC_INFORMATION m{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), &m, sizeof m) ||
+            m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(m.Protect & 0xff))
+            break;
+        const std::uint64_t end = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
+        if (end <= at) break;
+        at = end;
+    }
+    return std::min(at, va + bytes) - va;
+}
+bool title_pool_covers(std::uint64_t va, std::uint64_t bytes) {
+    if (!va || !bytes) return false;
+    for (std::uint64_t at = va; at < va + bytes;) {
+        void* host = nullptr;
+        std::uint64_t run = 0;
+        if (!rt::xmem::title_pool_view(at, &host, &run) || !run) return false;
+        at += run;
+    }
+    return true;
+}
+
 // GTA6RT_METAL_MISS_RING: what the layer has for a T# a shader looked up and missed, and what bind_title_image would do
 // with it now (its checks run without binding, registering or counting anything). The first part of each text is the
 // bindless table and the image entry, then the title texture registry at the T#'s address, then the verdict.
@@ -12895,6 +12921,25 @@ std::string explain_title_tsharp(DeviceState& device, const leonida::gfx10::Imag
                           d ? unsigned(d->MipLevels) : 0u, d ? unsigned(d->DepthOrArraySize) : 0u,
                           t.gpu_written ? ", gpu_written" : "", t.stale ? ", stale" : "", t.over_budget ? ", over_budget" : "",
                           t.resident_mip, t.base_floor, static_cast<unsigned long long>(t.fills));
+            out += b;
+            const std::uint64_t span = t.layout_known ? t.layout.layout.size : t.span;
+            MEMORY_BASIC_INFORMATION first{}, last{};
+            const bool first_ok = t.cpu && VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(t.cpu)), &first, sizeof first);
+            const bool last_ok = t.cpu && span &&
+                                 VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(t.cpu + span - 1)), &last, sizeof last);
+            void* pool_host = nullptr;
+            std::uint64_t pool_run = 0;
+            const bool pool_first = t.cpu && rt::xmem::title_pool_view(t.cpu, &pool_host, &pool_run);
+            std::snprintf(b, sizeof b,
+                          "; memory: pending %s, first byte state 0x%lx prot 0x%lx, last byte state 0x%lx prot 0x%lx, "
+                          "readable prefix %llu of %llu bytes, pool %s, layout %s",
+                          t.memory.pending() ? "yes" : "no", first_ok ? (unsigned long)first.State : 0ul,
+                          first_ok ? (unsigned long)first.Protect : 0ul, last_ok ? (unsigned long)last.State : 0ul,
+                          last_ok ? (unsigned long)last.Protect : 0ul,
+                          static_cast<unsigned long long>(t.cpu ? title_readable_prefix(t.cpu, span) : 0),
+                          static_cast<unsigned long long>(span),
+                          !pool_first ? "no" : title_pool_covers(t.cpu, span) ? "all" : "part",
+                          !t.layout_known ? "none" : t.layout_from_xg ? "xg" : t.layout_guessed ? "guess" : "view");
             out += b;
         }
     }
@@ -15854,6 +15899,16 @@ public:
         return cap;
     }
 
+    // GTA6RT_METAL_TITLE_WANTED_RETRY_MS=<ms> (0, the default: off): a title texture that is stale, never filled and
+    // not mapped is probed again at most this often, instead of at the next retry of all.
+    static std::uint64_t wanted_retry_ms() {
+        static const std::uint64_t ms = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_WANTED_RETRY_MS");
+            return v && *v ? std::strtoull(v, nullptr, 10) : 0ull;
+        }();
+        return ms;
+    }
+
     void refresh_title_textures() {
         if (t_in_title_textures) return;
         refresh_mapped_titles();
@@ -15926,7 +15981,15 @@ public:
                 ++hook_rechecks;
                 ++stats.hook_rechecked;
             }
-            if (!title_texture_readable(t)) return;
+            const bool readable = title_texture_readable(t);
+            if (t.wanted_retried) {
+                t.wanted_retried = false;
+                if (readable) {
+                    ++stats.wanted_readable;
+                    t.wanted_found = true;
+                }
+            }
+            if (!readable) return;
             if (t.hook_waiting) {
                 t.hook_waiting = false;
                 ++stats.hook_released;
@@ -15961,7 +16024,12 @@ public:
                 return;
             }
             const auto fill_start = clock::now();
+            const std::uint64_t fills_before = t.fills;
             filled += fill_title_texture(t, false);
+            if (t.wanted_found && t.fills > fills_before) {
+                t.wanted_found = false;
+                ++stats.wanted_filled;
+            }
             const std::uint64_t fill_ns =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - fill_start).count();
             stats.fill_ns += fill_ns;
@@ -16005,6 +16073,26 @@ public:
         title_map_generation_ = map_now;
         if (now - title_retry_all_ >= kRetryAll) map_all = true;
         if (map_all) title_retry_all_ = now;
+        if (const std::uint64_t ms = wanted_retry_ms(); ms && now - title_wanted_retry_ >= std::chrono::milliseconds(ms)) {
+            title_wanted_retry_ = now;
+            constexpr std::size_t kWantedCap = 512;
+            const std::size_t count = entries.size();
+            std::size_t retried = 0, scanned = 0;
+            for (; scanned < count && retried < kWantedCap; ++scanned) {
+                TitleTexture& t = *entries[(title_wanted_cursor_ + scanned) % count].second;
+                if (!t.stale || t.fills || t.mapped || t.gpu_written || !t.layout_known || !t.resource || !t.memory.pending())
+                    continue;
+                t.memory.retry();
+                t.wanted_retried = true;
+                ++retried;
+            }
+            title_wanted_cursor_ = count ? (title_wanted_cursor_ + scanned) % count : 0;
+            ++stats.wanted_triggers;
+            stats.wanted_retried += retried;
+            stats.wanted_max_ns = std::max<std::uint64_t>(
+                stats.wanted_max_ns,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - now).count());
+        }
         leonida::merge_title_writes(title_map_changes_);
         stats.map_ranges += title_map_changes_.size();
         stats.map_all += map_all;
@@ -16423,6 +16511,8 @@ private:
         // (slot-70 views, new images). A recheck is a probe of a texture whose memory was not readable at its last
         // probe; readable_now counts the rechecks that found it readable.
         std::array<std::uint64_t, 2> probes{}, probe_ns{}, rechecks{}, readable_now{};
+        // GTA6RT_METAL_TITLE_WANTED_RETRY_MS, since the last log line
+        std::uint64_t wanted_triggers = 0, wanted_retried = 0, wanted_readable = 0, wanted_filled = 0, wanted_max_ns = 0;
         std::chrono::steady_clock::time_point last_log{};
     };
     TitleTextureStats title_stats_;                                 // under title_texture_mutex
@@ -16729,6 +16819,8 @@ private:
     std::uint64_t title_refresh_cursor_ = 0;                       // under title_texture_mutex
     std::uint64_t title_map_generation_ = 0;                       // likewise: the map changes the passes have seen
     std::chrono::steady_clock::time_point title_retry_all_{};      // likewise
+    std::chrono::steady_clock::time_point title_wanted_retry_{};   // likewise
+    std::size_t title_wanted_cursor_ = 0;                          // likewise
     leonida::TitleWriteRanges title_map_changes_;                  // likewise, scratch
     VkDeviceSize retired_backing_ = 0;
     std::vector<std::pair<std::vector<std::pair<leonida::gpu::Fence*, std::uint64_t>>, Resource*>>
@@ -17171,30 +17263,9 @@ private:
         }();
         return on;
     }
-    static bool pool_covers(std::uint64_t va, std::uint64_t bytes) {
-        if (!va || !bytes) return false;
-        for (std::uint64_t at = va; at < va + bytes;) {
-            void* host = nullptr;
-            std::uint64_t run = 0;
-            if (!rt::xmem::title_pool_view(at, &host, &run) || !run) return false;
-            at += run;
-        }
-        return true;
-    }
+    static bool pool_covers(std::uint64_t va, std::uint64_t bytes) { return title_pool_covers(va, bytes); }
     std::uint64_t pool_readable_ = 0, short_tail_ = 0, partial_resident_ = 0;  // under title_texture_mutex
-    static std::uint64_t readable_prefix(std::uint64_t va, std::uint64_t bytes) {
-        std::uint64_t at = va;
-        while (at < va + bytes) {
-            MEMORY_BASIC_INFORMATION m{};
-            if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), &m, sizeof m) ||
-                m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(m.Protect & 0xff))
-                break;
-            const std::uint64_t end = reinterpret_cast<std::uintptr_t>(m.BaseAddress) + m.RegionSize;
-            if (end <= at) break;
-            at = end;
-        }
-        return std::min(at, va + bytes) - va;
-    }
+    static std::uint64_t readable_prefix(std::uint64_t va, std::uint64_t bytes) { return title_readable_prefix(va, bytes); }
 
     // GTA6RT_METAL_TITLE_BACK_MB (0, the default: no limit): Metal textures made for deferred title textures at their
     // fill, in bytes; past it a texture stays deferred (over_budget) and is not visited again.
@@ -18619,6 +18690,15 @@ private:
                              static_cast<unsigned long long>(s.hook_released), waiting, static_cast<unsigned long long>(s.hook_refills));
                 for (int i = 0; i < 3; ++i) s.hook_ranges[i] = s.hook_bytes[i] = s.hook_stale[i] = 0;
                 s.hook_covered = s.hook_waiting = s.hook_rechecked = s.hook_released = s.hook_refills = 0;
+            }
+            if (wanted_retry_ms()) {
+                std::fprintf(stderr,
+                             "[rt] title texture wanted retry (every %llu ms, 10 s): %llu triggers, %llu textures retried, "
+                             "%llu found readable after it, %llu filled after it, max %.3f ms a trigger\n",
+                             static_cast<unsigned long long>(wanted_retry_ms()), static_cast<unsigned long long>(s.wanted_triggers),
+                             static_cast<unsigned long long>(s.wanted_retried), static_cast<unsigned long long>(s.wanted_readable),
+                             static_cast<unsigned long long>(s.wanted_filled), double(s.wanted_max_ns) * 1e-6);
+                s.wanted_triggers = s.wanted_retried = s.wanted_readable = s.wanted_filled = s.wanted_max_ns = 0;
             }
             s.written_ns = s.every_pass_ns = s.every_pass_visits = s.fill_ns = s.map_ranges = s.map_all = 0;
             s.hash_ns = s.refresh_ns = s.max_refresh_ns = 0;
