@@ -14021,7 +14021,11 @@ public:
             if (state_.context->buffer_at(m.shader_va, bytes, b, off)) a.buffer = b, a.buffer_offset = off;
             reg->aliases.push_back(a);
             reg->alias_widest = std::max(reg->alias_widest, m.end - m.title_va);
-            scan.emplace_back(m.title_va, m.end);
+            static const bool skip_aliases = [] {
+                const char* v = std::getenv("GTA6RT_METAL_RECORD_LOCATE_SKIP_ALIASES");
+                return v && *v && std::strcmp(v, "0") != 0;
+            }();
+            if (!skip_aliases) scan.emplace_back(m.title_va, m.end);
         }
         reg->scan_aliases = maps.size();
         std::vector<std::pair<leonida::ResourceId, leonida::MetalBinding>> bindings;
