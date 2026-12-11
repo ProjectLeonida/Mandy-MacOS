@@ -13720,7 +13720,7 @@ public:
         }();
         return on;
     }
-    std::uint64_t miss_fed_ = 0, miss_bound_ = 0, miss_bind_dropped_ = 0;
+    std::uint64_t miss_fed_ = 0, miss_bound_ = 0, miss_bind_dropped_ = 0, miss_repeat_bound_ = 0, miss_repeat_unbound_ = 0;
     // Fed T#s have no console heap slot, so no slot refresh binds them once their orphan texture exists: bound here.
     std::vector<std::pair<std::array<std::uint32_t, 8>, std::uint16_t>> miss_bind_retry_;
     void retry_miss_binds() {
@@ -13752,7 +13752,15 @@ public:
         constexpr std::size_t kSeenCap = 65536, kPendingCap = 4096;
         std::uint64_t fresh = 0;
         for (const auto& rec : read.records) {
-            if (miss_seen_.count(rec.words)) continue;
+            if (miss_seen_.count(rec.words)) {
+                if (miss_feed_on()) {
+                    leonida::gfx10::ImageWords w;
+                    std::memcpy(w.data(), rec.words.data(), sizeof(w));
+                    std::lock_guard lock(state_.descriptor_mutex);
+                    ++(state_.image_entries.count(w) ? miss_repeat_bound_ : miss_repeat_unbound_);
+                }
+                continue;
+            }
             if (miss_seen_.size() >= kSeenCap || miss_pending_.size() >= kPendingCap) {
                 ++miss_seen_full_;
                 continue;
@@ -13804,12 +13812,13 @@ public:
         if (!any && !read.claimed && !read.dropped) return;
         std::fprintf(stderr,
                      "[rt] d3d12-metal: gpu miss totals t=%.0fs (last %u s): %s; ring: %u claimed, %u new T#s, %u logged, "
-                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans, %llu bound, %zu waiting to bind, %llu given up%s\n",
+                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans, %llu bound, %zu waiting to bind, %llu given up; seen again while bound %llu, unbound %llu%s\n",
                      leonida::run_counters::process_age_s(), seconds, totals.empty() ? "no lookups missed" : totals.c_str(),
                      read.claimed, unsigned(fresh), logged, miss_pending_.size(), read.dropped, read.uncommitted,
                      miss_seen_.size(), static_cast<unsigned long long>(miss_fed_),
                      static_cast<unsigned long long>(miss_bound_), miss_bind_retry_.size(),
                      static_cast<unsigned long long>(miss_bind_dropped_),
+                     static_cast<unsigned long long>(miss_repeat_bound_), static_cast<unsigned long long>(miss_repeat_unbound_),
                      miss_seen_full_ ? " (the seen set or the waiting list was full)" : "");
     }
 
