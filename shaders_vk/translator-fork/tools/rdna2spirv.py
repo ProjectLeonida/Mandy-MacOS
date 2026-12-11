@@ -44,6 +44,7 @@ import waterfall_fold  # noqa: E402  (translator-fork)
 import wave_uniform  # noqa: E402  (translator-fork)
 import speckle_fix  # noqa: E402  (translator-fork)
 import wround_halves  # noqa: E402  (translator-fork)
+import scalar_bcast  # noqa: E402  (translator-fork)
 import lanes_in_thread  # noqa: E402  (translator-fork)
 import lanes_cs  # noqa: E402  (translator-fork)
 import draw_index  # noqa: E402  (translator-fork)
@@ -407,6 +408,11 @@ class Gen:
         self.struct_insns = 0               # VALU instructions inside them
         self.legacy_mul_lite = False        # translator-fork --legacy-mul-lite
         self.legacy_lite_count = 0          # legacy multiplies emitted as one select
+        self.sb_ok = frozenset()            # translator-fork --scalar-broadcast: scalar loads with proven-uniform operands
+        self.sb_why = {}                    # ... and the reason for each of the others
+        self.sb_stage = None                # reason no load of this shader may broadcast (stage, wave size, partial wave)
+        self.sb_count = Counter()           # scalar loads / dwords broadcast, per-lane by reason
+        self.lane_region = 0                # inside a folded lane-local region (an `if (active)` around scalar code)
         self.exec_guards_elided = 0         # EXEC reads (guards, masks) folded to true
         self.cur_uniform_vote = False
         self.x_rl_cache = {}            # translator-fork --readlane-batch: VGPR -> read() of the current round
@@ -12858,7 +12864,8 @@ class Gen:
         guarded = {}
         runtime_bound = lim is not None and not (lim_val is not None and reg is None)
         exec_guard = self.cur_ins is not None and self.cur_ins.get("exec_guard")
-        if runtime_bound or exec_guard:
+        bcast = scalar_bcast.ON and self.scalar_bcast_decide(n, runtime_bound, lim_val, imm)
+        if runtime_bound or exec_guard or bcast:
             # A run-time bound: dword i is in range when off + 4*i + 4 <= limit, and out of range it is 0 with memory
             # not read. The ends grow with i, so "dword i in range" implies every dword before it is: one selection
             # on dword 0 covers the load. Inside it each dword reads at index i when in range, else at index 0 (in
@@ -12883,6 +12890,17 @@ class Gen:
             if exec_guard:
                 gate = self.tmp()
                 self.emit(f"{gate} = OpLogicalAnd %bool {self.active_b()} {oks[0]}")
+            if bcast:
+                # The words are one value per wave: the first invocation of the SIMD group fetches them and the
+                # others take its copy. The bound is uniform too, so `gate` decides the same in every invocation.
+                elect = self.tmp()
+                self.emit(f"{elect} = OpGroupNonUniformElect %bool {self.cu(3)}")
+                if gate == "%true":
+                    gate = elect
+                else:
+                    both = self.tmp()
+                    self.emit(f"{both} = OpLogicalAnd %bool {elect} {gate}")
+                    gate = both
             lbl_do, lbl_end = self.tmp() + "_do", self.tmp() + "_end"
             pre = self.current_label_placeholder()
             self.emit(f"OpSelectionMerge {lbl_end} None")
@@ -12891,23 +12909,65 @@ class Gen:
             got_in = []
             for i in range(n):
                 idx, p, got, val = (self.tmp() for _ in range(4))
-                if i == 0:
-                    idx = self.cu(0)
+                if bcast and oks[i] == "%false":
+                    got_in.append(None)
+                    continue
+                if i == 0 or (bcast and oks[i] == "%true"):
+                    idx = self.cu(i if bcast else 0)
                 else:
                     self.emit(f"{idx} = OpSelect %uint {oks[i]} {self.cu(i)} {self.cu(0)}")
                 self.emit(f"{p} = OpAccessChain %_ptr_PSB_uint {ptr} {idx}")
                 self.emit(f"{got} = OpLoad %uint {p} Aligned 4")
-                if i == 0:
+                if i == 0 or (bcast and oks[i] == "%true"):
                     val = got
                 else:
                     self.emit(f"{val} = OpSelect %uint {oks[i]} {got} {self.cu(0)}")
                 got_in.append(val)
+            groups = []
+            if bcast:
+                # Up to four dwords travel as one vector: one phi and one broadcast, not one each.
+                for k in range(0, n, 4):
+                    live = [i for i in range(k, min(k + 4, n)) if got_in[i] is not None]
+                    if len(live) < 2 or len(live) != min(4, n - k):
+                        groups += [[i] for i in live]
+                        continue
+                    vec = self.tmp()
+                    self.emit(f"{vec} = OpCompositeConstruct %v{len(live)}uint_sb " + " ".join(got_in[i] for i in live))
+                    groups.append((live, vec))
             self.emit(f"OpBranch {lbl_end}")
             self.emit(f"{lbl_end} = OpLabel")
-            for i in range(n):
-                v = self.tmp()
-                self.emit(f"{v} = OpPhi %uint {got_in[i]} {lbl_do} {self.cu(0)} {pre}")
-                guarded[i] = v
+            if not bcast:
+                for i in range(n):
+                    v = self.tmp()
+                    if got_in[i] is None:
+                        guarded[i] = self.cu(0)
+                        continue
+                    self.emit(f"{v} = OpPhi %uint {got_in[i]} {lbl_do} {self.cu(0)} {pre}")
+                    guarded[i] = v
+            else:
+                phis = []
+                for g in groups:
+                    v = self.tmp()
+                    if isinstance(g, tuple):
+                        t = f"%v{len(g[0])}uint_sb"
+                        self.emit(f"{v} = OpPhi {t} {g[1]} {lbl_do} %null_{t[1:]} {pre}")
+                    else:
+                        self.emit(f"{v} = OpPhi %uint {got_in[g[0]]} {lbl_do} {self.cu(0)} {pre}")
+                    phis.append(v)
+                for i in range(n):
+                    guarded[i] = self.cu(0)
+                for g, v in zip(groups, phis):
+                    r = self.tmp()
+                    if isinstance(g, tuple):
+                        self.emit(f"{r} = OpGroupNonUniformBroadcastFirst %v{len(g[0])}uint_sb {self.cu(3)} {v}")
+                        for e, i in enumerate(g[0]):
+                            x = self.tmp()
+                            self.emit(f"{x} = OpCompositeExtract %uint {r} {e}")
+                            guarded[i] = x
+                    else:
+                        self.emit(f"{r} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {v}")
+                        guarded[g[0]] = r
+                self.uses_bcast_first = True
         for i in range(n):
             p, v = self.tmp(), self.tmp()
             if i in guarded:
@@ -12931,6 +12991,41 @@ class Gen:
                 store_slot(d["r"][i], v)
             else:
                 self.store_reg("sgpr", d["r"] + i, v)
+
+    def scalar_bcast_decide(self, n, runtime_bound, lim_val, imm):
+        """--scalar-broadcast: whether the scalar load being translated (n dwords) runs on one invocation of the SIMD
+        group. The conditions, each established here or in scalar_bcast.py:
+          stage     compute or mesh, whole waves, so a SIMD group is half of one console wave (emulated wave64) or one
+                    wave (native wave32); other stages and wave64 kernels not emulated never broadcast
+          control   every invocation of the group runs the instruction: not inside a folded lane-local region (an
+                    `if (active)` around scalar code) or an active run; the emulated rounds, %pc and the votes behind
+                    every other branch are one value per wave
+          operands  the address, offset and V# words are SGPRs or constants holding one value in the wave (the dataflow
+                    of wave_uniform): not a lane-local copy, a lane mask or the result of a load that only lanes that
+                    are on run (exec_guard)
+          first     Elect and BroadcastFirst pick the first invocation that runs it, and one does (this one): the words
+                    it loads are those every invocation would load
+        Counted per instruction and per dword in sb_count; a load that reads no memory at all (bound known to be
+        exceeded) stays the old code and is not counted."""
+        ins = self.cur_ins
+        why = self.sb_stage
+        if why is None:
+            if self.lane_region:
+                why = "lane-region"
+            elif self.active_run:
+                why = "active-run"
+            elif ins is None or id(ins) not in self.sb_ok:
+                why = self.sb_why.get(id(ins), "not-proven") if ins is not None else "not-proven"
+        if why is None and not runtime_bound and not any(lim_val is None or lim_val >= imm + 4 * i + 4 for i in range(n)):
+            return False
+        if why is None:
+            self.sb_count["broadcast"] += 1
+            self.sb_count["broadcast_dwords"] += n
+            return True
+        self.sb_count["per_lane"] += 1
+        self.sb_count["per_lane_dwords"] += n
+        self.sb_count["why_" + why] += 1
+        return False
 
     # ---- images: T#/S# -> bindless index through a runtime-filled hash table ----
     # Table layout (storage buffer, set 0 binding 2): uint mask; then entries of 10 uints:
@@ -16093,13 +16188,14 @@ def assemble(gen):
     gen.uses_pc_tail = PC_TAIL_UBO and (gen.uses_heap or gen.uses_codebase or msc)
     if gen.emulate:
         # No subgroup operation is left (x_round does them through %x_buf), so none of their capabilities.
-        if any(("OpGroupNonUniform" in l and not speckle_fix.quad_ok(gen, l) and not wround_halves.shuffle_ok(gen, l))
+        if any(("OpGroupNonUniform" in l and not speckle_fix.quad_ok(gen, l) and not wround_halves.shuffle_ok(gen, l)
+                and not scalar_bcast_ok(gen, l))
                or ("%sg_lane" in l and not wround_halves.shuffle_ok(gen, l))
                for b in gen.blocks + list(gen.x_segs.values()) if b is not None for l in b):
             raise Unsupported("wave64 emulation: a subgroup operation is left")
         gen.uses_subgroup = gen.uses_vote = gen.uses_ballot = gen.uses_wave_bits = gen.uses_quad = False
         gen.uses_quad = bool(getattr(gen, "speckle_cs_lod", 0))
-        gen.uses_bcast_first = False
+        gen.uses_bcast_first = bool(gen.sb_count["broadcast"])
         wround_halves.keep_shuffle_caps(gen)
         x_waves, x_mask, x_sched, x_sink = gen.x_sizes()
         x_zero = x_sink - x_mask           # mask and schedule words: zeroed before the first round
@@ -16514,6 +16610,10 @@ def assemble(gen):
         types += ["%v2uint_d = OpTypeVector %uint 2"]
     if gen.uses_ballot and not st_types:
         types += ["%v4uint_bal = OpTypeVector %uint 4"]
+    if gen.sb_count["broadcast"]:
+        types += ["%v2uint_sb = OpTypeVector %uint 2", "%v3uint_sb = OpTypeVector %uint 3",
+                  "%v4uint_sb = OpTypeVector %uint 4", "%null_v2uint_sb = OpConstantNull %v2uint_sb",
+                  "%null_v3uint_sb = OpConstantNull %v3uint_sb", "%null_v4uint_sb = OpConstantNull %v4uint_sb"]
     if gen.uses_fmt_size:
         sizes = [Gen.FORMATS[c][0] if c in Gen.FORMATS else 0 for c in range(128)]
         types += [f"%fmt_size_arr = OpTypeArray %uint {gen.cu(128)}",
@@ -17277,6 +17377,32 @@ WAVE64_RE = re.compile(
 )
 # Wave32-only EXEC mask ops, used to catch a wave64 FSSM header contradicting wave32 code.
 WAVE32_RE = re.compile(r"_(?:saveexec|wrexec)_b32\b")
+
+
+def scalar_bcast_ok(g, line):
+    return g.sb_count["broadcast"] > 0 and ("OpGroupNonUniformElect " in line or "OpGroupNonUniformBroadcastFirst " in line)
+
+
+def scalar_bcast_stage(g):
+    """--scalar-broadcast: why no scalar load of this shader may be broadcast over the SIMD group, or None. A SIMD
+    group (32 invocations, consecutive in the linear local index, as on Metal) must lie inside one console wave: a
+    native wave32 kernel is one wave per group, an emulated wave64 kernel in whole waves is two groups per wave
+    (wave = local index / 64). A pixel, vertex or geometry invocation has no such mapping, and a native wave64
+    kernel does not run on 32-wide groups."""
+    spec = g.cs or g.ms
+    if g.stage not in ("cs", "ms") or not spec:
+        return "stage"
+    if g.emulate:
+        threads = spec["size"][0] * spec["size"][1] * spec["size"][2]
+        return None if (g.wave64 and g.x_lanes == threads and threads % 64 == 0) else "partial-wave"
+    return "wave64-native" if g.wave64 else None
+
+
+def scalar_bcast_prepare(g, blocks, succ):
+    if scalar_bcast.ON:
+        g.sb_stage = scalar_bcast_stage(g)
+        if g.sb_stage is None:
+            g.sb_ok, g.sb_why = scalar_bcast.uniform_loads(blocks, succ, g.lane_masks, g.wave64)
 
 
 def halves_analysis(g, blocks, succ):
@@ -18731,6 +18857,7 @@ def translate(path):
         g.fit_shared_memory()
         end = next((k for k, ins in enumerate(insns) if base_op(ins["op"]) == "s_endpgm"), len(insns))
         g.exec_changes = any(g.may_write_exec(ins) for ins in insns[:end])
+        scalar_bcast_prepare(g, [insns], [[]])
         g.insns(insns[:end])
         translate.last_gen = g
         return finish_module(g)
@@ -18808,6 +18935,7 @@ def translate(path):
     g.exec_structured = EXEC_STRUCTURED
     g.legacy_mul_lite = LEGACY_MUL_LITE
     wave64_emulate_opt.UNIFORM_IDS |= wround_halves.apply(g, blocks, succ, raw_edges)
+    scalar_bcast_prepare(g, blocks, succ)
     g.build_meta = _shader_meta.collect(path, info["name"], blocks, succ,
                                         user_sgpr_limit=user_limit, system_sgprs=sys_sgprs)
     if draw_index.ON["draw_index"] and not PC_TAIL_UBO and not (stage == "ms" and MESH_COMPUTE):
@@ -18845,6 +18973,7 @@ def translate(path):
         g.emit(f"{lbl_do} = OpLabel")
         marks_before = len(g.x_marks)
         body_before = len(g.body)
+        g.lane_region += 1
         if fd["sub_tree"] is None:
             for ins in blocks[fd["run"]]:
                 op = base_op(ins["op"])
@@ -18943,6 +19072,7 @@ def translate(path):
         assert len(g.x_marks) == marks_before, "wave64 emulation: x_split inside a folded lane-local region"
         assert not any("OpControlBarrier" in l for l in g.body[body_before:]), \
             "wave64 emulation: OpControlBarrier inside a folded lane-local region"
+        g.lane_region -= 1
         g.emit(f"OpBranch {lbl_end}")
         g.emit(f"{lbl_end} = OpLabel")
         for kind in fd["mem_reads"]:
@@ -19611,7 +19741,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
          **({"exec_elided": {"insns": len(g.exec_full_ids), "writes": g.exec_elided, "reads": g.exec_guards_elided}}
             if g.exec_full_ids else {}),
          **({"exec_structured": {"runs": g.struct_runs, "insns": g.struct_insns}} if g.struct_runs else {}),
-         **({"legacy_mul_lite": g.legacy_lite_count} if g.legacy_lite_count else {})}
+         **({"legacy_mul_lite": g.legacy_lite_count} if g.legacy_lite_count else {}),
+         **({"scalar_broadcast": dict(sorted(g.sb_count.items()))} if g.sb_count else {})}
     if g.descriptor_hash != "fnv1a":
         m["descriptor_hash"] = g.descriptor_hash
     if g.w64g:
@@ -19628,7 +19759,7 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
     if g.emulate:
         # Exact on any subgroup size: no subgroup operation, cross-lane data in %x_buf (workgroup memory).
         m["wave64_exchange"] = "workgroup"
-        m["subgroup_size"] = None
+        m["subgroup_size"] = 32 if g.sb_count["broadcast"] else None
     if "Offset " in asm and re.search(r"OpImageSample\w+ [^\n]*Offset", asm):
         m["needs_maintenance8"] = True
     if "SignedZeroInfNanPreserve" in caps:
@@ -20049,6 +20180,7 @@ def main():
                          "round's copy instead of starting a round of its own")
     speckle_fix.add_arguments(ap)
     wround_halves.add_arguments(ap)
+    scalar_bcast.add_arguments(ap)
     lanes_in_thread.add_arguments(ap)
     lanes_cs.add_arguments(ap)
     draw_index.add_arguments(ap)
@@ -20160,6 +20292,7 @@ def main():
     READLANE_BATCH = a.readlane_batch
     speckle_fix.configure(a)
     wround_halves.configure(a)
+    scalar_bcast.configure(a)
     lanes_in_thread.configure(a)
     lanes_cs.configure(a)
     draw_index.configure(a)
