@@ -13723,6 +13723,8 @@ public:
     std::uint64_t miss_fed_ = 0, miss_bound_ = 0, miss_bind_dropped_ = 0, miss_repeat_bound_ = 0, miss_repeat_unbound_ = 0;
     // Fed T#s have no console heap slot, so no slot refresh binds them once their orphan texture exists: bound here.
     std::vector<std::pair<std::array<std::uint32_t, 8>, std::uint16_t>> miss_bind_retry_;
+    std::set<std::array<std::uint32_t, 8>> miss_retry_set_;
+    std::uint64_t miss_refed_ = 0;
     void retry_miss_binds() {
         std::size_t budget = 4096;
         for (std::size_t i = 0; i < miss_bind_retry_.size() && budget;) {
@@ -13738,6 +13740,7 @@ public:
                 done = true;
             }
             if (done) {
+                miss_retry_set_.erase(words);
                 miss_bind_retry_[i] = miss_bind_retry_.back();
                 miss_bind_retry_.pop_back();
             } else {
@@ -13751,13 +13754,35 @@ public:
         const auto read = dbg->take_miss_ring();
         constexpr std::size_t kSeenCap = 65536, kPendingCap = 4096;
         std::uint64_t fresh = 0;
+        unsigned repeat_logged = 0;
         for (const auto& rec : read.records) {
             if (miss_seen_.count(rec.words)) {
                 if (miss_feed_on()) {
                     leonida::gfx10::ImageWords w;
                     std::memcpy(w.data(), rec.words.data(), sizeof(w));
-                    std::lock_guard lock(state_.descriptor_mutex);
-                    ++(state_.image_entries.count(w) ? miss_repeat_bound_ : miss_repeat_unbound_);
+                    bool bound;
+                    {
+                        std::lock_guard lock(state_.descriptor_mutex);
+                        bound = state_.image_entries.count(w) != 0;
+                    }
+                    ++(bound ? miss_repeat_bound_ : miss_repeat_unbound_);
+                    if (!bound) {
+                        // Bound once and erased since (or never made): fed and retried again.
+                        leonida::gfx10::Image again{};
+                        if (decode_title_tsharp(rec.words, again, false)) note_tsharp_miss(again.address, rec.words);
+                        if (miss_bind_retry_.size() < 16384 && miss_retry_set_.insert(rec.words).second) {
+                            miss_bind_retry_.emplace_back(rec.words, 0);
+                            ++miss_refed_;
+                        }
+                        if (repeat_logged < 8) {
+                            ++repeat_logged;
+                            std::fprintf(stderr, "[rt] d3d12-metal: gpu miss again (unbound): shader %u T# %08x %08x %08x %08x "
+                                                 "%08x %08x %08x %08x -> %s\n",
+                                         rec.meta & 0xffu, rec.words[0], rec.words[1], rec.words[2], rec.words[3],
+                                         rec.words[4], rec.words[5], rec.words[6], rec.words[7],
+                                         explain_title_tsharp(state_, w).c_str());
+                        }
+                    }
                 }
                 continue;
             }
@@ -13773,7 +13798,8 @@ public:
                 if (decode_title_tsharp(rec.words, fed, false)) {
                     note_tsharp_miss(fed.address, rec.words);
                     ++miss_fed_;
-                    if (miss_bind_retry_.size() < 16384) miss_bind_retry_.emplace_back(rec.words, 0);
+                    if (miss_bind_retry_.size() < 16384 && miss_retry_set_.insert(rec.words).second)
+                        miss_bind_retry_.emplace_back(rec.words, 0);
                 }
             }
         }
@@ -13812,13 +13838,14 @@ public:
         if (!any && !read.claimed && !read.dropped) return;
         std::fprintf(stderr,
                      "[rt] d3d12-metal: gpu miss totals t=%.0fs (last %u s): %s; ring: %u claimed, %u new T#s, %u logged, "
-                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans, %llu bound, %zu waiting to bind, %llu given up; seen again while bound %llu, unbound %llu%s\n",
+                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans, %llu bound, %zu waiting to bind, %llu given up; seen again while bound %llu, unbound %llu, re-fed %llu%s\n",
                      leonida::run_counters::process_age_s(), seconds, totals.empty() ? "no lookups missed" : totals.c_str(),
                      read.claimed, unsigned(fresh), logged, miss_pending_.size(), read.dropped, read.uncommitted,
                      miss_seen_.size(), static_cast<unsigned long long>(miss_fed_),
                      static_cast<unsigned long long>(miss_bound_), miss_bind_retry_.size(),
                      static_cast<unsigned long long>(miss_bind_dropped_),
                      static_cast<unsigned long long>(miss_repeat_bound_), static_cast<unsigned long long>(miss_repeat_unbound_),
+                     static_cast<unsigned long long>(miss_refed_),
                      miss_seen_full_ ? " (the seen set or the waiting list was full)" : "");
     }
 
