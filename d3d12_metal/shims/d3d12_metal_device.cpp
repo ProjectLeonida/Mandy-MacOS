@@ -41,6 +41,7 @@
 #include "../src/title_texture_refresh.h"
 #include "title_write_hooks.h"
 #include "record_locate.h"
+#include "tsharp_scan.h"
 #include "../src/metal_draw_index.h"
 #include "title_gpu_placements.h"
 #include "../src/title_va_alias.h"
@@ -1604,10 +1605,12 @@ ZeroFillLog& zero_fill_log() {
 // GTA6RT_METAL_MISS_FEED=1: the production switch. The layer makes its own miss ring (MissRing, no GPU_DEBUG needed), the
 // patched pixel shaders of the missring.py --prod tier write it, and the feed, the protection of fed textures and a
 // 16384 MB T# fill budget (GTA6RT_METAL_FILL_TSHARP_MB) are on; GTA6RT_METAL_MISS_RING_PROTECT=0 turns the protection off.
+// GTA6RT_METAL_TSHARP_SCAN=1 turns on the same behaviours without the ring: the T#s come from a CPU scan of title memory
+// (tsharp_scan.h), not from shader rows.
 bool miss_feed_switch() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_MISS_FEED");
-        return v && *v && std::strcmp(v, "0") != 0;
+        return (v && *v && std::strcmp(v, "0") != 0) || tsharp_scan::enabled();
     }();
     return on;
 }
@@ -13924,6 +13927,7 @@ public:
         }
         miss_retry_cursor_ = i;
         if (protect) mark_fed_registered();
+        scan_retry_max_ms_ = std::max(scan_retry_max_ms_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
     }
     std::mutex miss_mutex_;
     std::atomic<std::uint64_t> miss_ring_serial_{0};
@@ -13942,12 +13946,15 @@ public:
         return state_.context->gpu_debug()->take_miss_ring();
     }
     void miss_ring_present() {
-        if (!miss_ring_ready()) return;
+        const bool ring = miss_ring_ready();
+        if (!ring && !tsharp_scan::enabled()) return;
         const std::uint64_t serial = leonida::submit_phases::totals().present_serial.load(std::memory_order_relaxed);
         if (miss_ring_serial_.exchange(serial, std::memory_order_relaxed) == serial) return;
         std::unique_lock lock(miss_mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return;
         const auto t0 = std::chrono::steady_clock::now();
+        if (tsharp_scan::enabled()) scan_present(t0, ring);
+        if (!ring) return;
         if (miss_totals_at_ == std::chrono::steady_clock::time_point{}) miss_totals_at_ = miss_chatty_at_ = t0;
         const bool chatty = t0 - miss_chatty_at_ >= std::chrono::seconds(1);
         if (chatty) miss_chatty_at_ = t0;
@@ -14212,6 +14219,141 @@ public:
     void locate_join() {
         locate_stop_.store(true, std::memory_order_relaxed);
         if (locate_thread_.joinable()) locate_thread_.join();
+    }
+    // GTA6RT_METAL_TSHARP_SCAN=1 (tsharp_scan.h): the T#s come from a CPU scan of title memory, not from shader rows. The
+    // scanner's two threads feed what they find (decode, note the shape for PROTECT, note_tsharp_miss) and leave the T#
+    // in the inbox; the present hook moves the inbox into the retry list and runs retry_miss_binds with its usual budgets.
+    tsharp_scan::Scanner scan_;
+    std::mutex scan_inbox_mutex_;
+    std::vector<std::array<std::uint32_t, 8>> scan_inbox_;
+    static constexpr std::size_t kScanInboxCap = 32768;
+    std::chrono::steady_clock::time_point scan_log_at_{};
+    bool scan_world_known_ = false;
+    double scan_retry_max_ms_ = 0;
+    std::uint64_t scan_fed_total_ = 0, scan_refed_total_ = 0;
+    void scan_join() { scan_.stop(); }
+    void scan_ranges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) {
+        using Range = std::pair<std::uint64_t, std::uint64_t>;
+        auto& aliases = leonida::title_va_aliases();
+        out.clear();
+        for (const auto& r : aliases.title_memory_ranges()) out.emplace_back(r.first, r.second);
+        for (const auto& [base, bytes] : rt::xmem::window_ranges()) out.emplace_back(base, base + bytes);
+        std::vector<leonida::TitleVaAliases::Mapping> maps;
+        aliases.mappings(maps);
+        std::vector<Range> holes;
+        for (const auto& m : maps) holes.emplace_back(m.title_va, m.end);
+        const auto merge = [](std::vector<Range>& v) {
+            std::sort(v.begin(), v.end());
+            std::vector<Range> merged;
+            for (const Range& r : v) {
+                if (r.second <= r.first) continue;
+                if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+                else merged.push_back(r);
+            }
+            v = std::move(merged);
+        };
+        merge(out);
+        merge(holes);
+        std::vector<Range> kept;
+        std::size_t h = 0;
+        for (const Range& r : out) {
+            std::uint64_t at = r.first;
+            while (h < holes.size() && holes[h].second <= at) ++h;
+            for (std::size_t k = h; k < holes.size() && holes[k].first < r.second; ++k) {
+                if (holes[k].first > at) kept.emplace_back(at, holes[k].first);
+                at = std::max(at, holes[k].second);
+            }
+            if (at < r.second) kept.emplace_back(at, r.second);
+        }
+        out = std::move(kept);
+    }
+    void scan_start() {
+        tsharp_scan::Hooks hooks;
+        hooks.ranges = [this](std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) { scan_ranges(out); };
+        hooks.pool_run = [](std::uint64_t va) -> std::uint64_t {
+            void* host = nullptr;
+            std::uint64_t run = 0;
+            return rt::xmem::title_pool_view(va, &host, &run) ? run : 0;
+        };
+        hooks.valid = [](const tsharp_scan::Words& w) {
+            leonida::gfx10::Image image{};
+            return decode_title_tsharp(w, image, false) && image.address && image.width && image.height;
+        };
+        hooks.feedable = [](const tsharp_scan::Words& w) {
+            leonida::gfx10::Image image{};
+            return decode_title_tsharp(w, image, false) && (image.address >> 36) == 7;
+        };
+        hooks.bound = [this](const tsharp_scan::Words* words, std::size_t n, std::uint8_t* out) {
+            std::lock_guard lock(state_.descriptor_mutex);
+            for (std::size_t i = 0; i < n; ++i) out[i] = state_.image_entries.count(words[i]) != 0;
+        };
+        hooks.feed = [this](const tsharp_scan::Words& w) {
+            leonida::gfx10::Image image{};
+            if (!decode_title_tsharp(w, image, false)) return false;
+            {
+                std::lock_guard lock(scan_inbox_mutex_);
+                if (scan_inbox_.size() >= kScanInboxCap) return false;
+            }
+            note_fed_shape(image.address, w);
+            note_tsharp_miss(image.address, w);
+            std::lock_guard lock(scan_inbox_mutex_);
+            scan_inbox_.push_back(w);
+            return true;
+        };
+        scan_.start(std::move(hooks));
+    }
+    void scan_take_inbox(std::chrono::steady_clock::time_point now) {
+        const bool budgeted = miss_budget().count() > 0;
+        const auto end = now + miss_budget();
+        std::lock_guard lock(scan_inbox_mutex_);
+        std::size_t used = 0;
+        for (; used < scan_inbox_.size() && miss_bind_retry_.size() < 16384; ++used) {
+            if (budgeted && (used & 63) == 63 && std::chrono::steady_clock::now() > end) break;
+            const auto& w = scan_inbox_[used];
+            if (miss_retry_set_.insert(w).second) miss_bind_retry_.emplace_back(w, steady_seconds());
+        }
+        scan_inbox_.erase(scan_inbox_.begin(), scan_inbox_.begin() + std::ptrdiff_t(used));
+    }
+    void scan_present(std::chrono::steady_clock::time_point now, bool ring) {
+        if (!scan_.started()) scan_start();
+        if (!scan_world_known_) {
+            auto* scene = state_.context->scene();
+            if (scene && scene->upscaled_frames() < 1) return;
+            scan_world_known_ = true;
+            scan_log_at_ = now;
+            scan_.world_entered();
+            std::fprintf(stderr, "[rt] d3d12-metal: tsharp scan: world entry at %s; discovery and maintenance start\n",
+                         scene ? "the first upscaled frame" : "the first present (no scene probe)");
+        }
+        scan_take_inbox(now);
+        if (!ring) retry_miss_binds();
+        if (now - scan_log_at_ < std::chrono::seconds(10)) return;
+        const unsigned seconds = unsigned(std::chrono::duration_cast<std::chrono::seconds>(now - scan_log_at_).count());
+        scan_log_at_ = now;
+        const tsharp_scan::Snapshot s = scan_.take();
+        scan_fed_total_ += s.fed_new;
+        scan_refed_total_ += s.refed;
+        const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        char prot[240] = "";
+        if (!ring && miss_protect_enabled())
+            std::snprintf(prot, sizeof prot, "; protected skips: overlap=%llu orphan_older=%llu slot70=%llu; fed textures %llu (%llu MiB), cap refused %llu",
+                          n(prot_overlap_.exchange(0, std::memory_order_relaxed)),
+                          n(prot_orphan_older_.exchange(0, std::memory_order_relaxed)),
+                          n(prot_slot70_.exchange(0, std::memory_order_relaxed)), n(g_fed_textures.load(std::memory_order_relaxed)),
+                          n(g_fed_bytes.load(std::memory_order_relaxed) >> 20), n(g_fed_cap_refused.load(std::memory_order_relaxed)));
+        std::fprintf(stderr,
+                     "[rt] d3d12-metal: tsharp scan t=%.0fs (last %u s): regions %zu (%.2f MiB, %llu refused at the cap, %llu dropped); "
+                     "discovery %.0f MiB in %llu passes (max %.0f ms, %llu full cycles of the title ranges, %llu faults); "
+                     "maintenance %.1f MiB in %llu passes (max %.2f ms, %llu faults); T#s valid in regions %llu (tracked %llu, "
+                     "bound %llu); new T#s fed %llu (total %llu), re-fed %llu (total %llu), feed refused %llu, seen set full %llu; "
+                     "retry: bound %llu, waiting to bind %zu, given up %llu, max %.2f ms in a present%s\n",
+                     leonida::run_counters::process_age_s(), seconds, s.regions, double(s.region_bytes) / 1048576.0,
+                     n(s.regions_refused), n(s.regions_dropped), double(s.disc_bytes) / 1048576.0, n(s.disc_passes), s.disc_max_ms,
+                     n(s.cycles), n(s.disc_faults), double(s.maint_bytes) / 1048576.0, n(s.maint_passes), s.maint_max_ms,
+                     n(s.maint_faults), n(s.valid), n(s.tracked), n(s.tracked_bound), n(s.fed_new), n(scan_fed_total_), n(s.refed),
+                     n(scan_refed_total_), n(s.feed_refused), n(s.seen_full), n(miss_bound_), miss_bind_retry_.size(),
+                     n(miss_bind_dropped_), scan_retry_max_ms_, prot);
+        scan_retry_max_ms_ = 0;
     }
     void report_miss_ring(unsigned seconds) {
         std::lock_guard lock(miss_mutex_);
@@ -15309,6 +15451,7 @@ public:
         state_.guard_cv.notify_all();
         if (state_.guard.joinable()) state_.guard.join();
         locate_join();
+        scan_join();
         if (state_.shaders) state_.shaders->stop(2000);
         state_.upload_queue.reset();
         state_.report_arena();
