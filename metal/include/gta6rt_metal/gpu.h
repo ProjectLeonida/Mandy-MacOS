@@ -558,7 +558,7 @@ struct ReflectedAttribute {
 
 // How the pipeline binds the root layout, as the backend resolved it from reflection.
 struct BindingPlanEntry {
-    enum class What : std::uint32_t { push_block, table, vertex_buffer, rect_params, unmapped, d24_params };
+    enum class What : std::uint32_t { push_block, table, vertex_buffer, rect_params, unmapped, d24_params, miss_ring };
     What what = What::unmapped;
     std::uint32_t stage = 0;   // 0 vertex, 1 fragment, 2 kernel, 3 object, 4 mesh
     std::uint32_t index = 0;   // [[buffer(n)]]

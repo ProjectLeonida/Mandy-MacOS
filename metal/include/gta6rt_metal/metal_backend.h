@@ -66,6 +66,12 @@ std::string d24_quantize_probe_msl();
 // encoded; null (the default) binds nothing. False for a device of another backend.
 bool set_debug_buffer(gpu::Device* device, gpu::Buffer* buffer);
 
+// `buffer` (shared storage) is bound at the fragment buffer index of every pipeline whose pixel stage declares a buffer
+// named _mring (the miss-ring shader rows of shaderc_msl/tools/missring.py --prod); a pipeline with that binding and no
+// ring set gets a scratch buffer, so its writes land nowhere. Independent of set_debug_buffer. Set before the first
+// command list is encoded. False for a device of another backend.
+bool set_miss_ring_buffer(gpu::Device* device, gpu::Buffer* buffer);
+
 // A buffer made with BufferDesc::resident = false joins the device residency set. False for another backend.
 bool make_resident(gpu::Device* device, gpu::Buffer* buffer);
 

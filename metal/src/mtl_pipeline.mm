@@ -257,6 +257,13 @@ void plan_stage(const std::vector<ReflectedBinding>& bindings, std::uint32_t sta
                 continue;
             }
         }
+        if (stage == 1 && b.name == "_mring") {
+            e.what = BindingPlanEntry::What::miss_ring;
+            e.note = "miss ring";
+            sp.ring_index = int(b.index);
+            r.plan.push_back(e);
+            continue;
+        }
         if (stage == 1 && c.d24_params_index >= 0 && int(b.index) == c.d24_params_index) {
             e.what = BindingPlanEntry::What::d24_params;
             e.note = "D24 depth parameters";

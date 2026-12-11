@@ -293,6 +293,7 @@ struct StagePlan {
     int push_index = -1;
     std::uint32_t push_size = 0;  // > the root's push bytes: the push struct carries draw-index words after it
     std::vector<std::pair<std::uint32_t, std::uint32_t>> tables;  // (contract binding, buffer index)
+    int ring_index = -1;  // a buffer named _mring (set_miss_ring_buffer)
 };
 
 // GTA6RT_METAL_SCRATCH_TRACE=1: Metal's allocated size, the process graphics ledger and machine wired around every
@@ -993,9 +994,20 @@ public:
     // set_debug_buffer (metal_backend.h): set before the first command list is encoded, never changed after.
     void set_debug_buffer(id<MTLBuffer> buffer) { debug_buffer_ = buffer; }
     id<MTLBuffer> debug_buffer() const { return debug_buffer_; }
+    // set_miss_ring_buffer (metal_backend.h): the ring, or a zeroed scratch buffer for a pipeline that declares one.
+    void set_miss_ring_buffer(id<MTLBuffer> buffer) { miss_ring_ = buffer; }
+    id<MTLBuffer> miss_ring_binding() {
+        if (miss_ring_) return miss_ring_;
+        std::lock_guard lock(miss_ring_dummy_mutex_);
+        if (!miss_ring_dummy_) miss_ring_dummy_ = [mtl() newBufferWithLength:16384 options:MTLResourceStorageModePrivate];
+        return miss_ring_dummy_;
+    }
 
 private:
     id<MTLBuffer> debug_buffer_ = nil;
+    id<MTLBuffer> miss_ring_ = nil;
+    id<MTLBuffer> miss_ring_dummy_ = nil;
+    std::mutex miss_ring_dummy_mutex_;
     mutable std::mutex pressure_mutex_;
     std::map<std::uint64_t, std::function<void(MemoryPressure)>> pressure_handlers_;
     std::uint64_t next_pressure_token_ = 1;

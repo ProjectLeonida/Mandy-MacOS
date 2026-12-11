@@ -1057,6 +1057,13 @@ bool set_debug_buffer(gpu::Device* device, gpu::Buffer* buffer) {
     return true;
 }
 
+bool set_miss_ring_buffer(gpu::Device* device, gpu::Buffer* buffer) {
+    auto* d = dynamic_cast<MetalDevice*>(device);
+    if (!d) return false;
+    d->set_miss_ring_buffer(buffer ? static_cast<MetalBuffer*>(buffer)->mtl() : nil);
+    return true;
+}
+
 // ---- encoding ----
 
 namespace {
@@ -3047,6 +3054,8 @@ bool Encoder::bind_common(const DrawState& s, MetalRenderPipeline* p, bool rect)
         }
     }
     if (id<MTLBuffer> dbg = d_->debug_buffer()) [render_ setFragmentBuffer:dbg offset:0 atIndex:30];
+    if (p->fragment_plan().ring_index >= 0)
+        [render_ setFragmentBuffer:d_->miss_ring_binding() offset:0 atIndex:NSUInteger(p->fragment_plan().ring_index)];
     return bind_tables(s, p->vertex_plan(), 0) && bind_tables(s, p->fragment_plan(), 1);
 }
 
@@ -3657,6 +3666,8 @@ bool Encoder::bind_mesh(const DrawState& s, MetalMeshPipeline* p) {
             }
         }
     }
+    if (p->fragment_plan().ring_index >= 0)
+        [render_ setFragmentBuffer:d_->miss_ring_binding() offset:0 atIndex:NSUInteger(p->fragment_plan().ring_index)];
     return bind_tables(s, p->object_plan(), 3) && bind_tables(s, p->mesh_plan(), 4) &&
            bind_tables(s, p->fragment_plan(), 1);
 }
