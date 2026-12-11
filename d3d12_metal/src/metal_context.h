@@ -129,6 +129,7 @@ struct QueryHeapEntry {
 class MetalQueue;
 class SceneProbe;
 class GpuDebug;
+class MissRing;
 
 class MetalContext {
 public:
@@ -303,6 +304,7 @@ public:
     SceneProbe* scene() const { return scene_.get(); }
     // Null unless GTA6RT_METAL_GPU_DEBUG is set (GpuDebug).
     GpuDebug* gpu_debug() const { return gpu_debug_.get(); }
+    MissRing* miss_ring() const { return miss_ring_.get(); }
     // Diagnostics: the title address a shader VA inside a console descriptor heap's GPU copy was copied from.
     void set_console_source(std::function<bool(std::uint64_t, std::uint64_t&)> f) { console_source_ = std::move(f); }
     bool console_source(std::uint64_t va, std::uint64_t& title) const { return console_source_ && console_source_(va, title); }
@@ -382,9 +384,40 @@ private:
     SubmissionMarks<gpu::Fence*> marks_;
     std::unique_ptr<SceneProbe> scene_;
     std::unique_ptr<GpuDebug> gpu_debug_;
+    std::unique_ptr<MissRing> miss_ring_;
     std::function<bool(std::uint64_t, std::uint64_t&)> console_source_;
     std::function<bool(std::uint64_t, std::uint64_t&, std::uint64_t&)> view_source_;
     TitleCopyProbe title_copy_probe_;
+};
+
+// One T# a pixel shader looked up and missed, as the miss-ring readers return it. The legacy ring (GpuDebug) names the
+// shader by id and variant, the production ring (MissRing) by the row index missring.py --prod gave the patched shader.
+struct MissRecord {
+    std::array<std::uint32_t, 8> words{};
+    std::uint32_t shader = 0, site = 0, variant = 0;
+};
+struct MissRead {
+    std::vector<MissRecord> records;
+    std::uint32_t claimed = 0, dropped = 0, uncommitted = 0;
+    bool global = false;  // the production ring: lookups[0] / zero_lookups[0] are the only totals (sampled estimates)
+    std::array<std::uint32_t, 16> lookups{}, zero_lookups{};  // running totals (the GPU's 32-bit counters)
+};
+
+// GTA6RT_METAL_MISS_FEED=1: the production miss ring, a 16 KiB shared buffer of its own (independent of GpuDebug) bound
+// at the _mring buffer of every pixel shader row built by shaderc_msl/tools/missring.py --prod (set_miss_ring_buffer).
+// Words: 0 records claimed, 1 dropped (ring full), 2 magic 0x105, 3 sampled lane lookups (x16), 4 the same for an
+// all-zero T#, 16..2063 dedupe table (2048 words, hash of the T# words: a record is made once per word set until the
+// reader clears the table, at most once a second), 2064.. 225 records of 9 words (T# words 0-7, then row index | site
+// << 16, written last; 0 = not committed). Only the first active lane of a simd group writes, only on the miss path.
+class MissRing {
+public:
+    static constexpr std::uint32_t kWords = 4096, kDedupe = 16, kDedupeWords = 2048, kRecords = 2064, kCapacity = 225;
+    static std::unique_ptr<MissRing> create(MetalContext& context);
+    MissRead take();
+
+private:
+    std::unique_ptr<gpu::Buffer> buffer_;
+    std::chrono::steady_clock::time_point cleared_{};
 };
 
 // GTA6RT_METAL_GPU_DEBUG=1: a 64 KiB shared buffer bound at Metal buffer index 30 of every object, mesh and fragment
@@ -408,15 +441,6 @@ public:
     // +32..47 the same for an all-zero T#, +64..575 dedupe table, +576 on 384 records of 9 words (T# words, then
     // shader id | site << 8 | variant << 16, written last).
     static constexpr std::uint32_t kMissRingBase = 12288, kMissRingRecords = 576, kMissRingCapacity = 384;
-    struct MissRecord {
-        std::array<std::uint32_t, 8> words{};
-        std::uint32_t meta = 0;
-    };
-    struct MissRead {
-        std::vector<MissRecord> records;
-        std::uint32_t claimed = 0, dropped = 0, uncommitted = 0;
-        std::array<std::uint32_t, 16> lookups{}, zero_lookups{};  // running totals (the GPU's 32-bit counters)
-    };
     bool miss_ring_enabled() const { return miss_ring_; }
     // Reads the ring and the totals, then hands the ring back to the GPU: the counter, the dropped count, the
     // committed words of the records read and the dedupe table are cleared (the totals keep running).

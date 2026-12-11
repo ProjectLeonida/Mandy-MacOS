@@ -1598,19 +1598,31 @@ ZeroFillLog& zero_fill_log() {
     static ZeroFillLog log;
     return log;
 }
-bool miss_feed_enabled() {
+// GTA6RT_METAL_MISS_FEED=1: the production switch. The layer makes its own miss ring (MissRing, no GPU_DEBUG needed), the
+// patched pixel shaders of the missring.py --prod tier write it, and the feed, the protection of fed textures and a
+// 16384 MB T# fill budget (GTA6RT_METAL_FILL_TSHARP_MB) are on; GTA6RT_METAL_MISS_RING_PROTECT=0 turns the protection off.
+bool miss_feed_switch() {
     static const bool on = [] {
-        const char* v = std::getenv("GTA6RT_METAL_MISS_RING_FEED");
+        const char* v = std::getenv("GTA6RT_METAL_MISS_FEED");
         return v && *v && std::strcmp(v, "0") != 0;
     }();
     return on;
 }
-// GTA6RT_METAL_MISS_RING_PROTECT=1 (off; with the feed): a texture made or bound for a GPU-reported T# is kept when a
-// newer overlapping texture would retire it, and the per-present retry stops after ~2 ms.
+bool miss_feed_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_MISS_RING_FEED");
+        return miss_feed_switch() || (v && *v && std::strcmp(v, "0") != 0);
+    }();
+    return on;
+}
+// GTA6RT_METAL_MISS_RING_PROTECT=1 (off; with the feed; on under GTA6RT_METAL_MISS_FEED): a texture made or bound for a
+// GPU-reported T# is kept when a newer overlapping texture would retire it.
 bool miss_protect_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_MISS_RING_PROTECT");
-        return miss_feed_enabled() && v && *v && std::strcmp(v, "0") != 0;
+        const bool set = v && *v;
+        if (!miss_feed_enabled()) return false;
+        return miss_feed_switch() ? !(set && std::strcmp(v, "0") == 0) : (set && std::strcmp(v, "0") != 0);
     }();
     return on;
 }
@@ -12446,7 +12458,7 @@ void DeviceState::drain_titles_gone() {
 // GTA6RT_METAL_TEXTURE_CENSUS=1: title T#s that name no texture are sampled for the registry census
 // (log_texture_census). GTA6RT_METAL_FILL_TSHARP_TEXTURES (on; =0 off): a deferred texture a title-written T# names is
 // queued, and the registry fills it from its title memory with the layout it knows (a slot-133 texture's XG layout
-// included), up to GTA6RT_METAL_FILL_TSHARP_MB (default 3072) of Metal textures queued that way.
+// included), up to GTA6RT_METAL_FILL_TSHARP_MB (default 3072; 16384 under GTA6RT_METAL_MISS_FEED) of Metal textures queued that way.
 bool texture_census_on() {
     static const bool on = [] {
         const char* v = std::getenv("GTA6RT_METAL_TEXTURE_CENSUS");
@@ -13839,7 +13851,7 @@ public:
     // missed (GpuDebug::take_miss_ring). New word sets (not logged before) are logged, 64 a tick at most, with what the
     // layer holds for them (explain_title_tsharp); the rest wait for the next tick. Then the per-shader miss totals.
     std::set<std::array<std::uint32_t, 8>> miss_seen_;
-    std::deque<std::pair<std::array<std::uint32_t, 8>, std::uint32_t>> miss_pending_;
+    std::deque<std::pair<std::array<std::uint32_t, 8>, leonida::MissRecord>> miss_pending_;
     std::array<std::uint32_t, 16> miss_last_lookups_{}, miss_last_zero_{};
     std::uint64_t miss_seen_full_ = 0;
     // GTA6RT_METAL_MISS_RING_FEED=1: every T# the shaders report missing is also queued like a CPU-seen miss
@@ -13879,7 +13891,7 @@ public:
         std::size_t left = std::min(kBudget, miss_bind_retry_.size());
         std::size_t i = miss_retry_cursor_;
         while (left && !miss_bind_retry_.empty()) {
-            if (protect && std::chrono::steady_clock::now() - began > std::chrono::milliseconds(2)) break;
+            if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(2)) break;
             --left;
             if (i >= miss_bind_retry_.size()) i = 0;
             const MissRetry item = miss_bind_retry_[i];
@@ -13917,9 +13929,17 @@ public:
     std::uint64_t miss_drains_ = 0;
     std::uint64_t miss_acc_fresh_ = 0, miss_acc_claimed_ = 0, miss_acc_dropped_ = 0, miss_acc_uncommitted_ = 0, miss_acc_logged_ = 0;
     // Before every submission (the before_execute hook), once per present: drain the ring, feed and retry.
-    void miss_ring_present() {
+    bool miss_ring_ready() const {
+        if (state_.context->miss_ring()) return true;
         auto* dbg = state_.context->gpu_debug();
-        if (!dbg || !dbg->miss_ring_enabled()) return;
+        return dbg && dbg->miss_ring_enabled();
+    }
+    leonida::MissRead take_miss_ring() const {
+        if (auto* ring = state_.context->miss_ring()) return ring->take();
+        return state_.context->gpu_debug()->take_miss_ring();
+    }
+    void miss_ring_present() {
+        if (!miss_ring_ready()) return;
         const std::uint64_t serial = leonida::submit_phases::totals().present_serial.load(std::memory_order_relaxed);
         if (miss_ring_serial_.exchange(serial, std::memory_order_relaxed) == serial) return;
         std::unique_lock lock(miss_mutex_, std::try_to_lock);
@@ -13944,14 +13964,36 @@ public:
         std::lock_guard lock(miss_mutex_);
         drain_miss_ring(true, seconds, true);
     }
+    // The records taken from the ring wait here; a drain works through them until its time budget
+    // (GTA6RT_METAL_MISS_BUDGET_US, default 500, 0: none) is spent and leaves the rest for the next one.
+    std::deque<leonida::MissRecord> miss_backlog_;
+    std::uint64_t miss_budget_cuts_ = 0, miss_backlog_lost_ = 0;
+    static std::chrono::microseconds miss_budget() {
+        static const std::chrono::microseconds us = [] {
+            const char* v = std::getenv("GTA6RT_METAL_MISS_BUDGET_US");
+            return std::chrono::microseconds(v && *v ? std::strtoll(v, nullptr, 10) : 500);
+        }();
+        return us;
+    }
     void drain_miss_ring(bool totals_due, unsigned seconds, bool chatty) {
-        auto* dbg = state_.context->gpu_debug();
-        if (!dbg || !dbg->miss_ring_enabled()) return;
-        const auto read = dbg->take_miss_ring();
-        constexpr std::size_t kSeenCap = 65536, kPendingCap = 4096;
+        if (!miss_ring_ready()) return;
+        auto read = take_miss_ring();
+        constexpr std::size_t kSeenCap = 65536, kPendingCap = 4096, kBacklogCap = 4096;
         std::uint64_t fresh = 0;
         unsigned repeat_logged = chatty ? 0 : 8;
         for (const auto& rec : read.records) {
+            if (miss_backlog_.size() < kBacklogCap) miss_backlog_.push_back(rec);
+            else ++miss_backlog_lost_;
+        }
+        const auto budget_end = std::chrono::steady_clock::now() + miss_budget();
+        const bool budgeted = miss_feed_on() && miss_budget().count() > 0;
+        while (!miss_backlog_.empty()) {
+            if (budgeted && std::chrono::steady_clock::now() > budget_end) {
+                ++miss_budget_cuts_;
+                break;
+            }
+            const leonida::MissRecord rec = miss_backlog_.front();
+            miss_backlog_.pop_front();
             if (miss_seen_.count(rec.words)) {
                 if (miss_feed_on()) {
                     leonida::gfx10::ImageWords w;
@@ -13977,7 +14019,7 @@ public:
                             ++repeat_logged;
                             std::fprintf(stderr, "[rt] d3d12-metal: gpu miss again (unbound): shader %u T# %08x %08x %08x %08x "
                                                  "%08x %08x %08x %08x -> %s\n",
-                                         rec.meta & 0xffu, rec.words[0], rec.words[1], rec.words[2], rec.words[3],
+                                         rec.shader, rec.words[0], rec.words[1], rec.words[2], rec.words[3],
                                          rec.words[4], rec.words[5], rec.words[6], rec.words[7],
                                          explain_title_tsharp(state_, w).c_str());
                         }
@@ -13990,7 +14032,7 @@ public:
                 continue;
             }
             miss_seen_.insert(rec.words);
-            miss_pending_.emplace_back(rec.words, rec.meta);
+            miss_pending_.emplace_back(rec.words, rec);
             ++fresh;
             if (miss_feed_on()) {
                 leonida::gfx10::Image fed{};
@@ -14006,7 +14048,7 @@ public:
         if (miss_feed_on()) retry_miss_binds();
         unsigned logged = 0;
         while (chatty && !miss_pending_.empty() && logged < (miss_feed_on() ? 8u : 64u)) {
-            const auto [words, meta] = miss_pending_.front();
+            const auto [words, tag] = miss_pending_.front();
             miss_pending_.pop_front();
             namespace g = leonida::gfx10;
             g::Image image{};
@@ -14017,10 +14059,10 @@ public:
             std::fprintf(stderr,
                          "[rt] d3d12-metal: gpu miss: shader %u T# %08x %08x %08x %08x %08x %08x %08x %08x addr 0x%llx fmt %u "
                          "%ux%u mips %u-%u -> %s [site %u, variant %u]\n",
-                         meta & 0xffu, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+                         tag.shader, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
                          static_cast<unsigned long long>(address), decoded ? image.format : (words[1] >> 20) & 0x1ffu,
                          decoded ? image.width : 0u, decoded ? image.height : 0u, decoded ? image.first_mip : 0u,
-                         decoded ? image.first_mip + image.mip_count - 1 : 0u, state.c_str(), (meta >> 8) & 0xffu, meta >> 16);
+                         decoded ? image.first_mip + image.mip_count - 1 : 0u, state.c_str(), tag.site, tag.variant);
             ++logged;
         }
         miss_acc_fresh_ += fresh;
@@ -14031,14 +14073,17 @@ public:
         if (!totals_due) return;
         std::string totals;
         bool any = false;
-        for (unsigned id = 0; id < 16; ++id) {
+        for (unsigned id = 0; id < (read.global ? 1u : 16u); ++id) {
             const std::uint32_t d = read.lookups[id] - miss_last_lookups_[id], z = read.zero_lookups[id] - miss_last_zero_[id];
             miss_last_lookups_[id] = read.lookups[id];
             miss_last_zero_[id] = read.zero_lookups[id];
             if (!d && !z) continue;
             any = true;
             char text[96];
-            std::snprintf(text, sizeof text, "%sshader %u %u lane lookups (+%u all-zero T#)", totals.empty() ? "" : ", ", id, d, z);
+            if (read.global)
+                std::snprintf(text, sizeof text, "%sall rows ~%u lane lookups (+~%u all-zero T#)", totals.empty() ? "" : ", ", d, z);
+            else
+                std::snprintf(text, sizeof text, "%sshader %u %u lane lookups (+%u all-zero T#)", totals.empty() ? "" : ", ", id, d, z);
             totals += text;
         }
         const std::uint64_t acc_fresh = std::exchange(miss_acc_fresh_, 0), acc_claimed = std::exchange(miss_acc_claimed_, 0),
@@ -14048,9 +14093,11 @@ public:
         if (!any && !acc_claimed && !acc_dropped) return;
         std::string attribution;
         if (miss_feed_on()) {
-            char text[160];
-            std::snprintf(text, sizeof text, "; drain+feed max %.2f ms over %llu drains", miss_drain_max_ms_,
-                          static_cast<unsigned long long>(miss_drains_));
+            char text[240];
+            std::snprintf(text, sizeof text, "; drain+feed max %.2f ms over %llu drains, budget cuts %llu, backlog %zu, lost %llu",
+                          miss_drain_max_ms_, static_cast<unsigned long long>(miss_drains_),
+                          static_cast<unsigned long long>(miss_budget_cuts_), miss_backlog_.size(),
+                          static_cast<unsigned long long>(miss_backlog_lost_));
             attribution = text;
             if (miss_protect_enabled()) {
                 char prot[200];
@@ -17075,7 +17122,7 @@ private:
     static std::uint64_t tsharp_fill_budget() {
         static const std::uint64_t bytes = [] {
             const char* v = std::getenv("GTA6RT_METAL_FILL_TSHARP_MB");
-            return (v && *v ? std::strtoull(v, nullptr, 10) : 3072ull) << 20;
+            return (v && *v ? std::strtoull(v, nullptr, 10) : (miss_feed_switch() ? 16384ull : 3072ull)) << 20;
         }();
         return bytes;
     }

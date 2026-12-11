@@ -25,6 +25,7 @@ namespace leonida {
 MetalContext::MetalContext(gpu::Device& device) : device_(device) {
     scene_ = SceneProbe::create(*this);
     gpu_debug_ = GpuDebug::create(*this);
+    miss_ring_ = MissRing::create(*this);
 }
 
 MetalContext::~MetalContext() = default;
@@ -2304,7 +2305,65 @@ std::unique_ptr<GpuDebug> GpuDebug::create(MetalContext& context) {
     return out;
 }
 
-GpuDebug::MissRead GpuDebug::take_miss_ring() {
+std::unique_ptr<MissRing> MissRing::create(MetalContext& context) {
+    const char* v = std::getenv("GTA6RT_METAL_MISS_FEED");
+    if (!v || !*v || *v == '0') return nullptr;
+    gpu::Device& device = context.gpu();
+    auto out = std::make_unique<MissRing>();
+    gpu::BufferDesc d;
+    d.size = kWords * 4;
+    d.memory = gpu::MemoryKind::shared;
+    d.usage = gpu::usage::unordered_access | gpu::usage::shader_read;
+    d.label = "gta6rt miss ring";
+    out->buffer_ = device.create_buffer(d);
+    if (!out->buffer_ || !out->buffer_->cpu_pointer()) {
+        std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_MISS_FEED: the ring buffer could not be made\n");
+        return nullptr;
+    }
+    std::memset(out->buffer_->cpu_pointer(), 0, d.size);
+    static_cast<volatile std::uint32_t*>(out->buffer_->cpu_pointer())[2] = 0x105;
+    if (!gta6rt::metal::set_miss_ring_buffer(&device, out->buffer_.get())) {
+        std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_MISS_FEED: not a Metal device\n");
+        return nullptr;
+    }
+    out->cleared_ = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_MISS_FEED: miss ring of %u records at the _mring buffer of the "
+                         "patched pixel shaders\n", kCapacity);
+    return out;
+}
+
+MissRead MissRing::take() {
+    MissRead out;
+    out.global = true;
+    auto* w = static_cast<volatile std::uint32_t*>(buffer_->cpu_pointer());
+    out.lookups[0] = w[3];
+    out.zero_lookups[0] = w[4];
+    out.claimed = __atomic_exchange_n(const_cast<std::uint32_t*>(w), 0u, __ATOMIC_RELAXED);
+    out.dropped = __atomic_exchange_n(const_cast<std::uint32_t*>(w + 1), 0u, __ATOMIC_RELAXED);
+    const std::uint32_t n = std::min(out.claimed, kCapacity);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        volatile std::uint32_t* r = w + kRecords + i * 9;
+        const std::uint32_t meta = r[8];
+        if (!meta) {
+            ++out.uncommitted;
+            continue;
+        }
+        MissRecord rec;
+        for (int k = 0; k < 8; ++k) rec.words[k] = r[k];
+        rec.shader = meta & 0xffffu;
+        rec.site = (meta >> 16) & 0xffu;
+        out.records.push_back(rec);
+        r[8] = 0;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - cleared_ >= std::chrono::seconds(1)) {
+        for (std::uint32_t i = 0; i < kDedupeWords; ++i) w[kDedupe + i] = 0;
+        cleared_ = now;
+    }
+    return out;
+}
+
+MissRead GpuDebug::take_miss_ring() {
     MissRead out;
     auto* w = static_cast<volatile std::uint32_t*>(buffer_->cpu_pointer()) + kMissRingBase;
     for (unsigned i = 0; i < 16; ++i) {
@@ -2323,7 +2382,9 @@ GpuDebug::MissRead GpuDebug::take_miss_ring() {
         }
         MissRecord rec;
         for (int k = 0; k < 8; ++k) rec.words[k] = r[k];
-        rec.meta = meta;
+        rec.shader = meta & 0xffu;
+        rec.site = (meta >> 8) & 0xffu;
+        rec.variant = meta >> 16;
         out.records.push_back(rec);
         r[8] = 0;
     }
