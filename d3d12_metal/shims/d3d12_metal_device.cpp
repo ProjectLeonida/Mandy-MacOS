@@ -1604,6 +1604,17 @@ bool miss_feed_enabled() {
     }();
     return on;
 }
+// GTA6RT_METAL_MISS_RING_PROTECT=1 (off; with the feed): a texture made or bound for a GPU-reported T# is kept when a
+// newer overlapping texture would retire it, and the per-present retry stops after ~2 ms.
+bool miss_protect_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_MISS_RING_PROTECT");
+        return miss_feed_enabled() && v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+constexpr std::uint64_t kFedTextureCap = 8192;
+std::atomic<std::uint64_t> g_fed_textures{0}, g_fed_bytes{0}, g_fed_cap_refused{0};
 
 // The first refused T#s of each reason, with where they sit in the heap and their words, and counts of the
 // distinct slots refused overall and per reason (a slot is scanned again every pass over the heap).
@@ -12249,11 +12260,32 @@ struct TitleTexture {
     std::uint32_t resident_mip = 0;  // the first level whose bytes are mapped (a texture streamed in part)
     std::uint32_t base_floor = 0;    // a T#-made texture: the T#'s BASE_LEVEL (the levels above are not the title's)
     bool base_floor_made = false;    // made from a title-built T# (make_orphan_textures)
+    bool fed = false;                // made or bound for a GPU-reported T# (GTA6RT_METAL_MISS_RING_PROTECT)
+    std::uint64_t fed_bytes = 0;
     std::uint64_t twin_of = 0;       // a format twin (GTA6RT_METAL_TSHARP_TWINS): the registered texture's address
     std::uint64_t twin_base_fills = 0;  // the registered texture's fills when the twin was last filled
     std::uint32_t view_base = ~0u;   // the lowest first level its slot-70 views named (GTA6RT_METAL_TITLE_RETIRE_USED)
     std::uint64_t readable_span() const { return layout.layout.size - std::min(short_tail, layout.layout.size); }
+    TitleTexture() = default;
+    TitleTexture(const TitleTexture&) = delete;
+    TitleTexture& operator=(const TitleTexture&) = delete;
+    ~TitleTexture() {
+        if (!fed) return;
+        g_fed_textures.fetch_sub(1, std::memory_order_relaxed);
+        g_fed_bytes.fetch_sub(fed_bytes, std::memory_order_relaxed);
+    }
 };
+void mark_fed_texture(TitleTexture& t) {
+    if (t.fed) return;
+    if (g_fed_textures.load(std::memory_order_relaxed) >= kFedTextureCap) {
+        g_fed_cap_refused.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    t.fed = true;
+    t.fed_bytes = t.span;
+    g_fed_textures.fetch_add(1, std::memory_order_relaxed);
+    g_fed_bytes.fetch_add(t.span, std::memory_order_relaxed);
+}
 
 // The layout of a slot-133 texture as the title's own XG computer for its shape says (title_xg_layouts): how the title
 // lays out what it writes through Map. False when the title made none, or its layout does not fit the image.
@@ -12431,6 +12463,7 @@ struct TsharpNotes {
     std::uint64_t miss_count = 0;
     std::vector<leonida::gfx10::ImageWords> orphans;  // GTA6RT_METAL_TSHARP_TEXTURES: T#s to make a texture for
     std::set<std::pair<std::uint64_t, std::uint64_t>> orphan_addresses;  // address, shape words
+    std::set<std::pair<std::uint64_t, std::uint64_t>> fed_shapes;        // address, shape words of GPU-reported T#s
     std::vector<std::uint64_t> wanted;  // registry addresses of deferred textures a T# named
     std::uint64_t wanted_count = 0;
     // Title-built T#s as bind_title_image met them (owner: the registered texture they bound to, 0: none), for the
@@ -12483,6 +12516,20 @@ bool tsharp_textures_on() {
     }();
     return on;
 }
+std::uint64_t tsharp_shape(const leonida::gfx10::ImageWords& words) {
+    return (std::uint64_t(words[1] & 0xfff00000u) << 32) | words[2];
+}
+void note_fed_shape(std::uint64_t address, const leonida::gfx10::ImageWords& words) {
+    if (!miss_protect_enabled() || (address >> 36) != 7) return;
+    TsharpNotes& n = tsharp_notes();
+    std::lock_guard lock(n.mutex);
+    if (n.fed_shapes.size() < 65536) n.fed_shapes.insert({address, tsharp_shape(words)});
+}
+bool is_fed_shape(std::uint64_t address, const leonida::gfx10::ImageWords& words) {
+    TsharpNotes& n = tsharp_notes();
+    std::lock_guard lock(n.mutex);
+    return n.fed_shapes.count({address, tsharp_shape(words)}) != 0;
+}
 void note_tsharp_miss(std::uint64_t address, const leonida::gfx10::ImageWords& words) {
     if ((address >> 36) != 7) return;
     note_tsharp_sample(words, address, 0);
@@ -12492,7 +12539,7 @@ void note_tsharp_miss(std::uint64_t address, const leonida::gfx10::ImageWords& w
     const std::uint64_t k = n.miss_count++;
     if (n.misses.size() < 4096) n.misses.push_back(address);
     else n.misses[k % 4096] = address;
-    const std::uint64_t shape = (std::uint64_t(words[1] & 0xfff00000u) << 32) | words[2];
+    const std::uint64_t shape = tsharp_shape(words);
     if (tsharp_textures_on() && n.orphans.size() < 65536 && n.orphan_addresses.insert({address, shape}).second)
         n.orphans.push_back(words);
 }
@@ -13808,12 +13855,26 @@ public:
     }
     std::set<std::array<std::uint32_t, 8>> miss_retry_set_;
     std::uint64_t miss_refed_ = 0;
+    std::vector<std::uint64_t> miss_fed_marks_;
+    void mark_fed_registered() {
+        if (miss_fed_marks_.empty()) return;
+        std::unique_lock lock(state_.title_texture_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        for (const std::uint64_t address : miss_fed_marks_) {
+            const auto it = state_.title_textures.find(address);
+            if (it != state_.title_textures.end() && it->second->resource) mark_fed_texture(*it->second);
+        }
+        miss_fed_marks_.clear();
+    }
     void retry_miss_binds() {
         constexpr std::size_t kBudget = 512;
+        const bool protect = miss_protect_enabled();
+        const auto began = std::chrono::steady_clock::now();
         const std::uint32_t now_s = steady_seconds();
         std::size_t left = std::min(kBudget, miss_bind_retry_.size());
         std::size_t i = miss_retry_cursor_;
         while (left && !miss_bind_retry_.empty()) {
+            if (protect && std::chrono::steady_clock::now() - began > std::chrono::milliseconds(2)) break;
             --left;
             if (i >= miss_bind_retry_.size()) i = 0;
             const MissRetry item = miss_bind_retry_[i];
@@ -13824,6 +13885,10 @@ public:
             if (r == TitleImage::known || r == TitleImage::bound) {
                 ++miss_bound_;
                 state_.note_fed_key(item.words);
+                if (protect && miss_fed_marks_.size() < 4096) {
+                    leonida::gfx10::Image bound{};
+                    if (decode_title_tsharp(item.words, bound, false)) miss_fed_marks_.push_back(bound.address);
+                }
             }
             if (!done && now_s - item.born_s > 60) {
                 ++miss_bind_dropped_;
@@ -13838,6 +13903,7 @@ public:
             }
         }
         miss_retry_cursor_ = i;
+        if (protect) mark_fed_registered();
     }
     std::mutex miss_mutex_;
     std::atomic<std::uint64_t> miss_ring_serial_{0};
@@ -13894,7 +13960,10 @@ public:
                     if (!bound) {
                         // Bound once and erased since (or never made): fed and retried again.
                         leonida::gfx10::Image again{};
-                        if (decode_title_tsharp(rec.words, again, false)) note_tsharp_miss(again.address, rec.words);
+                        if (decode_title_tsharp(rec.words, again, false)) {
+                            note_fed_shape(again.address, rec.words);
+                            note_tsharp_miss(again.address, rec.words);
+                        }
                         if (miss_bind_retry_.size() < 16384 && miss_retry_set_.insert(rec.words).second) {
                             miss_bind_retry_.emplace_back(rec.words, 0);
                             ++miss_refed_;
@@ -13921,6 +13990,7 @@ public:
             if (miss_feed_on()) {
                 leonida::gfx10::Image fed{};
                 if (decode_title_tsharp(rec.words, fed, false)) {
+                    note_fed_shape(fed.address, rec.words);
                     note_tsharp_miss(fed.address, rec.words);
                     ++miss_fed_;
                     if (miss_bind_retry_.size() < 16384 && miss_retry_set_.insert(rec.words).second)
@@ -13977,6 +14047,17 @@ public:
             std::snprintf(text, sizeof text, "; drain+feed max %.2f ms over %llu drains", miss_drain_max_ms_,
                           static_cast<unsigned long long>(miss_drains_));
             attribution = text;
+            if (miss_protect_enabled()) {
+                char prot[200];
+                std::snprintf(prot, sizeof prot, "; protected: overlap=%llu orphan_older=%llu slot70=%llu; fed textures %llu (%llu MiB), cap refused %llu",
+                              static_cast<unsigned long long>(prot_overlap_.exchange(0, std::memory_order_relaxed)),
+                              static_cast<unsigned long long>(prot_orphan_older_.exchange(0, std::memory_order_relaxed)),
+                              static_cast<unsigned long long>(prot_slot70_.exchange(0, std::memory_order_relaxed)),
+                              static_cast<unsigned long long>(g_fed_textures.load(std::memory_order_relaxed)),
+                              static_cast<unsigned long long>(g_fed_bytes.load(std::memory_order_relaxed) >> 20),
+                              static_cast<unsigned long long>(g_fed_cap_refused.load(std::memory_order_relaxed)));
+                attribution += prot;
+            }
             std::string sites;
             std::array<DeviceState::FedErasure, DeviceState::kFedRecent> recent{};
             std::size_t recent_n = 0;
@@ -16248,7 +16329,10 @@ private:
             if (!t->gpu_written && t->layout_known) refresh_title_texture(*t);
             return write(*t);
         }
-        if (t && !title_texture_matches(*t, words, srv)) {
+        const bool keep_fed = t && t->fed && t->desc == words && miss_protect_enabled() &&
+                              !title_texture_matches(*t, words, srv);
+        if (keep_fed) prot_slot70_.fetch_add(1, std::memory_order_relaxed);
+        if (t && !keep_fed && !title_texture_matches(*t, words, srv)) {
             std::vector<DXGI_FORMAT> formats = t->formats;
             const bool same_shape = [&] {
                 auto a = t->desc, b = words;
@@ -16409,6 +16493,11 @@ private:
                 ++it;
                 continue;
             }
+            if (t.fed && miss_protect_enabled()) {
+                prot_overlap_.fetch_add(1, std::memory_order_relaxed);
+                ++it;
+                continue;
+            }
             const VkDeviceSize bytes = t.resource->image_backing_bytes() + t.resource->unbound_bytes();
             ++overlap_retired_;
             overlap_retired_bytes_ += bytes;
@@ -16426,6 +16515,7 @@ private:
         }
     }
     std::uint64_t max_title_span_ = 0, overlap_retired_ = 0, overlap_retired_bytes_ = 0;
+    std::atomic<std::uint64_t> prot_overlap_{0}, prot_orphan_older_{0}, prot_slot70_{0};
 
     // overlapped: retired by retire_overlapped_title_textures (DeviceState::forget_retired_image).
     void retire_title_texture(TitleTexture& t, ErasureSite site) {
@@ -17197,6 +17287,10 @@ private:
             for (const std::uint64_t a : older) {
                 auto it = state_.title_textures.find(a);
                 if (it == state_.title_textures.end()) continue;
+                if (it->second->fed && a != image.address && miss_protect_enabled()) {
+                    prot_orphan_older_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 ++orphan_replaced_;
                 orphan_bytes_ -= std::min(orphan_bytes_, it->second->span);
                 retire_title_texture(*it->second, ErasureSite::OrphanOlder);
@@ -17216,6 +17310,7 @@ private:
             TitleTexture* t = make_title_texture(d, desc, srv, image.address, {}, base_floor, span);
             if (!t) { skip("not made (see the slot-70 refusals)"); continue; }
             t->base_floor_made = true;
+            if (miss_protect_enabled() && is_fed_shape(image.address, words)) mark_fed_texture(*t);
             if (tsharp_worker_on()) tsharp_fill_queue_.push_back(image.address);
             orphan_inside_ += inside;
             ++orphan_by_mode_[d.layout & 0x1f];
