@@ -39,6 +39,7 @@
 #include "../src/title_geometry_watch.h"
 #include "../src/title_texture_memory.h"
 #include "../src/title_texture_refresh.h"
+#include "title_write_hooks.h"
 #include "title_gpu_placements.h"
 #include "../src/title_va_alias.h"
 #include "../src/console_heap_vsharp_slots.h"
@@ -12239,6 +12240,9 @@ struct TitleTexture {
     bool gpu_written = false;               // render target, depth or unordered access: never filled
     bool mapped = false;                    // a slot-133 texture the title mapped: checked before submissions
     bool stale = false;                     // changed bytes not uploaded yet (budget, or no host copy then)
+    bool hook_marked = false;               // marked stale by a reported write (GTA6RT_METAL_TITLE_WRITE_HOOKS), not refilled yet
+    bool hook_waiting = false;              // a reported write hit it while it waited for readable memory, not readable yet
+    bool hook_recheck = false;              // ... and its probe is still to be made (at most kHookRechecks a pass)
     leonida::TextureReadability memory;     // protected by title_texture_mutex
     std::vector<DXGI_FORMAT> formats;       // owned: the image's format and castable view formats
     std::uint64_t hash = 0;                 // hash_guarded (sampled) of the bytes the image was last filled from
@@ -13312,6 +13316,7 @@ public:
         rt::d3d12_xs::set_placed_at_va_handler(&create_buffer_at_host_address);
         rt::d3d12_xs::set_console_descriptor_heap_handler(&rt::d3d12::create_console_descriptor_heap);
         state_.info.presentation = true;
+        if (rt::d3d12_metal::title_hooks::install()) std::fprintf(stderr, "[rt] d3d12-metal: title write hooks installed (GTA6RT_METAL_TITLE_WRITE_HOOKS=1)\n");
         state_.gpu = std::move(gpu);
         state_.context = std::make_unique<leonida::MetalContext>(*state_.gpu);
         {
@@ -15397,6 +15402,14 @@ public:
     // to LEONIDA_TITLE_TEXTURE_FILL_MB a pass (32 by default, OpenScarlett's batch cap), the rest at the next pass.
     // Host copies and the private full-image uploader are safe here. Generic staging re-enters submission. No write
     // watch on the title's pages: streaming memory would fault once a page.
+    static std::uint64_t hook_recheck_cap() {
+        static const std::uint64_t cap = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_WRITE_RECHECKS");
+            return v && *v ? std::strtoull(v, nullptr, 10) : 512ull;
+        }();
+        return cap;
+    }
+
     void refresh_title_textures() {
         if (t_in_title_textures) return;
         refresh_mapped_titles();
@@ -15439,7 +15452,7 @@ public:
         }
         dump_tsharp_samples();
         title_pass_ = true;
-        std::uint64_t checked = 0, filled = 0, fill_pass_ns = 0;
+        std::uint64_t checked = 0, filled = 0, fill_pass_ns = 0, hook_rechecks = 0;
         bool bink_visit = false;
         const auto visit = [&](TitleTexture& t) {
             if (t.bink && !bink_visit) return;
@@ -15463,7 +15476,17 @@ public:
                 return;
             }
             std::uint64_t hash = 0;
+            if (t.hook_recheck) {
+                if (hook_rechecks >= hook_recheck_cap()) return;
+                t.hook_recheck = false;
+                ++hook_rechecks;
+                ++stats.hook_rechecked;
+            }
             if (!title_texture_readable(t)) return;
+            if (t.hook_waiting) {
+                t.hook_waiting = false;
+                ++stats.hook_released;
+            }
             checked += hashed_bytes(span);
             ++stats.checked;
             const auto* bytes = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(t.cpu));
@@ -15502,6 +15525,30 @@ public:
         };
         bool overflow = false;
         auto written = leonida::title_texel_writes::take(overflow);
+        const bool hooks_on = rt::d3d12_metal::title_hooks::enabled();
+        rt::d3d12_metal::title_hooks::Taken hooked;
+        if (hooks_on) {
+            stats.hook_ranges[rt::d3d12_metal::title_hooks::kTitle] += written.size();
+            for (const auto& [begin, end] : written) stats.hook_bytes[rt::d3d12_metal::title_hooks::kTitle] += end - begin;
+            rt::d3d12_metal::title_hooks::take(hooked);
+            for (int source = rt::d3d12_metal::title_hooks::kDirectStorage; source < rt::d3d12_metal::title_hooks::kSources;
+                 ++source) {
+                stats.hook_ranges[source] += hooked.reported[source];
+                stats.hook_bytes[source] += hooked.bytes[source];
+                auto& ranges = hooked.ranges[source];
+                leonida::merge_title_writes(ranges);
+                const std::size_t reported = std::min<std::size_t>(ranges.size(), 4096);
+                for (std::size_t i = 0; i < reported; ++i) {
+                    const auto [begin, end] = ranges[i];
+                    const auto cpu = leonida::title_gpu_views::to_cpu(begin, end - begin);
+                    if (cpu != begin) ranges.emplace_back(cpu, cpu + (end - begin));
+                    if (const auto other = leonida::title_gpu_views::other_view(begin))
+                        if (other != cpu) ranges.emplace_back(other, other + (end - begin));
+                }
+                leonida::merge_title_writes(ranges);
+            }
+        }
+        const bool hooked_any = hooked.any();
         // What the title memory map changed since the last pass: a texture over a change is probed again (its pages
         // may have come or gone), the others keep their last answer (TextureReadability). Every kRetryAll, or when the
         // journal lost some changes, all are probed again, for whatever no change reports.
@@ -15517,7 +15564,7 @@ public:
         leonida::merge_title_writes(title_map_changes_);
         stats.map_ranges += title_map_changes_.size();
         stats.map_all += map_all;
-        if (!written.empty() || overflow || map_all || !title_map_changes_.empty()) {
+        if (!written.empty() || overflow || map_all || !title_map_changes_.empty() || hooked_any) {
             stats.written_ranges += written.size();
             leonida::merge_title_writes(written);
             for (const auto& entry : entries) {
@@ -15544,8 +15591,40 @@ public:
                 // have mapped more of them.
                 if (remapped && t.resource && t.resource->mip_base()) t.stale = true;
                 if (leonida::title_write_overlaps(written, begin, end)) {
+                    if (hooks_on) {
+                        ++stats.hook_covered;
+                        if (!t.stale) ++stats.hook_stale[rt::d3d12_metal::title_hooks::kTitle];
+                        if (t.memory.pending()) {
+                            t.hook_recheck = true;
+                            if (!t.hook_waiting) {
+                                t.hook_waiting = true;
+                                ++stats.hook_waiting;
+                            }
+                        }
+                        t.hook_marked = true;
+                    }
                     t.memory.retry();
                     t.stale = true;
+                }
+                if (hooked_any) {
+                    int hit = -1;
+                    for (int source = rt::d3d12_metal::title_hooks::kDirectStorage;
+                         hit < 0 && source < rt::d3d12_metal::title_hooks::kSources; ++source)
+                        if (leonida::title_write_overlaps(hooked.ranges[source], begin, end)) hit = source;
+                    if (hit >= 0) {
+                        ++stats.hook_covered;
+                        if (!t.stale) ++stats.hook_stale[hit];
+                        if (t.memory.pending()) {
+                            t.hook_recheck = true;
+                            if (!t.hook_waiting) {
+                                t.hook_waiting = true;
+                                ++stats.hook_waiting;
+                            }
+                        }
+                        t.hook_marked = true;
+                        t.memory.retry();
+                        t.stale = true;
+                    }
                 }
                 if (overflow) {
                     t.memory.retry();
@@ -15893,6 +15972,9 @@ private:
         // pass (and how many), and the fills inside both.
         std::uint64_t written_ns = 0, every_pass_ns = 0, every_pass_visits = 0, fill_ns = 0;
         std::uint64_t map_ranges = 0, map_all = 0;  // title memory map changes taken, passes that retried all
+        // GTA6RT_METAL_TITLE_WRITE_HOOKS, since the last log line: by source (title write, DirectStorage, other)
+        std::uint64_t hook_ranges[3]{}, hook_bytes[3]{}, hook_stale[3]{};
+        std::uint64_t hook_covered = 0, hook_waiting = 0, hook_rechecked = 0, hook_released = 0, hook_refills = 0;
         // Readability probes (texture_memory_readable) since the last log line: [0] in refresh passes, [1] elsewhere
         // (slot-70 views, new images). A recheck is a probe of a texture whose memory was not readable at its last
         // probe; readable_now counts the rechecks that found it readable.
@@ -16939,6 +17021,10 @@ private:
         t.hashed = true;
         t.stale = false;
         ++t.fills;
+        if (t.hook_marked) {
+            t.hook_marked = false;
+            ++title_stats_.hook_refills;
+        }
         t.filled_at = std::chrono::steady_clock::now();
         ++title_stats_.fills;
         title_stats_.fill_bytes += span;
@@ -18073,6 +18159,23 @@ private:
                          double(s.written_ns) * ms_per_ns_per_pass, double(s.map_ranges) * per_pass,
                          static_cast<unsigned long long>(s.map_all), double(s.every_pass_ns) * ms_per_ns_per_pass,
                          double(s.every_pass_visits) * per_pass, double(s.fill_ns) * ms_per_ns_per_pass);
+            if (rt::d3d12_metal::title_hooks::enabled()) {
+                constexpr double kMiB = 1048576.0;
+                std::fprintf(stderr,
+                             "[rt] d3d12-metal: title write hooks (10 s): ranges reported (MiB) title %llu (%.1f), "
+                             "DirectStorage %llu (%.1f), other %llu (%.1f); textures over them %llu, marked stale by title "
+                             "%llu, DirectStorage %llu, other %llu; waiting textures hit %llu, rechecked at once %llu, "
+                             "released (readable at the recheck) %llu, still waiting now %zu; refills %llu\n",
+                             static_cast<unsigned long long>(s.hook_ranges[0]), double(s.hook_bytes[0]) / kMiB,
+                             static_cast<unsigned long long>(s.hook_ranges[1]), double(s.hook_bytes[1]) / kMiB,
+                             static_cast<unsigned long long>(s.hook_ranges[2]), double(s.hook_bytes[2]) / kMiB,
+                             static_cast<unsigned long long>(s.hook_covered), static_cast<unsigned long long>(s.hook_stale[0]),
+                             static_cast<unsigned long long>(s.hook_stale[1]), static_cast<unsigned long long>(s.hook_stale[2]),
+                             static_cast<unsigned long long>(s.hook_waiting), static_cast<unsigned long long>(s.hook_rechecked),
+                             static_cast<unsigned long long>(s.hook_released), waiting, static_cast<unsigned long long>(s.hook_refills));
+                for (int i = 0; i < 3; ++i) s.hook_ranges[i] = s.hook_bytes[i] = s.hook_stale[i] = 0;
+                s.hook_covered = s.hook_waiting = s.hook_rechecked = s.hook_released = s.hook_refills = 0;
+            }
             s.written_ns = s.every_pass_ns = s.every_pass_visits = s.fill_ns = s.map_ranges = s.map_all = 0;
             s.hash_ns = s.refresh_ns = s.max_refresh_ns = 0;
             s.written_ranges = 0;

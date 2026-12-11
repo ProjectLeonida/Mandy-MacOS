@@ -70,7 +70,8 @@ add_library(gta6rt_d3d12_metal_objs OBJECT
   ${D3D12MTL_UPSTREAM_SOURCES} ${D3D12MTL_UPSTREAM_PLATFORM} ${D3D12MTL_FORKED_SOURCES} ${D3D12MTL_OWN_SOURCES})
 add_dependencies(gta6rt_d3d12_metal_objs gta6rt_d3d12_vulkan_generated)
 target_include_directories(gta6rt_d3d12_metal_objs BEFORE PRIVATE
-  "${D3D12MTL_DIR}/include" "${D3D12MTL_DIR}/shims" "${D3D12MTL_DIR}/src" "${GTA6RT_ROOT}/shaderc_msl/include")
+  "${D3D12MTL_DIR}/include" "${D3D12MTL_DIR}/shims" "${D3D12MTL_DIR}/src" "${GTA6RT_ROOT}/shaderc_msl/include"
+  "${GTA6RT_ROOT}/shims_gdk/support")
 include("${D3D12MTL_DIR}/cache/cache.cmake")
 include("${D3D12MTL_DIR}/upscale/upscale.cmake")
 target_link_libraries(gta6rt_d3d12_metal_objs PRIVATE
