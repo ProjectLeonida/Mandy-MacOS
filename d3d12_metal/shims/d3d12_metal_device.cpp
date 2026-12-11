@@ -1597,6 +1597,13 @@ ZeroFillLog& zero_fill_log() {
     static ZeroFillLog log;
     return log;
 }
+bool miss_feed_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_MISS_RING_FEED");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
 
 // The first refused T#s of each reason, with where they sit in the heap and their words, and counts of the
 // distinct slots refused overall and per reason (a slot is scanned again every pass over the heap).
@@ -7815,7 +7822,26 @@ struct DeviceState {
         images_by_address.erase(address);
         forget_image_views_locked(address, site);
     }
-    void forget_image_views_locked(std::uint64_t address, ErasureSite site) {
+    struct FedErasure {
+        ErasureSite site;
+        std::uint64_t address;
+        const char* why;
+    };
+    static constexpr std::size_t kFedRecent = 8;
+    std::set<leonida::DescriptorKey> fed_keys;  // descriptor_mutex; T#s the GPU-miss feed bound
+    std::atomic<std::uint64_t> fed_erased[ZeroFillLog::kSites] = {};
+    std::array<FedErasure, kFedRecent> fed_recent{};  // descriptor_mutex
+    std::uint64_t fed_recent_count = 0;               // descriptor_mutex
+    void note_fed_key(const leonida::DescriptorKey& key) {
+        std::lock_guard lock(descriptor_mutex);
+        fed_keys.insert(key);
+    }
+    void note_fed_erasure(const leonida::DescriptorKey& key, std::uint64_t address, ErasureSite site, const char* why) {
+        if (!fed_keys.count(key)) return;
+        fed_erased[int(site)].fetch_add(1, std::memory_order_relaxed);
+        fed_recent[fed_recent_count++ % kFedRecent] = {site, address, why};
+    }
+    void forget_image_views_locked(std::uint64_t address, ErasureSite site, const char* why = nullptr) {
         if (!bindless) return;
         const auto [first, last] = image_keys.equal_range(address);
         if (ZeroFillLog::on()) {
@@ -7825,6 +7851,7 @@ struct DeviceState {
         }
         for (auto it = first; it != last; ++it) {
             const auto entry = image_entries.find(it->second);
+            if (miss_feed_enabled()) note_fed_erasure(it->second, address, site, why);
             bindless->erase_key(it->second);
             release(entry->second);
             image_entries.erase(entry);
@@ -7915,7 +7942,7 @@ struct DeviceState {
             }
         }
         images_by_address.erase(address);
-        forget_image_views_locked(address, ErasureSite::Overlap);
+        forget_image_views_locked(address, ErasureSite::Overlap, named ? "named by a title T#" : "not named");
     }
     // descriptor_mutex held: a T# that found no texture at its address.
     void note_retired_miss(std::uint64_t address) {
@@ -13314,6 +13341,7 @@ public:
             refresh_title_textures();
             service_title_evictions();
             state_.collect_window_graveyard();
+            if (miss_feed_on()) miss_ring_present();
             PipelineState::demand_release_pass(state_);
         });
         if (const char* v = std::getenv("LEONIDA_REFRESH_PER_FRAME"); !v || !*v || std::atoi(v) == 0)
@@ -13682,7 +13710,7 @@ public:
             if (trace_footprint) footprint_trace(footprint);
             if (report_s && ticks % report_s == 0) report_gpu_memory("periodic");
             if (work_s && ticks % work_s == 0) report_work(work_s);
-            if (miss_ring && ticks % (miss_feed_on() ? 1 : 10) == 0) report_miss_ring(miss_feed_on() ? 1 : 10);
+            if (miss_ring && !miss_feed_on() && ticks % 10 == 0) report_miss_ring(10);
             if (leonida::MetalContext::census_on() && ticks % census_s == 0) {
                 const std::string census = state_.context->take_census();
                 if (!census.empty())
@@ -13764,49 +13792,94 @@ public:
     std::uint64_t miss_seen_full_ = 0;
     // GTA6RT_METAL_MISS_RING_FEED=1: every T# the shaders report missing is also queued like a CPU-seen miss
     // (note_tsharp_miss -> make_orphan_textures), so the layer learns T#s that live only in GPU-written records; the
-    // ring is then read every second and at most 8 new T#s a read are logged.
-    static bool miss_feed_on() {
-        static const bool on = [] {
-            const char* v = std::getenv("GTA6RT_METAL_MISS_RING_FEED");
-            return v && *v && std::strcmp(v, "0") != 0;
-        }();
-        return on;
-    }
+    // ring is then read on every present (miss_ring_present), at most 8 new T#s a second are logged and the totals
+    // line comes every 10 s.
+    static bool miss_feed_on() { return miss_feed_enabled(); }
     std::uint64_t miss_fed_ = 0, miss_bound_ = 0, miss_bind_dropped_ = 0, miss_repeat_bound_ = 0, miss_repeat_unbound_ = 0;
     // Fed T#s have no console heap slot, so no slot refresh binds them once their orphan texture exists: bound here.
-    std::vector<std::pair<std::array<std::uint32_t, 8>, std::uint16_t>> miss_bind_retry_;
+    struct MissRetry {
+        std::array<std::uint32_t, 8> words;
+        std::uint32_t born_s;
+    };
+    std::vector<MissRetry> miss_bind_retry_;
+    std::size_t miss_retry_cursor_ = 0;
+    static std::uint32_t steady_seconds() {
+        return std::uint32_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
     std::set<std::array<std::uint32_t, 8>> miss_retry_set_;
     std::uint64_t miss_refed_ = 0;
     void retry_miss_binds() {
-        std::size_t budget = 4096;
-        for (std::size_t i = 0; i < miss_bind_retry_.size() && budget;) {
-            --budget;
-            auto& [words, tries] = miss_bind_retry_[i];
+        constexpr std::size_t kBudget = 512;
+        const std::uint32_t now_s = steady_seconds();
+        std::size_t left = std::min(kBudget, miss_bind_retry_.size());
+        std::size_t i = miss_retry_cursor_;
+        while (left && !miss_bind_retry_.empty()) {
+            --left;
+            if (i >= miss_bind_retry_.size()) i = 0;
+            const MissRetry item = miss_bind_retry_[i];
             leonida::gfx10::ImageWords w;
-            std::memcpy(w.data(), words.data(), sizeof(w));
+            std::memcpy(w.data(), item.words.data(), sizeof(w));
             const TitleImage r = bind_title_image(state_, w);
             bool done = r == TitleImage::known || r == TitleImage::bound || r == TitleImage::not_tsharp;
-            if (r == TitleImage::known || r == TitleImage::bound) ++miss_bound_;
-            if (!done && ++tries > 60) {
+            if (r == TitleImage::known || r == TitleImage::bound) {
+                ++miss_bound_;
+                state_.note_fed_key(item.words);
+            }
+            if (!done && now_s - item.born_s > 60) {
                 ++miss_bind_dropped_;
                 done = true;
             }
             if (done) {
-                miss_retry_set_.erase(words);
+                miss_retry_set_.erase(item.words);
                 miss_bind_retry_[i] = miss_bind_retry_.back();
                 miss_bind_retry_.pop_back();
             } else {
                 ++i;
             }
         }
+        miss_retry_cursor_ = i;
+    }
+    std::mutex miss_mutex_;
+    std::atomic<std::uint64_t> miss_ring_serial_{0};
+    std::chrono::steady_clock::time_point miss_totals_at_{}, miss_chatty_at_{};
+    double miss_drain_max_ms_ = 0;
+    std::uint64_t miss_drains_ = 0;
+    std::uint64_t miss_acc_fresh_ = 0, miss_acc_claimed_ = 0, miss_acc_dropped_ = 0, miss_acc_uncommitted_ = 0, miss_acc_logged_ = 0;
+    // Before every submission (the before_execute hook), once per present: drain the ring, feed and retry.
+    void miss_ring_present() {
+        auto* dbg = state_.context->gpu_debug();
+        if (!dbg || !dbg->miss_ring_enabled()) return;
+        const std::uint64_t serial = leonida::submit_phases::totals().present_serial.load(std::memory_order_relaxed);
+        if (miss_ring_serial_.exchange(serial, std::memory_order_relaxed) == serial) return;
+        std::unique_lock lock(miss_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (miss_totals_at_ == std::chrono::steady_clock::time_point{}) miss_totals_at_ = miss_chatty_at_ = t0;
+        const bool chatty = t0 - miss_chatty_at_ >= std::chrono::seconds(1);
+        if (chatty) miss_chatty_at_ = t0;
+        const bool totals = t0 - miss_totals_at_ >= std::chrono::seconds(10);
+        const unsigned seconds = totals ? unsigned(std::chrono::duration_cast<std::chrono::seconds>(t0 - miss_totals_at_).count()) : 0;
+        if (totals) miss_totals_at_ = t0;
+        drain_miss_ring(totals, seconds, chatty);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (totals) {
+            miss_drain_max_ms_ = 0;
+            miss_drains_ = 0;
+        }
+        miss_drain_max_ms_ = std::max(miss_drain_max_ms_, ms);
+        ++miss_drains_;
     }
     void report_miss_ring(unsigned seconds) {
+        std::lock_guard lock(miss_mutex_);
+        drain_miss_ring(true, seconds, true);
+    }
+    void drain_miss_ring(bool totals_due, unsigned seconds, bool chatty) {
         auto* dbg = state_.context->gpu_debug();
         if (!dbg || !dbg->miss_ring_enabled()) return;
         const auto read = dbg->take_miss_ring();
         constexpr std::size_t kSeenCap = 65536, kPendingCap = 4096;
         std::uint64_t fresh = 0;
-        unsigned repeat_logged = 0;
+        unsigned repeat_logged = chatty ? 0 : 8;
         for (const auto& rec : read.records) {
             if (miss_seen_.count(rec.words)) {
                 if (miss_feed_on()) {
@@ -13857,7 +13930,7 @@ public:
         }
         if (miss_feed_on()) retry_miss_binds();
         unsigned logged = 0;
-        while (!miss_pending_.empty() && logged < (miss_feed_on() ? 8u : 64u)) {
+        while (chatty && !miss_pending_.empty() && logged < (miss_feed_on() ? 8u : 64u)) {
             const auto [words, meta] = miss_pending_.front();
             miss_pending_.pop_front();
             namespace g = leonida::gfx10;
@@ -13875,6 +13948,12 @@ public:
                          decoded ? image.first_mip + image.mip_count - 1 : 0u, state.c_str(), (meta >> 8) & 0xffu, meta >> 16);
             ++logged;
         }
+        miss_acc_fresh_ += fresh;
+        miss_acc_claimed_ += read.claimed;
+        miss_acc_dropped_ += read.dropped;
+        miss_acc_uncommitted_ += read.uncommitted;
+        miss_acc_logged_ += logged;
+        if (!totals_due) return;
         std::string totals;
         bool any = false;
         for (unsigned id = 0; id < 16; ++id) {
@@ -13887,18 +13966,54 @@ public:
             std::snprintf(text, sizeof text, "%sshader %u %u lane lookups (+%u all-zero T#)", totals.empty() ? "" : ", ", id, d, z);
             totals += text;
         }
-        if (!any && !read.claimed && !read.dropped) return;
+        const std::uint64_t acc_fresh = std::exchange(miss_acc_fresh_, 0), acc_claimed = std::exchange(miss_acc_claimed_, 0),
+                            acc_dropped = std::exchange(miss_acc_dropped_, 0),
+                            acc_uncommitted = std::exchange(miss_acc_uncommitted_, 0),
+                            acc_logged = std::exchange(miss_acc_logged_, 0);
+        if (!any && !acc_claimed && !acc_dropped) return;
+        std::string attribution;
+        if (miss_feed_on()) {
+            char text[160];
+            std::snprintf(text, sizeof text, "; drain+feed max %.2f ms over %llu drains", miss_drain_max_ms_,
+                          static_cast<unsigned long long>(miss_drains_));
+            attribution = text;
+            std::string sites;
+            std::array<DeviceState::FedErasure, DeviceState::kFedRecent> recent{};
+            std::size_t recent_n = 0;
+            for (int i = 0; i < ZeroFillLog::kSites; ++i) {
+                const std::uint64_t n = state_.fed_erased[i].exchange(0, std::memory_order_relaxed);
+                if (n) sites += std::string(sites.empty() ? "" : " ") + ZeroFillLog::kNames[i] + "=" + std::to_string(n);
+            }
+            if (!sites.empty()) {
+                {
+                    std::lock_guard lock(state_.descriptor_mutex);
+                    recent_n = std::size_t(std::min<std::uint64_t>(state_.fed_recent_count, DeviceState::kFedRecent));
+                    for (std::size_t k = 0; k < recent_n; ++k)
+                        recent[k] = state_.fed_recent[(state_.fed_recent_count - recent_n + k) % DeviceState::kFedRecent];
+                    state_.fed_recent_count = 0;
+                }
+                attribution += "; fed keys erased by site: " + sites + "; last:";
+                for (std::size_t k = 0; k < recent_n; ++k) {
+                    char item[128];
+                    std::snprintf(item, sizeof item, " %s@0x%llx(%s)", ZeroFillLog::kNames[int(recent[k].site)],
+                                  static_cast<unsigned long long>(recent[k].address),
+                                  recent[k].why ? recent[k].why : "?");
+                    attribution += item;
+                }
+            }
+        }
         std::fprintf(stderr,
                      "[rt] d3d12-metal: gpu miss totals t=%.0fs (last %u s): %s; ring: %u claimed, %u new T#s, %u logged, "
-                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans, %llu bound, %zu waiting to bind, %llu given up; seen again while bound %llu, unbound %llu, re-fed %llu%s\n",
+                     "%zu waiting, %u dropped (ring full), %u uncommitted; %zu distinct T#s so far, %llu fed as orphans, %llu bound, %zu waiting to bind, %llu given up; seen again while bound %llu, unbound %llu, re-fed %llu%s%s\n",
                      leonida::run_counters::process_age_s(), seconds, totals.empty() ? "no lookups missed" : totals.c_str(),
-                     read.claimed, unsigned(fresh), logged, miss_pending_.size(), read.dropped, read.uncommitted,
+                     unsigned(acc_claimed), unsigned(acc_fresh), unsigned(acc_logged), miss_pending_.size(),
+                     unsigned(acc_dropped), unsigned(acc_uncommitted),
                      miss_seen_.size(), static_cast<unsigned long long>(miss_fed_),
                      static_cast<unsigned long long>(miss_bound_), miss_bind_retry_.size(),
                      static_cast<unsigned long long>(miss_bind_dropped_),
                      static_cast<unsigned long long>(miss_repeat_bound_), static_cast<unsigned long long>(miss_repeat_unbound_),
                      static_cast<unsigned long long>(miss_refed_),
-                     miss_seen_full_ ? " (the seen set or the waiting list was full)" : "");
+                     miss_seen_full_ ? " (the seen set or the waiting list was full)" : "", attribution.c_str());
     }
 
     void report_gpu_memory(const char* why) {
