@@ -34,8 +34,8 @@ using clock = std::chrono::steady_clock;
 
 inline bool enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("GTA6RT_METAL_TSHARP_SCAN");
-        return v && *v && std::strcmp(v, "0") != 0;
+        const char* v = std::getenv("GTA6RT_METAL_TSHARP_SCAN");  // on; =0 off
+        return !v || std::strcmp(v, "0") != 0;
     }();
     return on;
 }
