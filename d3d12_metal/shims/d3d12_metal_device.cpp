@@ -13965,7 +13965,7 @@ public:
                             note_tsharp_miss(again.address, rec.words);
                         }
                         if (miss_bind_retry_.size() < 16384 && miss_retry_set_.insert(rec.words).second) {
-                            miss_bind_retry_.emplace_back(rec.words, 0);
+                            miss_bind_retry_.emplace_back(rec.words, steady_seconds());
                             ++miss_refed_;
                         }
                         if (repeat_logged < 8) {
@@ -13994,7 +13994,7 @@ public:
                     note_tsharp_miss(fed.address, rec.words);
                     ++miss_fed_;
                     if (miss_bind_retry_.size() < 16384 && miss_retry_set_.insert(rec.words).second)
-                        miss_bind_retry_.emplace_back(rec.words, 0);
+                        miss_bind_retry_.emplace_back(rec.words, steady_seconds());
                 }
             }
         }
@@ -17561,7 +17561,8 @@ private:
                 else if (!t.layout_known) skip = "layout unknown";
                 else if (!full) skip = "has its Metal texture";
                 else if (t.stale) skip = "already stale";
-                else if (tsharp_fill_bytes_ + bytes > tsharp_fill_budget()) skip = "over the budget";
+                else if (!(miss_protect_enabled() && t.fed) && tsharp_fill_bytes_ + bytes > tsharp_fill_budget())
+                    skip = "over the budget";  // a texture GPU-reported T#s need is filled past it
                 if (!skip) {
                     t.stale = true;
                     tsharp_fill_bytes_ += bytes;
