@@ -57,6 +57,7 @@ struct AtomicStats {
     std::atomic<std::uint64_t> command_buffer_errors{0}, command_buffer_victims{0}, event_signals_repaired{0};
     std::atomic<std::uint64_t> releases_deferred{0}, releases_immediate{0}, releases_waiting{0},
         releases_waiting_bytes{0}, releases_waiting_max{0};
+    std::atomic<std::uint64_t> prepass_hoist_stretches{0}, prepass_hoist_barriers_saved{0};
 };
 
 struct QueueErrors {

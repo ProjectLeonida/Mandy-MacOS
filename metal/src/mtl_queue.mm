@@ -1819,6 +1819,157 @@ struct DiscardMarks {
     }
 };
 
+static bool env_switch(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
+static std::int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// GTA6RT_METAL_SEGMENT_CENSUS=1: log only. Every 10 s, the barrier-free compute stretches the encoder saw (dispatches
+// and indirect dispatches per stretch, why each ended), the title barriers per command list and the device counters
+// that bear on in-encoder ordering.
+struct SegmentCensus {
+    enum End { barrier, copy, draw, query, wait_value, write_value, list, encoder, kEnds };
+    static constexpr std::size_t kBuckets = 9;
+    static SegmentCensus& get() {
+        static SegmentCensus c;
+        return c;
+    }
+    bool on = env_switch("GTA6RT_METAL_SEGMENT_CENSUS");
+    std::mutex mutex;
+    std::int64_t next_ns = 0;
+    std::uint64_t stretches = 0, with_indirect = 0, dispatches = 0, indirect = 0, hoistable_barriers = 0, unknown = 0;
+    std::uint32_t max_dispatches = 0, max_indirect = 0, max_barriers = 0;
+    std::uint64_t ends[kEnds] = {};
+    std::uint64_t disp_hist[kBuckets] = {}, ind_hist[kBuckets] = {}, bar_hist[kBuckets] = {};
+    std::uint64_t lists = 0, fenced = 0, noop = 0;
+    std::uint64_t last_encoders = 0, last_in_encoder = 0, last_joins = 0, last_prepasses = 0;
+
+    static std::size_t bucket(std::uint32_t n) {
+        if (n <= 2) return n;
+        std::size_t b = 2;
+        for (std::uint32_t top = 2; n > top && b + 1 < kBuckets; top *= 2) ++b;
+        return b;
+    }
+    static const char* label(std::size_t b) {
+        static const char* names[kBuckets] = {"0", "1", "2", "3-4", "5-8", "9-16", "17-32", "33-64", "65+"};
+        return names[b];
+    }
+    static std::string hist(const std::uint64_t* h) {
+        std::string s;
+        for (std::size_t b = 0; b < kBuckets; ++b) {
+            if (!h[b]) continue;
+            char t[48];
+            std::snprintf(t, sizeof t, "%s%s:%llu", s.empty() ? "" : " ", label(b), (unsigned long long)h[b]);
+            s += t;
+        }
+        return s.empty() ? "-" : s;
+    }
+    void stretch(std::uint32_t disp, std::uint32_t ind, End why, bool has_unknown, MetalDevice* d) {
+        {
+            std::lock_guard lock(mutex);
+            ++stretches;
+            with_indirect += ind > 0;
+            dispatches += disp;
+            indirect += ind;
+            hoistable_barriers += ind > 1 ? ind - 1 : 0;
+            unknown += ind > 0 && has_unknown;
+            max_dispatches = std::max(max_dispatches, disp);
+            max_indirect = std::max(max_indirect, ind);
+            ++ends[why];
+            ++disp_hist[bucket(disp)];
+            if (ind) ++ind_hist[bucket(ind)];
+        }
+        report(d);
+    }
+    void list_done(std::uint32_t real, std::uint32_t noops, MetalDevice* d) {
+        {
+            std::lock_guard lock(mutex);
+            ++lists;
+            fenced += real;
+            noop += noops;
+            max_barriers = std::max(max_barriers, real);
+            ++bar_hist[bucket(real)];
+        }
+        report(d);
+    }
+    void report(MetalDevice* d) {
+        const std::int64_t now = steady_ns();
+        std::lock_guard lock(mutex);
+        if (next_ns == 0) next_ns = now + 10'000'000'000ll;
+        if (now < next_ns) return;
+        next_ns = now + 10'000'000'000ll;
+        AtomicStats& c = d->counters();
+        const std::uint64_t enc = c.compute_encoders.load(), in_enc = c.barriers_in_encoder.load(),
+                            joins = c.fence_joins.load(), pre = c.indirect_prepasses.load();
+        log("segment census 10s: compute encoders %llu, stretches %llu (%llu with indirect, %llu holding a command a "
+            "hoist does not take), dispatches %llu (indirect %llu), max per stretch %u (indirect %u), hoistable "
+            "barriers %llu",
+            (unsigned long long)(enc - last_encoders), (unsigned long long)stretches, (unsigned long long)with_indirect,
+            (unsigned long long)unknown, (unsigned long long)dispatches, (unsigned long long)indirect, max_dispatches,
+            max_indirect, (unsigned long long)hoistable_barriers);
+        log("segment census 10s: dispatches per stretch [%s], indirect per stretch [%s], stretch ended by barrier %llu "
+            "copy %llu draw %llu query %llu wait_value %llu write_value %llu list %llu encoder %llu",
+            hist(disp_hist).c_str(), hist(ind_hist).c_str(), (unsigned long long)ends[barrier],
+            (unsigned long long)ends[copy], (unsigned long long)ends[draw], (unsigned long long)ends[query],
+            (unsigned long long)ends[wait_value], (unsigned long long)ends[write_value], (unsigned long long)ends[list],
+            (unsigned long long)ends[encoder]);
+        log("segment census 10s: command lists %llu, title barriers fenced %llu no-op %llu, fenced per list max %u [%s]; "
+            "barriers_in_encoder %llu, fence_joins %llu, indirect_prepasses %llu",
+            (unsigned long long)lists, (unsigned long long)fenced, (unsigned long long)noop, max_barriers,
+            hist(bar_hist).c_str(), (unsigned long long)(in_enc - last_in_encoder),
+            (unsigned long long)(joins - last_joins), (unsigned long long)(pre - last_prepasses));
+        last_encoders = enc;
+        last_in_encoder = in_enc;
+        last_joins = joins;
+        last_prepasses = pre;
+        stretches = with_indirect = dispatches = indirect = hoistable_barriers = unknown = 0;
+        max_dispatches = max_indirect = max_barriers = 0;
+        lists = fenced = noop = 0;
+        std::memset(ends, 0, sizeof ends);
+        std::memset(disp_hist, 0, sizeof disp_hist);
+        std::memset(ind_hist, 0, sizeof ind_hist);
+        std::memset(bar_hist, 0, sizeof bar_hist);
+    }
+};
+
+// GTA6RT_METAL_PREPASS_HOIST=1: the clamp kernels of the indirect dispatches in one barrier-free compute stretch run
+// together before a single memory barrier, instead of a clamp and a barrier ahead of every dispatch.
+struct PrepassHoist {
+    static PrepassHoist& get() {
+        static PrepassHoist h;
+        return h;
+    }
+    bool on = env_switch("GTA6RT_METAL_PREPASS_HOIST");
+    std::atomic<std::uint64_t> stretches{0}, clamps{0}, saved{0}, single{0}, fallback_unknown{0}, fallback_timing{0},
+        stale{0};
+    std::uint64_t last[7] = {};
+    std::atomic<std::int64_t> next_ns{0};
+    void report() {
+        const std::int64_t now = steady_ns();
+        std::int64_t due = next_ns.load(std::memory_order_relaxed);
+        if (due == 0) {
+            next_ns.compare_exchange_strong(due, now + 10'000'000'000ll);
+            return;
+        }
+        if (now < due || !next_ns.compare_exchange_strong(due, now + 10'000'000'000ll)) return;
+        const std::uint64_t v[7] = {stretches.load(), clamps.load(), saved.load(), single.load(),
+                                    fallback_unknown.load(), fallback_timing.load(), stale.load()};
+        log("prepass hoist 10s: stretches hoisted %llu, clamps hoisted %llu, barriers saved %llu, single-indirect "
+            "stretches left alone %llu, fallbacks (unknown command %llu, timing active %llu), hoisted entries "
+            "dropped after the encoder ended %llu",
+            (unsigned long long)(v[0] - last[0]), (unsigned long long)(v[1] - last[1]),
+            (unsigned long long)(v[2] - last[2]), (unsigned long long)(v[3] - last[3]),
+            (unsigned long long)(v[4] - last[4]), (unsigned long long)(v[5] - last[5]),
+            (unsigned long long)(v[6] - last[6]));
+        std::memcpy(last, v, sizeof last);
+    }
+};
+
 class Encoder {
 public:
     Encoder(MetalQueue* queue) : q_(queue), d_(queue->device()) {}
@@ -1856,6 +2007,10 @@ private:
     void draw_mesh(const CmdDrawMesh& c);
     bool bind_mesh(const DrawState& s, MetalMeshPipeline* p);
     void indirect(const CmdIndirect& c);
+    void seg_note(const Cmd& c);
+    void seg_end(SegmentCensus::End why);
+    bool hoist_allowed();
+    void hoist_stretch();
     void query(const CmdQuery& c);
     void resolve(const CmdResolveQueries& c);
     void sample_timestamp(id<MTLCounterSampleBuffer> buffer, std::uint32_t index);
@@ -1987,6 +2142,17 @@ private:
     std::uint64_t scratch_used_ = 0;
     std::uint64_t scratch_bytes_ = 0;
     std::unordered_map<const void*, Prepared> prepared_;
+    struct Hoisted {
+        Prepared pr;
+        std::uint64_t serial;
+    };
+    std::unordered_map<const void*, Hoisted> hoisted_;
+    std::uint64_t compute_serial_ = 0, hoist_serial_ = 0;
+    std::size_t hoist_scan_end_ = 0;
+    const std::vector<Cmd>* hoist_scan_cmds_ = nullptr;
+    bool seg_on_ = SegmentCensus::get().on;
+    std::uint32_t seg_disp_ = 0, seg_ind_ = 0, list_real_ = 0, list_noop_ = 0;
+    bool seg_unknown_ = false;
     MetalQueryHeap* pass_vis_ = nullptr;
     ActiveQuery active_;
     bool span_logged_ = false;
@@ -2089,12 +2255,18 @@ Status Encoder::run(std::span<gpu::CommandList* const> lists) {
         cmds_ = &ml->commands();
         for (pos_ = 0; pos_ < cmds_->size(); ++pos_) visit((*cmds_)[pos_]);
         cause_ = "end of command list";
+        if (seg_on_) {
+            seg_end(SegmentCensus::list);
+            SegmentCensus::get().list_done(list_real_, list_noop_, d_);
+            list_real_ = list_noop_ = 0;
+        }
         end_encoder();
         flush_clears();
         explicit_ = false;
         bound_ = {};
         active_ = {};
         prepared_.clear();
+        hoisted_.clear();
     }
     if (!stamp_targets_.empty()) {
         split_after_completion();
@@ -2320,6 +2492,138 @@ void Encoder::barrier(const CmdBarrier& c) {
     join_ = true;
 }
 
+// DispatchTiming and the pass-timing split and serial modes end or join encoders around single dispatches, which a
+// hoisted pre-pass must not span.
+bool Encoder::hoist_allowed() {
+    PassTiming& pt = PassTiming::get();
+    if (!DispatchTiming::get().on() && !(pt.on() && (pt.split() || pt.serial()))) return true;
+    PrepassHoist::get().fallback_timing++;
+    return false;
+}
+
+// At the first indirect dispatch of a barrier-free stretch of the compute encoder: runs the clamp kernels of every
+// indirect dispatch the stretch holds, then one memory barrier. The scan takes plain and indirect dispatches, debug
+// events and no-op barriers; it stops at a real barrier, a copy, fill, value write or wait, a draw, a query, a pass
+// or the end of the list (where the encoder ends or the title orders its own writes), and gives the stretch up if it
+// meets a command it does not know how to place. Within the stretch D3D12 requires a barrier between the writer of an
+// argument buffer and its ExecuteIndirect, so the records cannot change under the hoisted clamps.
+void Encoder::hoist_stretch() {
+    PrepassHoist& h = PrepassHoist::get();
+    hoist_scan_cmds_ = cmds_;
+    hoist_serial_ = compute_serial_;
+    std::vector<const CmdIndirect*> found;
+    std::size_t depth = 0, popped = 0, i = pos_;
+    bool unknown = false;
+    id<MTLComputePipelineState> k = d_->builtin_kernel("gta6rt_indirect_groups");
+    for (; i < cmds_->size(); ++i) {
+        const Cmd& c = (*cmds_)[i];
+        if (std::holds_alternative<CmdDispatch>(c)) continue;
+        if (auto* ind = std::get_if<CmdIndirect>(&c)) {
+            if (ind->desc.kind != IndirectKind::dispatch) break;
+            if (!k || !ind->state || !ind->state->compute || !ind->desc.arguments || !ind->desc.max_count) {
+                unknown = true;
+                break;
+            }
+            found.push_back(ind);
+            continue;
+        }
+        if (std::holds_alternative<CmdBeginEvent>(c)) {
+            ++depth;
+            continue;
+        }
+        if (std::holds_alternative<CmdEndEvent>(c)) {
+            if (depth) {
+                --depth;
+                continue;
+            }
+            if (popped < event_on_cb_.size() && event_on_cb_[event_on_cb_.size() - 1 - popped]) break;
+            ++popped;
+            continue;
+        }
+        if (auto* b = std::get_if<CmdBarrier>(&c)) {
+            const bool noop = std::all_of(b->barriers.begin(), b->barriers.end(),
+                                          [](const Barrier& x) { return barrier_is_noop(x); });
+            if (!noop) break;
+            continue;
+        }
+        if (std::holds_alternative<CmdSetTargets>(c) || std::holds_alternative<CmdClearTarget>(c) ||
+            std::holds_alternative<CmdClearDepth>(c) || std::holds_alternative<CmdDiscard>(c))
+            unknown = true;
+        break;
+    }
+    hoist_scan_end_ = i;
+    if (unknown) {
+        h.fallback_unknown++;
+    } else if (found.size() < 2) {
+        h.single++;
+    } else {
+        std::uint64_t made = 0;
+        std::vector<std::pair<const void*, Prepared>> entries;
+        for (const CmdIndirect* ind : found) {
+            const Prepared pr = groups_prepass(ind->desc);
+            if (pr.buffer) entries.emplace_back(ind, pr);
+        }
+        if (!entries.empty()) {
+            [compute_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            for (auto& [cmd, pr] : entries) hoisted_[cmd] = Hoisted{pr, compute_serial_};
+            made = entries.size();
+            h.stretches++;
+            h.clamps += made;
+            h.saved += made - 1;
+            d_->counters().prepass_hoist_stretches++;
+            d_->counters().prepass_hoist_barriers_saved += made - 1;
+        }
+    }
+    h.report();
+}
+
+void Encoder::seg_end(SegmentCensus::End why) {
+    if (seg_disp_) SegmentCensus::get().stretch(seg_disp_, seg_ind_, why, seg_unknown_, d_);
+    seg_disp_ = seg_ind_ = 0;
+    seg_unknown_ = false;
+}
+
+// GTA6RT_METAL_SEGMENT_CENSUS: classifies each command by whether it ends a barrier-free stretch, using the same
+// stop set as the pre-pass hoist.
+void Encoder::seg_note(const Cmd& cmd) {
+    using E = SegmentCensus::End;
+    if (std::holds_alternative<CmdDispatch>(cmd)) {
+        ++seg_disp_;
+    } else if (auto* c = std::get_if<CmdIndirect>(&cmd)) {
+        if (c->desc.kind == IndirectKind::dispatch) {
+            ++seg_disp_;
+            ++seg_ind_;
+        } else {
+            seg_end(E::draw);
+        }
+    } else if (auto* c = std::get_if<CmdBarrier>(&cmd)) {
+        bool real = false;
+        for (const Barrier& b : c->barriers) real |= !barrier_is_noop(b);
+        if (real) {
+            ++list_real_;
+            seg_end(E::barrier);
+        } else {
+            ++list_noop_;
+        }
+    } else if (std::holds_alternative<CmdSetTargets>(cmd) || std::holds_alternative<CmdClearTarget>(cmd) ||
+               std::holds_alternative<CmdClearDepth>(cmd) || std::holds_alternative<CmdDiscard>(cmd)) {
+        if (seg_ind_) seg_unknown_ = true;
+    } else if (std::holds_alternative<CmdBeginEvent>(cmd) || std::holds_alternative<CmdEndEvent>(cmd)) {
+    } else if (std::holds_alternative<CmdDraw>(cmd) || std::holds_alternative<CmdDrawMesh>(cmd) ||
+               std::holds_alternative<CmdBeginPass>(cmd) || std::holds_alternative<CmdEndPass>(cmd)) {
+        seg_end(E::draw);
+    } else if (std::holds_alternative<CmdQuery>(cmd) || std::holds_alternative<CmdResolveQueries>(cmd) ||
+               std::holds_alternative<CmdWriteTimestamp>(cmd)) {
+        seg_end(E::query);
+    } else if (std::holds_alternative<CmdWaitValue>(cmd)) {
+        seg_end(E::wait_value);
+    } else if (std::holds_alternative<CmdWriteValue>(cmd)) {
+        seg_end(E::write_value);
+    } else {
+        seg_end(E::copy);
+    }
+}
+
 void Encoder::visit(const Cmd& cmd) {
     static constexpr const char* kNames[] = {"begin_pass", "end_pass", "set_targets", "clear_target", "clear_depth",
                                              "discard", "draw", "copy_buffer", "copy_buffer_texture", "barrier",
@@ -2328,6 +2632,7 @@ void Encoder::visit(const Cmd& cmd) {
                                              "copy_texture", "fill_u32", "copy_plane"};
     static_assert(std::size(kNames) == std::variant_size_v<Cmd>);
     cause_ = kNames[cmd.index()];
+    if (seg_on_) seg_note(cmd);
     if (auto* c = std::get_if<CmdBeginPass>(&cmd)) {
         end_encoder();
         flush_clears();
@@ -2692,6 +2997,8 @@ void Encoder::end_encoder() {
         update_ = nil;
     }
     if (compute_) {
+        if (seg_on_) seg_end(SegmentCensus::encoder);
+        ++compute_serial_;
         [compute_ updateFence:update_];
         close_record();
         finish_label(compute_);
@@ -3724,12 +4031,31 @@ void Encoder::indirect(const CmdIndirect& c) {
             return;
         }
         if (d.count_buffer || indirect_limits()) {
-            const Prepared pr = indirect_limits() ? groups_prepass(d) : count_prepass(d);
-            if (!pr.buffer) {
-                status_ = Status::invalid_argument;
-                return;
+            Prepared pr;
+            bool hoisted = false;
+            if (PrepassHoist::get().on && indirect_limits() && hoist_allowed()) {
+                const Cmd* self = &(*cmds_)[pos_];
+                if (!hoisted_.count(self) && !(hoist_scan_cmds_ == cmds_ && pos_ < hoist_scan_end_ &&
+                                               hoist_serial_ == compute_serial_ && compute_))
+                    hoist_stretch();
+                if (auto it = hoisted_.find(self); it != hoisted_.end()) {
+                    if (compute_ && it->second.serial == compute_serial_) {
+                        pr = it->second.pr;
+                        hoisted = true;
+                    } else {
+                        PrepassHoist::get().stale++;
+                        hoisted_.erase(it);
+                    }
+                }
             }
-            [compute_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (!hoisted) {
+                pr = indirect_limits() ? groups_prepass(d) : count_prepass(d);
+                if (!pr.buffer) {
+                    status_ = Status::invalid_argument;
+                    return;
+                }
+                [compute_ memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
             src = pr.buffer;
             base = pr.offset;
             stride = packed;

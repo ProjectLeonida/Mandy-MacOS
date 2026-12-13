@@ -198,6 +198,8 @@ struct DeviceStats {
     std::uint64_t releases_waiting = 0;
     std::uint64_t releases_waiting_bytes = 0;    // allocations among them still in the device residency set
     std::uint64_t releases_waiting_max = 0;
+    std::uint64_t prepass_hoist_stretches = 0;   // GTA6RT_METAL_PREPASS_HOIST: compute stretches whose clamps ran together
+    std::uint64_t prepass_hoist_barriers_saved = 0;
 };
 
 // ---- memory accounting and pressure (DESIGN.md 8) ----

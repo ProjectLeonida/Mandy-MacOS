@@ -537,6 +537,8 @@ DeviceStats MetalDevice::stats() const {
     s.command_buffer_errors = stats_.command_buffer_errors;
     s.command_buffer_victims = stats_.command_buffer_victims;
     s.event_signals_repaired = stats_.event_signals_repaired;
+    s.prepass_hoist_stretches = stats_.prepass_hoist_stretches;
+    s.prepass_hoist_barriers_saved = stats_.prepass_hoist_barriers_saved;
     s.releases_deferred = stats_.releases_deferred;
     s.releases_immediate = stats_.releases_immediate;
     s.releases_waiting = stats_.releases_waiting;
