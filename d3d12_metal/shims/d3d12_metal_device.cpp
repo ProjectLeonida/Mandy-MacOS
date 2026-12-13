@@ -15899,12 +15899,12 @@ public:
         return cap;
     }
 
-    // GTA6RT_METAL_TITLE_WANTED_RETRY_MS=<ms> (0, the default: off): a title texture that is stale, never filled and
+    // GTA6RT_METAL_TITLE_WANTED_RETRY_MS=<ms> (default 500; 0 off): a title texture that is stale, never filled and
     // not mapped is probed again at most this often, instead of at the next retry of all.
     static std::uint64_t wanted_retry_ms() {
         static const std::uint64_t ms = [] {
             const char* v = std::getenv("GTA6RT_METAL_TITLE_WANTED_RETRY_MS");
-            return v && *v ? std::strtoull(v, nullptr, 10) : 0ull;
+            return v && *v ? std::strtoull(v, nullptr, 10) : 500ull;
         }();
         return ms;
     }
