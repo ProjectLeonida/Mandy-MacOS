@@ -14953,6 +14953,17 @@ public:
     std::map<std::uint64_t, std::uint64_t> title_dry_;  // image address -> bytes it would hold off
     std::uint64_t title_dry_now_ = 0, title_dry_peak_ = 0, title_dry_evicts_ = 0, title_dry_bytes_ = 0;
     std::uint64_t title_dry_back_stamp_ = 0, title_dry_back_heap_ = 0;
+    std::uint64_t title_fed_held_ = 0, title_fed_held_bytes_ = 0;
+    // A copy the miss feed or the T# scan made or bound (TitleTexture::fed) is kept: its T#s live in title memory, no
+    // console heap names it, so only a stamp brings it back and the wall it clothes reads the fallback until then.
+    // GTA6RT_METAL_TITLE_EVICT_FED=1 evicts them too.
+    static bool title_evict_fed() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_TITLE_EVICT_FED");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        return on;
+    }
     static bool title_evict_dry() {
         static const bool on = [] {
             const char* v = std::getenv("GTA6RT_METAL_TITLE_EVICT_DRY");
@@ -15076,7 +15087,7 @@ public:
         }
         if (sweep && heaps_seen) {
             title_sweep_serial_ = serial;
-            std::uint64_t evicted_bytes = 0;
+            std::uint64_t evicted_bytes = 0, fed_held = 0, fed_held_bytes = 0;
             for (const auto& [title_address, t] : leonida::title_texture_snapshot(state_.title_textures)) {
                 if (evicted_bytes >= kEvictBytesPerSweep) break;
                 Resource* r = t->resource;
@@ -15086,6 +15097,11 @@ public:
                 const std::uint64_t address = r->image_address();
                 if (!address || title_evicted_.count(address) || in_heap.count(address)) continue;
                 if (!title_state_.idle(address, serial) || !r->title_copy_evictable()) continue;
+                if (t->fed && !title_evict_fed()) {
+                    ++fed_held;
+                    fed_held_bytes += t->backing_bytes;
+                    continue;
+                }
                 if (title_evict_dry()) {
                     leonida::gpu::Texture* texture = r->image();
                     const std::uint64_t bytes = texture ? texture->size() : 0;
@@ -15116,6 +15132,8 @@ public:
                 title_evict_bytes_ += bytes;
                 title_evicted_now_.fetch_add(bytes, std::memory_order_relaxed);
             }
+            title_fed_held_ = fed_held;
+            title_fed_held_bytes_ = fed_held_bytes;
         }
         inside.reset();
         lock.unlock();
@@ -15128,7 +15146,7 @@ public:
                          "(%.1f MiB) and restored %llu (%.1f MiB: %llu by a stamp, %llu by a heap T#, %llu after a "
                          "non-shader use) in all; "
                          "restore retries %llu, refused for storage/shared views %llu, gone %llu, heap sweeps skipped "
-                         "%llu, textures watched %zu, present %llu\n",
+                         "%llu, textures watched %zu, fed copies held back at the last sweep %llu (%.1f MiB), present %llu\n",
                          static_cast<unsigned long long>(frames), title_evicted_.size(),
                          double(title_evicted_now_.load(std::memory_order_relaxed)) / 1048576.0,
                          static_cast<unsigned long long>(title_evicts_), double(title_evict_bytes_) / 1048576.0,
@@ -15140,6 +15158,7 @@ public:
                          static_cast<unsigned long long>(title_evict_refused_views_),
                          static_cast<unsigned long long>(title_evict_gone_),
                          static_cast<unsigned long long>(title_heap_sweeps_skipped_), title_state_.watched(),
+                         static_cast<unsigned long long>(title_fed_held_), double(title_fed_held_bytes_) / 1048576.0,
                          static_cast<unsigned long long>(serial));
             if (title_evict_dry())
                 std::fprintf(stderr,
