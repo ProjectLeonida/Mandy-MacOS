@@ -1937,14 +1937,14 @@ struct SegmentCensus {
     }
 };
 
-// GTA6RT_METAL_PREPASS_HOIST=1: the clamp kernels of the indirect dispatches in one barrier-free compute stretch run
+// GTA6RT_METAL_PREPASS_HOIST (on; =0 off): the clamp kernels of the indirect dispatches in one barrier-free compute stretch run
 // together before a single memory barrier, instead of a clamp and a barrier ahead of every dispatch.
 struct PrepassHoist {
     static PrepassHoist& get() {
         static PrepassHoist h;
         return h;
     }
-    bool on = env_switch("GTA6RT_METAL_PREPASS_HOIST");
+    bool on = !env_is_zero("GTA6RT_METAL_PREPASS_HOIST");
     std::atomic<std::uint64_t> stretches{0}, clamps{0}, saved{0}, single{0}, fallback_unknown{0}, fallback_timing{0},
         stale{0};
     std::uint64_t last[7] = {};
