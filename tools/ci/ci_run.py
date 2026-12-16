@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 PORT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 BUILD = os.path.join(PORT, "build")
 JOBS = 2
+TEST_STATUSES = ("pass", "fail", "not_run", "build_failed", "skipped")
 
 def now():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -152,16 +153,23 @@ def run_tests(unit, arch, build_rec, logdir, test_timeout):
             status = "pass"
             detail = ""
             fail = tc.find("failure")
-            if tc.get("status") == "notrun" or tc.find("skipped") is not None:
-                status = "not_run"
+            skipped = tc.find("skipped")
             if fail is not None:
                 status = "fail"
                 detail = (fail.get("message") or "")[:200]
+            elif skipped is not None:
+                detail = skipped.get("message", "")
+                # CTest also uses <skipped> when a test could not start.
+                status = "skipped" if detail.startswith("SKIP_") else "not_run"
+            elif tc.get("status") == "disabled":
+                status, detail = "skipped", "Disabled"
+            elif tc.get("status") == "notrun":
+                status = "not_run"
             if status != "pass":
                 so = tc.find("system-out")
                 if so is not None and so.text:
                     detail = (detail + " | " + so.text.strip()[-300:]).strip(" |")
-                if "Could not find executable" in detail or "Unable to find executable" in detail:
+                if status == "not_run" and ("Could not find executable" in detail or "Unable to find executable" in detail):
                     status = "build_failed" if module in build_rec["failed_modules"] or build_rec["build_rc"] else "not_run"
             if "Timeout" in detail and status == "fail":
                 detail = "TIMEOUT " + detail
@@ -226,20 +234,21 @@ def main():
 
     rows = {}
     for t in summary["tests"]:
-        r = rows.setdefault((t["module"], t["arch"]), {"pass": 0, "fail": 0, "not_run": 0, "build_failed": 0})
+        r = rows.setdefault((t["module"], t["arch"]), dict.fromkeys(TEST_STATUSES, 0))
         r[t["status"]] += 1
     for b in summary["builds"]:
         mods = ["%s(configure)" % b["unit"]] if b["configure_rc"] != 0 else b["failed_modules"]
         for m in mods:
-            rows.setdefault((m, b["arch"]), {"pass": 0, "fail": 0, "not_run": 0, "build_failed": 0})
+            rows.setdefault((m, b["arch"]), dict.fromkeys(TEST_STATUSES, 0))
             rows[(m, b["arch"])]["build_failed"] += 1
     failed_build = [(b["unit"], b["arch"]) for b in summary["builds"] if b["configure_rc"] != 0 or b["build_rc"] not in (0, None)]
-    ok = not failed_build and all(t["status"] == "pass" for t in summary["tests"])
+    ok = (not failed_build and all(r["rc"] == 0 for r in summary["ctest_dirs"])
+          and all(t["status"] in ("pass", "skipped") for t in summary["tests"]))
     summary["ok"] = ok
-    summary["totals"] = {s: sum(1 for t in summary["tests"] if t["status"] == s) for s in ("pass", "fail", "not_run", "build_failed")}
+    summary["totals"] = {s: sum(1 for t in summary["tests"] if t["status"] == s) for s in TEST_STATUSES}
     with open(os.path.join(outdir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
-    lines = ["%-16s %-7s %5s %5s %7s %7s  %s" % ("module", "arch", "pass", "fail", "notrun", "bldfail", "build")]
+    lines = ["%-16s %-7s %5s %5s %7s %7s %7s" % ("module", "arch", "pass", "fail", "notrun", "bldfail", "skipped")]
     bstat = {}
     for b in summary["builds"]:
         if b["configure_rc"] != 0:
@@ -252,7 +261,7 @@ def main():
             s += " excluded=" + ",".join(b["excluded_modules"])
         bstat[(b["unit"], b["arch"])] = s
     for (m, arch), r in sorted(rows.items()):
-        lines.append("%-16s %-7s %5d %5d %7d %7d" % (m, arch, r["pass"], r["fail"], r["not_run"], r["build_failed"]))
+        lines.append("%-16s %-7s %5d %5d %7d %7d %7d" % (m, arch, *(r[s] for s in TEST_STATUSES)))
     lines.append("")
     for (u, arch), s in sorted(bstat.items()):
         lines.append("build %-14s %-7s %s" % (u, arch, s))
@@ -262,7 +271,8 @@ def main():
     lines += summary["notes"]
     lines.append("totals %s ok=%s summary=%s" % (summary["totals"], ok, os.path.join(outdir, "summary.json")))
     txt = "\n".join(lines)
-    open(os.path.join(outdir, "table.txt"), "w").write(txt + "\n")
+    with open(os.path.join(outdir, "table.txt"), "w") as f:
+        f.write(txt + "\n")
     print(txt)
     sys.exit(0 if ok else 1)
 
